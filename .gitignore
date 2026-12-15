@@ -1,0 +1,11 @@
+# Your own boot picture stays on your PC: JanOS uses assets\my-boot-logo.* but it is never uploaded.
+assets/my-boot-logo.*
+
+# Pictures, fonts and logs made on your own PC
+*.log
+*.bmp
+*.ico
+*.otf
+*.ttf
+Thumbs.db
+desktop.ini

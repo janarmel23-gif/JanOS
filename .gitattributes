@@ -1,0 +1,13 @@
+# Windows scripts keep Windows line endings (cmd.exe needs them), whatever computer checks the code out.
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.md  text eol=lf
+*.yml text eol=lf
+*.png binary
+
+# Not part of the release package (git archive)
+.github        export-ignore
+.gitattributes export-ignore
+.gitignore     export-ignore
+docs           export-ignore
+PSScriptAnalyzerSettings.psd1 export-ignore

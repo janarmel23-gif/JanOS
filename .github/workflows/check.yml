@@ -1,0 +1,81 @@
+# Checks every push and pull request: the scripts parse in Windows PowerShell 5.1 (the version in Windows 10 and 11),
+# stay plain ASCII, pass PSScriptAnalyzer, make a valid boot logo, and dry-run the installer, the janos command and the
+# uninstaller. windows-2022 has a Windows 10 generation build (20348), so it runs the Windows 10 path of JanOS;
+# windows-2025 (build 26100) runs the Windows 11 path. Dry runs change nothing on the runner.
+name: Check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scripts parse in Windows PowerShell 5.1 and are plain ASCII
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Filter *.ps1 | ForEach-Object {
+            $t = $null; $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$t, [ref]$e)
+            foreach ($x in $e) { Write-Host "::error file=$($_.Name),line=$($x.Extent.StartLineNumber)::$($x.Message)"; $bad++ }
+            if ([IO.File]::ReadAllBytes($_.FullName) | Where-Object { $_ -gt 127 } | Select-Object -First 1) { Write-Host "::error file=$($_.Name)::not plain ASCII"; $bad++ }
+          }
+          Write-Host "PowerShell $($PSVersionTable.PSVersion); problems: $bad"
+          if ($bad) { exit 1 }
+
+      - name: PSScriptAnalyzer (errors fail the check)
+        run: |
+          Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
+          $r = Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1
+          $r | Format-Table RuleName, Severity, ScriptName, Line, Message -AutoSize -Wrap | Out-String -Width 220 | Write-Host
+          $errors = @($r | Where-Object Severity -eq 'Error')
+          Write-Host "warnings: $(@($r | Where-Object Severity -eq 'Warning').Count), errors: $($errors.Count)"
+          if ($errors.Count) { exit 1 }
+
+      - name: Boot logo is a valid 24-bit BMP at several screen sizes
+        run: |
+          . .\src\images.ps1
+          foreach ($h in 768, 1080, 2160) {
+            $out = Join-Path $env:RUNNER_TEMP "logo$h.bmp"
+            Convert-ToBootBmp -Source .\assets\boot-logo.png -Path $out -ScreenWidth ([int]($h * 16 / 9)) -ScreenHeight $h -TargetHeight ([int]($h * 0.19))
+            if (-not (Test-BootBmp $out)) { Write-Host "::error::boot logo for ${h}p is not a valid BMP"; exit 1 }
+          }
+          New-JanOSBootLogo -Path (Join-Path $env:RUNNER_TEMP 'drawn.bmp')
+          if (-not (Test-BootBmp (Join-Path $env:RUNNER_TEMP 'drawn.bmp'))) { exit 1 }
+
+      - name: Dry run - install
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\src\install.ps1 -DryRun -Yes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Dry run - Windows 10 path (build 19045)
+        run: |
+          $env:JANOS_TEST_BUILD = '19045'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\src\install.ps1 -DryRun -Yes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: janos command
+        run: |
+          .\janos.cmd help
+          .\janos.cmd status
+          .\janos.cmd version
+
+      - name: Dry run - uninstall
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\src\uninstall.ps1 -DryRun -Yes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

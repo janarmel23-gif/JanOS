@@ -1,0 +1,37 @@
+# Makes a GitHub release when a version tag is pushed (for example: git tag v1.1.0 && git push origin v1.1.0).
+# The tag must match $JanOSVersion in src/common.ps1. The release gets JanOS-<version>.zip; GitHub publishes its
+# SHA-256, which get.ps1 and "janos update" check before installing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches the JanOS version
+        run: |
+          version=$(grep -oP "^\\\$JanOSVersion = '\K[^']+" src/common.ps1)
+          echo "JanOS version in src/common.ps1: $version, tag: $GITHUB_REF_NAME"
+          test "v$version" = "$GITHUB_REF_NAME"
+
+      - name: Build the package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          git archive --format=zip --prefix="JanOS-$version/" -o "JanOS-$version.zip" HEAD
+          unzip -l "JanOS-$version.zip"
+          sha256sum "JanOS-$version.zip"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" "JanOS-$version.zip" --title "JanOS $version" --generate-notes
