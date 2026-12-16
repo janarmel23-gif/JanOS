@@ -226,6 +226,7 @@ class SetupForm : Form
         status.SetBounds(0, 0, 440, 44);
         progress.SetBounds(0, 52, 440, 18);
         detail.SetBounds(0, 82, 440, 220);
+        detail.AutoEllipsis = true;
         detail.ForeColor = SystemColors.GrayText;
         pages[PageWork].Controls.AddRange(new Control[] { status, progress, detail });
 
@@ -395,8 +396,11 @@ class SetupForm : Form
                 script = Path.Combine(pkg, @"src\install.ps1");
             }
             if (cancelRequested) { throw new OperationCanceledException(); }
-            // the JanOS window speaks the language chosen here (JanOS 1.2.7 and newer read -Language)
+            // the installer speaks the language chosen here (JanOS 1.2.7 and newer read -Language)
             if (File.ReadAllText(script).Contains("[string]$Language")) { installArgs += " -Language " + language; }
+            // JanOS 1.2.8 and newer run with no window and show their progress here; older ones get their own window
+            string common = Path.Combine(Path.GetDirectoryName(script), "common.ps1");
+            bool hidden = File.Exists(common) && File.ReadAllText(common).Contains("JANOS_SETUP_UI");
             UI(delegate
             {
                 installerRunning = true;
@@ -405,7 +409,7 @@ class SetupForm : Form
                 status.Text = T("st_run");
                 detail.Text = T(uninstall ? "st_window_uninstall" : "st_window");
             });
-            resultCode = RunPowerShell(script, installArgs);
+            resultCode = hidden ? RunHidden(script, installArgs) : RunPowerShell(script, installArgs);
             resultError = null;
         }
         catch (OperationCanceledException) { UI(delegate { Close(); }); return; }
@@ -483,7 +487,7 @@ class SetupForm : Form
         throw new Exception("The package has no src\\install.ps1.");
     }
 
-    // Runs a JanOS script in its own console window, where it shows each step and where the Mac desktop's own
+    // Runs an older JanOS script in its own console window, where it shows each step and where the Mac desktop's own
     // installer can ask its questions. Waits for it and returns its exit code.
     static int RunPowerShell(string script, string arguments)
     {
@@ -496,6 +500,84 @@ class SetupForm : Form
             p.WaitForExit();
             return p.ExitCode;
         }
+    }
+
+    // Runs a JanOS script with no window and follows its log (install.log) to show each step: "[Step]" lines move the
+    // bar on, "@@steps +N" lines say how many steps are coming, and the newest other lines show under the bar.
+    int RunHidden(string script, string arguments)
+    {
+        long pos = File.Exists(logFile) ? new FileInfo(logFile).Length : 0;
+        string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+        var psi = new ProcessStartInfo(ps, "-NoProfile -ExecutionPolicy Bypass -File " + Quote(script) + " " + arguments);
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.WorkingDirectory = Path.GetDirectoryName(script);
+        psi.EnvironmentVariables["JANOS_SETUP_UI"] = "1";
+        int total = 0, done = 0;
+        var recent = new List<string>();
+        using (var p = Process.Start(psi))
+        {
+            bool exited;
+            do
+            {
+                exited = p.WaitForExit(300);
+                bool changed = false;
+                foreach (string line in ReadNewLines(ref pos))
+                {
+                    changed = true;
+                    if (line.StartsWith("@@steps +")) { int n; if (int.TryParse(line.Substring(9), out n)) { total += n; } continue; }
+                    // "yyyy-MM-dd HH:mm:ss message"
+                    string msg = line.Length > 20 && line[4] == '-' && line[19] == ' ' ? line.Substring(20) : line;
+                    if (msg.StartsWith("[") && msg.EndsWith("]"))
+                    {
+                        done++;
+                        string step = msg.Substring(1, msg.Length - 2);
+                        recent.Clear();
+                        UI(delegate { status.Text = step; });
+                    }
+                    else if (msg.Trim().Length > 0)
+                    {
+                        recent.Add(msg.Trim());
+                        if (recent.Count > 9) { recent.RemoveAt(0); }
+                    }
+                }
+                if (!changed) { continue; }
+                string shown = string.Join("\n", recent.ToArray());
+                int pct = total > 0 ? Math.Max(0, Math.Min(99, (2 * done - 1) * 50 / total)) : -1;   // the running step counts half
+                UI(delegate
+                {
+                    detail.Text = shown;
+                    if (pct >= 0) { progress.Style = ProgressBarStyle.Continuous; progress.Value = Math.Max(progress.Value, pct); }
+                });
+            } while (!exited);
+            UI(delegate { progress.Style = ProgressBarStyle.Continuous; progress.Value = 100; });
+            return p.ExitCode;
+        }
+    }
+
+    // The whole lines added to the log since pos (the installer is still writing it, so a half line waits).
+    List<string> ReadNewLines(ref long pos)
+    {
+        var lines = new List<string>();
+        if (!File.Exists(logFile)) { return lines; }
+        try
+        {
+            using (var f = new FileStream(logFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (f.Length < pos) { pos = 0; }
+                if (f.Length == pos) { return lines; }
+                f.Seek(pos, SeekOrigin.Begin);
+                var buf = new byte[f.Length - pos];
+                int got = 0, n;
+                while (got < buf.Length && (n = f.Read(buf, got, buf.Length - got)) > 0) { got += n; }
+                int end = Array.LastIndexOf(buf, (byte)10, got - 1);
+                if (end < 0) { return lines; }
+                pos += end + 1;
+                foreach (string l in Encoding.UTF8.GetString(buf, 0, end).Split('\n')) { lines.Add(l.TrimEnd('\r').TrimStart('\uFEFF')); }
+            }
+        }
+        catch (IOException) { }
+        return lines;
     }
 
     void ShowResult()

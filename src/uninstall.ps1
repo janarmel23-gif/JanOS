@@ -36,6 +36,9 @@ if ($mstate['BootLogo']) { $steps += 'BootLogo' }
 if ($mstate['SpinnerSet']) { $steps += 'Spinner' }
 if ($mstate['FastStartupSet']) { $steps += 'FastStartup' }
 if ($mstate['Folders']) { $steps += 'Folders' }
+# the steps below, for JanOSSetup.exe's progress bar (3 = JanOS Protect, extras and the janos command)
+Add-SetupStep (3 + [int][bool]$steps.Count + [int]$removeDesktop +
+    [int]($state.ContainsKey('DesktopSettingsBefore') -or $state.ContainsKey('TaskbarAutoHideBefore')))
 if ($steps.Count) {
     Invoke-Step (Get-Text 'step_admin') {
         $code = Invoke-AdminPart 'uninstall-admin.ps1' $steps

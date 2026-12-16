@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$JanOSVersion = '1.2.7'
+$JanOSVersion = '1.2.8'
 # The GitHub repository JanOS updates itself from (owner/name). Change it if you publish JanOS under another name.
 $JanOSRepo = 'janarmel23-gif/JanOS'
 $script:Failures = 0
@@ -294,6 +294,14 @@ function Wait-DesktopSetting {
 }
 
 # Runs install-admin.ps1 or uninstall-admin.ps1 with one Windows administrator prompt. Returns its exit code.
+# JanOSSetup.exe runs the installer with no window (JANOS_SETUP_UI=1) and shows its progress from the log:
+# this log-only line tells it how many more steps ([...] lines) to expect.
+$script:SetupUI = [bool]$env:JANOS_SETUP_UI
+function Add-SetupStep([int]$Count) {
+    if (-not $script:SetupUI -or -not $script:LogFile -or $Count -le 0) { return }
+    try { Add-Content -LiteralPath $script:LogFile -Value ('@@steps +{0}' -f $Count) -Encoding UTF8 } catch { }
+}
+
 function Invoke-AdminPart {
     param([string]$Script, [string[]]$Steps, [string]$Bmp = '', [string]$Data = '')
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $SrcDir $Script)),
@@ -301,10 +309,13 @@ function Invoke-AdminPart {
     if ($Bmp) { $argList += @('-Bmp', ('"{0}"' -f $Bmp)) }
     if ($Data) { $argList += @('-Data', ('"{0}"' -f $Data)) }
     if ($script:DryRunMode) { $argList += '-DryRun' }
+    Add-SetupStep $Steps.Count   # each administrator step shows one [...] line
     if ((Test-Admin) -or $script:DryRunMode) { $p = Start-Process powershell -ArgumentList $argList -Wait -PassThru -NoNewWindow }
     else {
         Write-Log ('  ' + (Get-Text 'admin_wait')) 'Yellow'
-        $p = Start-Process powershell -ArgumentList $argList -Verb RunAs -Wait -PassThru
+        $window = @{}
+        if ($script:SetupUI) { $window.WindowStyle = 'Hidden' }   # only the Windows prompt shows; the wizard shows the steps
+        $p = Start-Process powershell -ArgumentList $argList -Verb RunAs -Wait -PassThru @window
     }
     return $p.ExitCode
 }

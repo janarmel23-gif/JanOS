@@ -55,8 +55,10 @@ JanOS release itself and checks its SHA-256 first. Run it again later to update 
 
 - **21 languages**: English (the default), Filipino, Español, Português (Brasil), Français, Deutsch, Italiano,
   Nederlands, Polski, Türkçe, Русский, Українська, Bahasa Indonesia, Tiếng Việt, ไทย, हिन्दी, العربية, 日本語, 한국어,
-  简体中文, 繁體中文. The wizard and the JanOS window that shows each step both use the language you pick, and
-  `janos update` keeps it. (`install.cmd -Language de` does the same without the wizard.)
+  简体中文, 繁體中文. Everything uses the language you pick, and `janos update` keeps it.
+  (`install.cmd -Language de` does the same without the wizard.)
+- It installs like a package: no terminal window opens. A progress bar shows each step (the download, the Mac
+  desktop, the administrator part, ...); the only other thing you see is Windows asking for administrator rights.
 - If Windows shows *"Windows protected your PC"*, click **More info** > **Run anyway**: the exe is not signed.
 - Then follow steps 5 to 7 below. Nothing asks questions in Portuguese any more: JanOS installs the Mac desktop
   with its own unattended mode (everything, fonts, sounds, cursor, start at sign-in) and keeps its output in the log.

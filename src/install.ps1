@@ -156,6 +156,9 @@ if ($plan.Sound) { Write-Host ('  - ' + (Get-Text 'will_sound')) }
 Write-Host ('  - ' + (Get-Text 'will_janos'))
 Write-Host (Get-Text 'admin_once')
 if (-not (Confirm-Choice (Get-Text 'q_start') $true)) { Write-Log (Get-Text 'cancelled'); exit 0 }
+# the steps below, for JanOSSetup.exe's progress bar (2 = the administrator part and the janos command)
+Add-SetupStep (2 + [int][bool]$plan.InstallDesktop + [int][bool]$plan.Desktop + [int][bool]$plan.Icons + [int][bool]$plan.BootLogo +
+    [int][bool]$plan.Protect + [int][bool]$plan.UpdateNotice + [int][bool]$plan.Sound)
 
 # ---------------------------------------------------------------- 2. the Mac desktop
 if ($plan.InstallDesktop) {
