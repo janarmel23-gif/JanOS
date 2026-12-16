@@ -22,7 +22,7 @@ function Show-Status {
     if (Test-MacDesktop) {
         if (Test-MacDesktopRunning) { Write-Row 'Mac desktop' 'installed, running' $true }
         else { Write-Row 'Mac desktop' 'installed, not running (it starts at sign-in)' $false }
-        Write-Row 'Look' ((Get-JanOSLook) + $(if ($state['LookAuto']) { ' (automatic: Fast on battery, Tahoe plugged in)' } else { '' })) $null
+        Write-Row 'Look' ((Get-JanOSLook) + $(if ($state['LookAuto']) { " (automatic: Fast on battery, $(if ($state['LookPlugged']) { $state['LookPlugged'] } else { 'Tahoe' }) plugged in)" } else { '' })) $null
         $battery = (Get-DesktopSetting 'barra_bateria_estilo') -eq 'separado'
         Write-Row 'Battery %' $(if ($battery) { 'shown beside the battery icon' } else { 'not shown' }) $battery
         $hidden = (Get-DesktopSetting 'barra_windows_ocultar_antes') -eq '1'
@@ -115,6 +115,7 @@ function Show-Help {
     Write-Host '  janos privacy                      which apps used the camera, microphone, location, screen'
     Write-Host '  janos watch add <url> ["text"]     a notice when a web page changes; also list, remove <n>'
     Write-Host '  janos optimize on|off|status       snappier menus and sign-in, less in the background'
+    Write-Host '  janos desktop remove               take the Mac desktop off this PC, keep the rest of JanOS'
     Write-Host '  janos windows-update               check for Windows updates and install them'
     Write-Host '  janos update                       install the newest JanOS release from GitHub'
     Write-Host '  janos update check                 only say whether a new JanOS release is out'
@@ -144,6 +145,12 @@ switch ($Command.ToLower()) {
     'privacy' { $code = Show-PrivacyReport }
     'watch' { $code = Invoke-PageWatch $Value $Value2 $Value3 -Notify:$Notify }
     'optimize' { $code = Set-Optimize $Value }
+    'desktop' {
+        switch ($Value.ToLower()) {
+            'remove' { $code = Remove-MacDesktop }
+            default { Write-Host "Mac desktop: $(if (Test-MacDesktop) { 'installed' } else { 'not installed' }).   Remove it: janos desktop remove"; $code = [int]($Value -ne '') }
+        }
+    }
     'windows-update' { $code = Invoke-WindowsUpdate -Notify:$Notify }
     'update' {
         switch ($Value.ToLower()) {
@@ -159,6 +166,7 @@ switch ($Command.ToLower()) {
     'import' { $code = Import-JanOSSettings $Value }
     'uninstall' { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $SrcDir 'uninstall.ps1'); $code = $LASTEXITCODE }
     'version' { Write-Host "JanOS $JanOSVersion" }
-    default { Show-Help }
+    { $_ -in '', 'help', '-h', '--help', '/?' } { Show-Help }
+    default { Write-Host "janos: no command `"$Command`". The commands: janos help" -ForegroundColor Red; $code = 1 }
 }
 exit [int]$code

@@ -88,6 +88,15 @@ Describe 'automatic look' {
     }
 }
 
+Describe 'automatic look plugged in' {
+    It 'goes back to the look you had, not always Tahoe' {
+        Get-LookForPower $true $false 'GoldenGate' | Should -Be 'GoldenGate'
+        Get-LookForPower $true $true 'GoldenGate' | Should -Be 'Fast'
+        Get-LookForPower $false $false '' | Should -Be 'Tahoe'
+        Get-LookForPower $true $false 'Fast' | Should -Be 'Tahoe'
+    }
+}
+
 Describe 'versions' {
     It 'compares release versions' {
         Test-NewerVersion '1.2.0' '1.1.0' | Should -BeTrue

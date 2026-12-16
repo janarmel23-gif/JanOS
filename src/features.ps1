@@ -370,10 +370,12 @@ function Get-PowerInfo {
     }
 }
 
-# Fast on battery, Tahoe when plugged in (and always Tahoe on a PC without a battery).
+# Automatic look (janos look auto).
+# Fast on battery; plugged in, the look that was in use when "auto" was turned on (Golden Gate or Tahoe).
 function Get-LookForPower {
-    param([bool]$HasBattery, [bool]$OnBattery)
+    param([bool]$HasBattery, [bool]$OnBattery, [string]$Plugged = 'Tahoe')
     if ($HasBattery -and $OnBattery) { return 'Fast' }
+    if ($Plugged -in 'GoldenGate', 'Tahoe') { return $Plugged }
     return 'Tahoe'
 }
 
@@ -386,24 +388,34 @@ function Set-Look {
         $state = Read-State $UserStateFile
         if (-not $state['LookAuto']) { return 0 }
         $p = Get-PowerInfo
-        $want = Get-LookForPower $p.HasBattery $p.OnBattery
+        $want = Get-LookForPower $p.HasBattery $p.OnBattery ([string]$state['LookPlugged'])
         if ((Get-JanOSLook) -ne $want) { Set-DesktopLook $want }
+        return 0
+    }
+    if (-not $r) {
+        $state = Read-State $UserStateFile
+        Write-Host "Use: janos look goldengate | tahoe | fast | auto   (now: $(Get-JanOSLook)$(if ($state['LookAuto']) { ', automatic' }))"
         return 0
     }
     if ($r -eq 'auto') {
         $p = Get-PowerInfo
-        if (-not $p.HasBattery) { Write-Host 'This PC has no battery, so the automatic look always stays Tahoe.' -ForegroundColor Yellow }
-        Invoke-Change "use Fast on battery and Tahoe when plugged in (task `"$($TaskNames.Look)`")" {
+        $state = Read-State $UserStateFile
+        $plugged = [string]$state['LookPlugged']
+        if (-not $state['LookAuto']) { $plugged = Get-JanOSLook }
+        if ($plugged -notin 'GoldenGate', 'Tahoe') { $plugged = 'Tahoe' }
+        if (-not $p.HasBattery) { Write-Host "This PC has no battery, so the automatic look always stays $plugged." -ForegroundColor Yellow }
+        Invoke-Change "use Fast on battery and $plugged when plugged in (task `"$($TaskNames.Look)`")" {
             # Kernel-Power event 105: the power source changed (plugged in or unplugged)
             $cls = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
             $power = New-CimInstance -CimClass $cls -ClientOnly
             $power.Subscription = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Kernel-Power''] and EventID=105]]</Select></Query></QueryList>'
             $power.Enabled = $true
-            Register-JanOSTask $TaskNames.Look 'look apply' @((New-LogonTrigger), $power) 'JanOS: the Fast look on battery, Tahoe when plugged in.'
+            Register-JanOSTask $TaskNames.Look 'look apply' @((New-LogonTrigger), $power) "JanOS: the Fast look on battery, $plugged when plugged in."
             $state = Read-State $UserStateFile
             $state['LookAuto'] = $true
+            $state['LookPlugged'] = $plugged
             Save-State $state $UserStateFile
-            $want = Get-LookForPower $p.HasBattery $p.OnBattery
+            $want = Get-LookForPower $p.HasBattery $p.OnBattery $plugged
             if ((Get-JanOSLook) -ne $want) { Set-DesktopLook $want } else { Write-Log "Look stays $want for now." 'Green' }
         }
         return 0
@@ -415,7 +427,7 @@ function Set-Look {
     $state = Read-State $UserStateFile
     if ($state['LookAuto'] -and -not $script:DryRunMode) {
         Unregister-JanOSTask $TaskNames.Look
-        $state.Remove('LookAuto') | Out-Null
+        foreach ($k in 'LookAuto', 'LookPlugged') { $state.Remove($k) | Out-Null }
         Save-State $state $UserStateFile
         Write-Log 'The automatic look is off now.'
     }
@@ -680,28 +692,42 @@ function Export-JanOSSettings {
     if (-not $Path) { $Path = Join-Path ([Environment]::GetFolderPath('Desktop')) 'JanOS-settings.zip' }
     if ($Path -notlike '*.zip') { $Path += '.zip' }
     $state = Read-State $UserStateFile
-    $look = $null
-    if (Test-MacDesktop) { $look = Get-JanOSLook }
+    $look = $null; $glass = $null; $icons = $null
+    if (Test-MacDesktop) {
+        $look = Get-JanOSLook
+        $glass = [ordered]@{ liquid_estilo = (Get-DesktopSetting 'liquid_estilo'); vidro_tinta = (Get-DesktopSetting 'vidro_tinta') }
+        $icons = Get-DesktopSetting 'mesa_icone_tamanho'
+    }
+    $folders = Get-FolderProtection
     $settings = [ordered]@{
         JanOS          = $JanOSVersion
         Look           = $look
         LookAuto       = [bool]$state['LookAuto']
+        LookPlugged    = $state['LookPlugged']
+        Glass          = $glass
+        IconSize       = $icons
+        Protect        = [bool]$state['Protect']
+        PrivateFolders = [bool]($folders -and $folders.On)
+        Optimize       = [bool]$state['Optimize']
+        Watches        = @($state['Watches'] | Where-Object { $_ } | ForEach-Object { [ordered]@{ Url = $_.Url; Find = $_.Find } })
         Appearance     = $state['Appearance']
         AppearanceAuto = $state['AppearanceAuto']
         MacKeys        = [bool]$state['MacKeys']
         UpdateNotice   = [bool]$state['UpdateNotice']
         Skips          = @($state['Skips'] | Where-Object { $_ })
     }
-    $tmp = Join-Path $env:TEMP ('janos-export-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-    New-Item -ItemType Directory -Force $tmp | Out-Null
-    try {
-        Write-JsonFile (Join-Path $tmp 'settings.json') $settings
-        if (Test-Path -LiteralPath $SavedLogo) { Copy-Item -LiteralPath $SavedLogo -Destination (Join-Path $tmp 'boot-logo.bmp') }
-        if (Test-Path -LiteralPath $SoundFile) { Copy-Item -LiteralPath $SoundFile -Destination (Join-Path $tmp 'startup-sound.wav') }
-        Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $Path -Force
-    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
-    Write-Log "JanOS settings saved to $Path" 'Green'
-    Write-Host '  On another PC (after install.cmd): janos import "<that file>"'
+    Invoke-Change "save your JanOS settings to $Path" {
+        $tmp = Join-Path $env:TEMP ('janos-export-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force $tmp | Out-Null
+        try {
+            Write-JsonFile (Join-Path $tmp 'settings.json') $settings
+            if (Test-Path -LiteralPath $SavedLogo) { Copy-Item -LiteralPath $SavedLogo -Destination (Join-Path $tmp 'boot-logo.bmp') }
+            if (Test-Path -LiteralPath $SoundFile) { Copy-Item -LiteralPath $SoundFile -Destination (Join-Path $tmp 'startup-sound.wav') }
+            Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $Path -Force
+        } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        Write-Log "JanOS settings saved to $Path" 'Green'
+        Write-Host '  On another PC (after install.cmd): janos import "<that file>"'
+    }
     return 0
 }
 
@@ -719,20 +745,44 @@ function Import-JanOSSettings {
         $wav = Join-Path $tmp 'startup-sound.wav'; $hasWav = Test-Path -LiteralPath $wav
         $desktop = Test-MacDesktop
         Write-Host "JanOS settings from JanOS $($s.JanOS):" -ForegroundColor White
-        if ($desktop -and $s.LookAuto) { Write-Host '  - automatic look (Fast on battery, Tahoe plugged in)' }
+        if ($desktop -and $s.LookAuto) { Write-Host "  - automatic look (Fast on battery, $(if ($s.LookPlugged) { $s.LookPlugged } else { 'Tahoe' }) plugged in)" }
         elseif ($desktop -and $s.Look) { Write-Host "  - the $($s.Look) look" }
         if ($s.AppearanceAuto) { Write-Host "  - light mode at $($s.AppearanceAuto.Light), dark mode at $($s.AppearanceAuto.Dark)" }
         elseif ($s.Appearance) { Write-Host "  - $(([string]$s.Appearance).ToLower()) mode" }
         if ($s.MacKeys) { Write-Host '  - Mac keyboard shortcuts (PowerToys)' }
         if ($hasWav) { Write-Host '  - the startup sound' }
         if ($s.UpdateNotice) { Write-Host '  - update notice' }
+        if ($desktop -and $s.Glass -and $s.Glass.vidro_tinta) { Write-Host "  - glass $($s.Glass.liquid_estilo) $($s.Glass.vidro_tinta)" }
+        if ($desktop -and $s.IconSize) { Write-Host "  - desktop icons size $($s.IconSize)" }
+        if ($s.Protect) { Write-Host '  - JanOS Protect' }
+        if ($s.PrivateFolders) { Write-Host '  - private folders (asks for administrator rights)' }
+        if ($s.Optimize) { Write-Host '  - janos optimize' }
+        if (@($s.Watches).Count) { Write-Host "  - $(@($s.Watches).Count) watched page(s)" }
         if ($hasLogo) { Write-Host '  - the boot picture (asks for administrator rights)' }
         if (@($s.Skips).Count) { Write-Host "  - parts left out at the next install or update: $(@($s.Skips) -join ', ')" }
         if (-not (Confirm-Choice 'Use these settings here?' $true)) { Write-Log 'Cancelled, nothing changed.'; return 0 }
         $state = Read-State $UserStateFile
         if (@($s.Skips).Count) { $state['Skips'] = @($s.Skips); Save-State $state $UserStateFile }
-        if ($desktop -and $s.LookAuto) { Invoke-Step 'Look' { [void](Set-Look 'auto') } }
-        elseif ($desktop -and $s.Look -and $Looks.ContainsKey([string]$s.Look)) { Invoke-Step 'Look' { [void](Set-Look ([string]$s.Look)) } }
+        if ($desktop -and $s.Look -and $Looks.ContainsKey([string]$s.Look)) { Invoke-Step 'Look' { [void](Set-Look ([string]$s.Look)) } }
+        if ($desktop -and $s.LookAuto) {
+            if ($s.LookPlugged -and -not $script:DryRunMode) { $st = Read-State $UserStateFile; $st['LookPlugged'] = [string]$s.LookPlugged; Save-State $st $UserStateFile }
+            Invoke-Step 'Automatic look' { [void](Set-Look 'auto') }
+        }
+        if ($desktop -and (($s.Glass -and $s.Glass.vidro_tinta) -or $s.IconSize)) {
+            Invoke-Step 'Glass and icons' {
+                $want = @{}
+                if ($s.Glass -and $s.Glass.vidro_tinta) { $want['liquid_estilo'] = [string]$s.Glass.liquid_estilo; $want['vidro_tinta'] = [string]$s.Glass.vidro_tinta }
+                if ($s.IconSize) { $want['mesa_icone_tamanho'] = [string]$s.IconSize }
+                Invoke-Change 'set the glass and the desktop icon size (the Mac desktop closes and opens again)' {
+                    $st = Read-State $UserStateFile; Save-DesktopBefore $st @($want.Keys); Save-State $st $UserStateFile
+                    Stop-MacDesktop; Set-DesktopSettings $want; Start-MacDesktop
+                }
+            }
+        }
+        if ($s.Protect) { Invoke-Step 'JanOS Protect' { [void](Set-Protect $true) } }
+        if ($s.Optimize) { Invoke-Step 'Optimize' { [void](Set-Optimize 'on') } }
+        foreach ($w in @($s.Watches | Where-Object { $_ -and $_.Url })) { Invoke-Step "Watch $($w.Url)" { [void](Invoke-PageWatch 'add' ([string]$w.Url) ([string]$w.Find)) } }
+        if ($s.PrivateFolders) { Invoke-Step 'Private folders' { if (Set-FolderProtection 'on') { throw 'not turned on' } } }
         if ($s.AppearanceAuto) { Invoke-Step 'Appearance' { [void](Set-AppearanceMode 'auto' $s.AppearanceAuto.Light $s.AppearanceAuto.Dark) } }
         elseif ($s.Appearance -in 'Light', 'Dark') { Invoke-Step 'Appearance' { [void](Set-AppearanceMode ([string]$s.Appearance)) } }
         if ($s.MacKeys) { Invoke-Step 'Mac shortcuts' { if (Set-MacKeys $true) { throw 'not added' } } }
@@ -1212,4 +1262,69 @@ function Set-Optimize {
         }
         default { Write-Host 'Use: janos optimize [status] | on | off'; return 1 }
     }
+}
+
+# ---------------------------------------------------------------- janos desktop remove: back to the Windows taskbar
+# Takes the Mac desktop off this PC and keeps the rest of JanOS. Order: the Mac icons first (their undo tool is in the
+# desktop's folder), then the desktop's own uninstaller (its questions are answered here: yes, remove; yes, its
+# settings too), then the Windows taskbar and desktop icons as they were. Later installs and updates skip the desktop.
+function Remove-MacDesktop {
+    $state = Read-State $UserStateFile
+    if (-not (Test-MacDesktop)) {
+        Write-Host 'The Mac desktop is not installed.'
+        if (-not $script:DryRunMode) { $state['Skips'] = @(@($state['Skips']) + 'Desktop', 'Icons' | Where-Object { $_ } | Sort-Object -Unique); Save-State $state $UserStateFile }
+        return 0
+    }
+    Write-Host 'This removes the Mac desktop: menu bar, Dock, Finder, Launchpad, Spotlight and the Mac icons.' -ForegroundColor White
+    Write-Host 'The Windows taskbar, Start menu, desktop icons and Windows icons come back. JanOS keeps the boot logo,'
+    Write-Host 'the sign-in screen, JanOS Protect and its other parts.'
+    if (-not $script:AssumeYes -and -not (Confirm-Choice 'Remove the Mac desktop?' $false)) { Write-Log 'Cancelled, nothing changed.'; return 0 }
+    $tool = Join-Path $DesktopDir 'tools\desinstalar.ps1'
+    if (-not (Test-Path -LiteralPath $tool)) { Write-Log "The Mac desktop's uninstaller was not found ($tool)." 'Red'; return 1 }
+
+    if ($state['Icons']) {
+        Invoke-Step 'Mac icons' {
+            $code = Invoke-AdminPart 'uninstall-admin.ps1' @('Icons')
+            if ($code) { throw "the administrator part ended with code $code (details in $($script:LogFile))" }
+            if (-not $script:DryRunMode) { $state.Remove('Icons') | Out-Null; Save-State $state $UserStateFile }
+        }
+        if ($script:Failures) { Write-Log 'The Mac icons are still in use, so the Mac desktop stays (its uninstaller needs them undone first).' 'Yellow'; return 1 }
+    }
+    if ($state['LookAuto']) { Invoke-Change "remove the task `"$($TaskNames.Look)`"" { Unregister-JanOSTask $TaskNames.Look } }
+
+    Invoke-Step 'Mac desktop' {
+        Invoke-Change "run the Mac desktop's own uninstaller (it may show a Yes/No box about the icon cache: Yes is fine)" {
+            $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $tool)
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+            $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+            $p = [Diagnostics.Process]::Start($psi)
+            foreach ($answer in 's', 's', '', '') { $p.StandardInput.WriteLine($answer) }   # remove: yes; its settings: yes; Enter
+            $p.StandardInput.Close()
+            $out = $p.StandardOutput.ReadToEnd()
+            $p.WaitForExit()
+            if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ($out -split "`r?`n" | Where-Object { $_ } | ForEach-Object { "    desktop uninstaller: $_" }) -Encoding UTF8 }
+            if (Test-MacDesktop) { throw "the Mac desktop is still installed; its uninstaller said: $(($out -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 2) -join ' ')" }
+        }
+    }
+    if ($script:Failures) { return 1 }
+
+    Invoke-Step 'Windows taskbar and desktop icons' {
+        Invoke-Change 'put the Windows taskbar and desktop icons back as they were before JanOS' {
+            $state = Read-State $UserStateFile
+            if ($state.ContainsKey('TaskbarAutoHideBefore')) { Set-TaskbarAutoHide ([bool]$state['TaskbarAutoHideBefore']) } else { Set-TaskbarAutoHide $false }
+            if ($state.ContainsKey('HideIconsBefore') -and $null -ne $state['HideIconsBefore']) { Set-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -Value ([int]$state['HideIconsBefore']) -Type DWord }
+            else { Remove-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -ErrorAction SilentlyContinue }
+            foreach ($k in 'DesktopSettingsBefore', 'TaskbarAutoHideBefore', 'HideIconsBefore', 'DesktopInstalledByJanOS', 'LookAuto', 'LookPlugged', 'Icons') { $state.Remove($k) | Out-Null }
+            $state['Skips'] = @(@($state['Skips']) + 'Desktop', 'Icons' | Where-Object { $_ } | Sort-Object -Unique)
+            Save-State $state $UserStateFile
+            # Explorer reads the desktop-icons setting when it starts
+            Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+        }
+    }
+    if ($script:Failures) { return 1 }
+    if (-not $script:DryRunMode) { Write-Log 'The Mac desktop is removed. JanOS updates will not install it again (to have it back: install.cmd).' 'Green' }
+    return 0
 }

@@ -149,7 +149,7 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 | `janos status` | What JanOS changed and whether each part still works |
 | `janos doctor` | Finds what broke (Mac desktop not running, boot guard, icons, tasks...) and fixes it |
 | `janos report` | A zip of the logs and settings on your Desktop, for a bug report |
-| `janos look goldengate` / `tahoe` / `fast` / `auto` | The desktop look. **goldengate** = macOS 27: a smaller light-glass Dock, a see-through menu bar and smaller desktop icons. **auto** = Fast on battery, Tahoe when plugged in |
+| `janos look goldengate` / `tahoe` / `fast` / `auto` | The desktop look. **goldengate** = macOS 27: a smaller light-glass Dock, a see-through menu bar and smaller desktop icons. **auto** = Fast on battery, and the look you had (Golden Gate or Tahoe) when plugged in |
 | `janos glass clear` / `tinted` / `0`-`100` | Liquid Glass from clear to fully tinted, like the macOS 27 slider |
 | `janos icons small` / `smaller` / `default` | Size of the desktop icons |
 | `janos appearance light` / `dark` | Light or dark mode for Windows and apps |
@@ -167,7 +167,8 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 | `janos update` | Install the newest JanOS release (SHA-256 checked), keeping your choices |
 | `janos update check` | Only say whether a new JanOS release is out |
 | `janos update notify on` / `off` | The notice when a new JanOS release is out |
-| `janos export` / `janos import <file.zip>` | Save your choices, boot picture and sound, and use them on another PC |
+| `janos export` / `janos import <file.zip>` | Save your choices (look, glass, icon size, appearance, Protect, private folders, optimize, watched pages, shortcuts), boot picture and sound, and use them on another PC |
+| `janos desktop remove` | Take the Mac desktop off this PC and keep the rest of JanOS: the Windows taskbar, Start menu, desktop icons and Windows icons come back (one administrator prompt for the icons). Updates then leave the desktop out; `install.cmd` brings it back |
 | `janos uninstall` | Undo JanOS |
 
 ## JanOS Protect
