@@ -215,7 +215,7 @@ function Invoke-ProtectWatch {
 # ---------------------------------------------------------------- the native shield
 # Builds JanOSProtect.exe when it is missing or its source changed. Returns $true when it is ready.
 function Build-ProtectWatcher {
-    Build-JanOSProgram 'JanOSProtect' @('Microsoft.VisualBasic.dll') { Stop-ProtectWatch }
+    Build-JanOSProgram 'JanOSProtect' -References @('Microsoft.VisualBasic.dll') -BeforeReplace { Stop-ProtectWatch }
 }
 
 function Get-ProtectRuleFiles { @($ProtectRulesFile, (Join-Path $PackageDir 'rules\protect-rules.json'), (Join-Path $AppDir 'rules\protect-rules.json')) }

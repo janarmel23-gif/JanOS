@@ -70,7 +70,7 @@ function Get-CSharpCompiler {
 # to it). -BeforeReplace runs before a running copy is replaced. -Define sets C# conditional symbols (/define).
 # Returns $true when the program is ready.
 function Build-JanOSProgram {
-    param([string]$Name, [string[]]$References = @(), [string[]]$Define = @(), [scriptblock]$BeforeReplace)
+    param([string]$Name, [string[]]$References = @(), [scriptblock]$BeforeReplace, [string[]]$Define = @())
     $exe = Join-Path $JanOSBinDir "$Name.exe"
     $src = Join-Path $SrcDir "$Name.cs"
     if (-not (Test-Path -LiteralPath $src)) { return (Test-Path -LiteralPath $exe) }
@@ -82,10 +82,21 @@ function Build-JanOSProgram {
     New-Item -ItemType Directory -Force $JanOSBinDir | Out-Null
     $tmp = "$exe.new"
     $refs = @($References | ForEach-Object { "/reference:$_" }) + @($Define | ForEach-Object { "/define:$_" })
+    # 1701/1702: the Windows .winmd files name other versions of the .NET facades; harmless, as in every .NET build
+    if ($References.Count) { $refs += '/nowarn:1701,1702' }
     $out = & $csc /nologo /target:winexe /optimize+ /platform:anycpu "/out:$tmp" @refs $src 2>&1
     if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $tmp)) { Write-Log "could not build $Name.exe: $($out -join ' ')" 'Yellow'; return $false }
     if ($BeforeReplace) { & $BeforeReplace }
-    Move-Item -LiteralPath $tmp -Destination $exe -Force
+    # a program just stopped can hold its file for a moment; one still running keeps the old copy until it next starts
+    for ($try = 1; $try -le 15; $try++) {
+        try { Move-Item -LiteralPath $tmp -Destination $exe -Force -ErrorAction Stop; break }
+        catch {
+            if ($try -lt 15) { Start-Sleep -Milliseconds 200; continue }
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            Write-Log "$Name.exe is in use: the new one is built the next time it starts" 'Yellow'
+            return (Test-Path -LiteralPath $exe)
+        }
+    }
     Set-Content -LiteralPath $note -Value $hash -Encoding ASCII
     return $true
 }

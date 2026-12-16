@@ -224,6 +224,13 @@ Describe 'native shield' {
     }
 }
 
+Describe 'program builder' {
+    It 'keeps -BeforeReplace third, so a stop step given by position still runs before a running program is replaced' {
+        $names = @((Get-Command Build-JanOSProgram).ScriptBlock.Ast.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        $names[0..2] -join ',' | Should -Be 'Name,References,BeforeReplace'
+    }
+}
+
 Describe 'windowless task launcher' {
     It 'runs a script with its arguments, spaces and quotes kept, and returns its exit code' {
         if (-not (Get-CSharpCompiler)) { Set-ItResult -Skipped -Because 'no C# compiler of .NET Framework 4'; return }
@@ -251,7 +258,7 @@ Describe 'JanOS Desktop' {
         "$out" | Should -Not -Match 'warning'
         $exe = Join-Path $Temp 'JanOSDesktop.exe'
         $refs = @(Get-JanOSDesktopReferenceList | ForEach-Object { "/reference:$_" })
-        if (-not $refs.Count) { $refs = @('/define:NOMEDIA') }
+        if ($refs.Count) { $refs += '/nowarn:1701,1702' } else { $refs = @('/define:NOMEDIA') }
         $out = & (Get-CSharpCompiler) /nologo /target:winexe /warn:4 "/out:$exe" @refs $src 2>&1
         $LASTEXITCODE | Should -Be 0
         "$out" | Should -Not -Match 'warning'
@@ -262,8 +269,10 @@ Describe 'JanOS Desktop' {
                 Start-Sleep -Milliseconds 250
                 try { $quit = [Threading.EventWaitHandle]::OpenExisting('Local\JanOSDesktopPreviewQuit') } catch { $quit = $null }
             }
-            $p.HasExited | Should -BeFalse
-            $quit | Should -Not -BeNullOrEmpty
+            $log = Join-Path $env:LOCALAPPDATA 'JanOS\desktop.log'
+            $why = if (Test-Path -LiteralPath $log) { (Get-Content -LiteralPath $log -Tail 8) -join ' / ' } else { 'no desktop.log' }
+            $p.HasExited | Should -BeFalse -Because "the preview should keep running ($why)"
+            $quit | Should -Not -BeNullOrEmpty -Because "the preview makes its quit event ($why)"
             [void]$quit.Set()
             $p.WaitForExit(5000) | Should -BeTrue
             $p.ExitCode | Should -Be 0
