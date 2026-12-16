@@ -6,6 +6,7 @@
 #   -DryRun             change nothing, only show what would be done
 #   -SkipDesktop -SkipBootLogo -SkipSignIn -SkipIcons -SkipFastStartup -SkipRestorePoint -SkipProtect -SkipUpdateNotice
 #                       leave that part out
+#   -Include Desktop,Icons,Protect,...   put back parts left out last time (with -Yes, as JanOSSetup.exe uses it)
 # Startup sound: assets\my-startup-sound.wav (your own, never uploaded) plays at sign-in when it is there.
 # Boot picture, first found: -BootLogo, assets\my-boot-logo.* (your own, never uploaded), the picture used last time,
 # assets\boot-logo.png (the JanOS logo that comes with JanOS).
@@ -14,7 +15,8 @@ param(
     [switch]$DefaultLogo,
     [ValidateSet('', 'Tahoe', 'Fast', 'Keep')][string]$Look = '',
     [switch]$Yes, [switch]$DryRun,
-    [Alias('SkipWacOS')][switch]$SkipDesktop, [switch]$SkipProtect, [switch]$SkipUpdateNotice, [switch]$SkipBootLogo, [switch]$SkipSignIn, [switch]$SkipIcons, [switch]$SkipFastStartup, [switch]$SkipRestorePoint
+    [Alias('SkipWacOS')][switch]$SkipDesktop, [switch]$SkipProtect, [switch]$SkipUpdateNotice, [switch]$SkipBootLogo, [switch]$SkipSignIn, [switch]$SkipIcons, [switch]$SkipFastStartup, [switch]$SkipRestorePoint,
+    [string[]]$Include = @()
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'images.ps1')
@@ -42,6 +44,8 @@ $state = Read-State $UserStateFile
 # Parts left out: from the -Skip... options, plus (with -Yes, as janos update uses it) what was left out last time.
 $skip = @{ Desktop = [bool]$SkipDesktop; Protect = [bool]$SkipProtect; UpdateNotice = [bool]$SkipUpdateNotice; BootLogo = [bool]$SkipBootLogo; SignIn = [bool]$SkipSignIn; Icons = [bool]$SkipIcons; FastStartup = [bool]$SkipFastStartup; RestorePoint = [bool]$SkipRestorePoint }
 if ($Yes -and $state['Skips']) { foreach ($n in @($state['Skips'])) { if ($skip.ContainsKey([string]$n)) { $skip[[string]$n] = $true } } }
+$included = @($Include -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($n in $included) { foreach ($k in @($skip.Keys)) { if ($k -eq $n) { $skip[$k] = $false } } }
 $plan = [ordered]@{ Desktop = $false; InstallDesktop = $false; Protect = $false; UpdateNotice = $false; Sound = $null; Look = 'Keep'; Icons = $false; BootLogo = $false; Spinner = $true; FastStartup = -not $skip.FastStartup; SignIn = $false }
 
 $hasDesktop = Test-MacDesktop
@@ -53,7 +57,8 @@ if (-not $skip.Desktop) {
         if ($win.DesktopSupported) { $plan.InstallDesktop = Confirm-Choice 'Download and install the Mac desktop?' $true }
         else {
             Write-Host "The Mac desktop is made for Windows 11 22H2 or newer; on $($win.Name) parts of it may not work." -ForegroundColor Yellow
-            $plan.InstallDesktop = Confirm-Choice 'Try the Mac desktop anyway?' $false
+            # -Include Desktop (JanOSSetup.exe with the Mac desktop ticked) answers yes
+            $plan.InstallDesktop = Confirm-Choice 'Try the Mac desktop anyway?' ($included -contains 'Desktop')
         }
         $plan.Desktop = $plan.InstallDesktop
         if (-not $plan.InstallDesktop) { $skip.Desktop = $true }

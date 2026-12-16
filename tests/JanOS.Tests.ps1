@@ -240,3 +240,34 @@ Describe 'windowless task launcher' {
         (Get-Content -LiteralPath $out) | Should -Be 'update|check|-Notify|two words'
     }
 }
+
+Describe 'setup wizard' {
+    It 'has every text of English in every language, and English first' {
+        $langs = [ordered]@{}; $cur = $null
+        foreach ($line in [IO.File]::ReadAllLines((Join-Path $Root 'setup\languages.txt'), [Text.Encoding]::UTF8)) {
+            $l = $line.Trim()
+            if (-not $l -or $l.StartsWith('#')) { continue }
+            if ($l -match '^\[(.+)\]$') { $cur = $Matches[1]; $langs[$cur] = @{}; continue }
+            $i = $l.IndexOf('=')
+            if ($i -gt 0) { $langs[$cur][$l.Substring(0, $i)] = $l.Substring($i + 1) }
+        }
+        @($langs.Keys)[0] | Should -Be 'en'
+        $langs.Count | Should -BeGreaterThan 15
+        $english = @($langs['en'].Keys | Where-Object { 'name', 'font', 'rtl' -notcontains $_ })
+        foreach ($code in $langs.Keys) {
+            $missing = @($english | Where-Object { -not $langs[$code][$_] })
+            "$code missing: $($missing -join ', ')" | Should -Be "$code missing: "
+            $langs[$code]['name'] | Should -Not -BeNullOrEmpty
+        }
+    }
+    It 'leaves out only parts the installer knows' {
+        $cs = Get-Content -LiteralPath (Join-Path $Root 'setup\JanOSSetup.cs') -Raw
+        $names = [regex]::Matches([regex]::Match($cs, 'PartNames = \{([^}]+)\}').Groups[1].Value, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value }
+        @($names).Count | Should -Be 8
+        $t = $null; $e = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'src\install.ps1'), [ref]$t, [ref]$e)
+        $params = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        foreach ($n in $names) { $params | Should -Contain "Skip$n" }
+        $params | Should -Contain 'Include'
+    }
+}

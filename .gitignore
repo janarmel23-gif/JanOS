@@ -2,6 +2,9 @@
 assets/my-boot-logo.*
 assets/my-startup-sound.*
 
+# JanOSSetup.exe built by setup\build.ps1 (the release workflow publishes it)
+/JanOSSetup.exe
+
 # Pictures, fonts and logs made on your own PC
 *.log
 *.bmp

@@ -58,6 +58,11 @@ jobs:
           New-JanOSBootLogo -Path (Join-Path $env:RUNNER_TEMP 'drawn.bmp')
           if (-not (Test-BootBmp (Join-Path $env:RUNNER_TEMP 'drawn.bmp'))) { exit 1 }
 
+      - name: JanOSSetup.exe builds and has every text in every language
+        run: |
+          .\setup\build.ps1 -Out (Join-Path $env:RUNNER_TEMP 'JanOSSetup.exe')
+          if (-not $?) { exit 1 }
+
       - name: Pester tests
         run: |
           Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser -Force -SkipPublisherCheck

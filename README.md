@@ -47,6 +47,22 @@ See [Shorter maker logo](#optional-a-shorter-maker-logo) to make that first logo
 
 ## Install
 
+### Easiest: JanOSSetup.exe
+
+Download **JanOSSetup.exe** from [Releases](https://github.com/janarmel23-gif/JanOS/releases/latest) and double-click it.
+A setup wizard asks for your language, what to install and the look, then installs JanOS. It downloads the latest
+JanOS release itself and checks its SHA-256 first. Run it again later to update JanOS or to uninstall it.
+
+- **21 languages**: English (the default), Filipino, Español, Português (Brasil), Français, Deutsch, Italiano,
+  Nederlands, Polski, Türkçe, Русский, Українська, Bahasa Indonesia, Tiếng Việt, ไทย, हिन्दी, العربية, 日本語, 한국어,
+  简体中文, 繁體中文. The wizard is in your language; the JanOS window that shows each step is in English.
+- If Windows shows *"Windows protected your PC"*, click **More info** > **Run anyway**: the exe is not signed.
+- Then follow steps 5 to 7 below. The Mac desktop's own installer asks its questions in the JanOS window
+  (in Portuguese: **s** = yes, **n** = no, **1** = everything).
+- JanOSSetup.exe also works from inside the extracted JanOS folder: then it installs those files instead of downloading.
+
+To add a language, copy the `[en]` block in [`setup/languages.txt`](setup/languages.txt) and translate it.
+
 ### Quick install (one line)
 
 Open **PowerShell** (Start menu, type `powershell`, Enter) and paste:
@@ -128,6 +144,7 @@ GitHub (see `.gitignore`), so use only pictures you made or have the right to us
 .\install.cmd -Look Tahoe             # or Fast, or Keep
 .\install.cmd -SkipDesktop -SkipSignIn  # leave parts out; also -SkipBootLogo -SkipIcons -SkipFastStartup
                                        # -SkipRestorePoint -SkipProtect -SkipUpdateNotice
+.\install.cmd -Yes -Include Protect     # put back a part left out last time (-Yes otherwise keeps it out)
 ```
 
 ### Optional: a shorter maker logo
@@ -253,14 +270,15 @@ day, and `janos update` installs it.
 1. Change `$JanOSVersion` in `src/common.ps1`, for example to `1.3.0`, and push.
 2. Tag and push: `git tag v1.3.0` then `git push origin v1.3.0`.
 3. The *Release* workflow builds `JanOS-1.3.0.zip` and publishes it. GitHub shows its SHA-256, and the one-line
-   install and `janos update` check it.
+   install, `janos update` and JanOSSetup.exe check it. It also builds **JanOSSetup.exe** (from `setup/`) on a Windows
+   runner and adds it to the release. To try the wizard yourself: `powershell -ExecutionPolicy Bypass -File setup\build.ps1`.
 
 Every push is checked by the *Check* workflow. It parses the scripts in Windows PowerShell 5.1, runs
 PSScriptAnalyzer and the Pester tests (`tests/`), tests the boot logo, and dry-runs the installer on Windows Server 2022 (the Windows 10 path) and
 2025 (the Windows 11 path).
 
 If you publish JanOS under another GitHub name, change `$JanOSRepo` in `src/common.ps1` and the name in
-`get.ps1` and this README.
+`get.ps1`, `setup/JanOSSetup.cs` and this README.
 
 ## Credits and licenses
 

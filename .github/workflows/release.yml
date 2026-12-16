@@ -1,6 +1,7 @@
 # Makes a GitHub release when a version tag is pushed (for example: git tag v1.1.0 && git push origin v1.1.0).
 # The tag must match $JanOSVersion in src/common.ps1. The release gets JanOS-<version>.zip; GitHub publishes its
-# SHA-256, which get.ps1 and "janos update" check before installing.
+# SHA-256, which get.ps1, "janos update" and JanOSSetup.exe check before installing. It also gets JanOSSetup.exe,
+# the setup wizard, built on a Windows runner from setup/JanOSSetup.cs.
 name: Release
 
 on:
@@ -35,3 +36,24 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" "JanOS-$version.zip" --title "JanOS $version" --generate-notes
+
+  setup:
+    needs: release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build JanOSSetup.exe
+        run: |
+          .\setup\build.ps1 -Out .\JanOSSetup.exe
+          if (-not $?) { exit 1 }
+
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload $env:GITHUB_REF_NAME JanOSSetup.exe --clobber
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
