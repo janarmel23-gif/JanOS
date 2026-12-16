@@ -1294,11 +1294,18 @@ function Remove-MacDesktop {
 
     Invoke-Step 'Mac desktop' {
         Invoke-Change "run the Mac desktop's own uninstaller (it may show a Yes/No box about the icon cache: Yes is fine)" {
+            # its uninstaller asks the desktop to quit and gives up after 20 s; JanOS closes it first, with its update window
+            Stop-MacDesktop
+            Get-Process -Name "$($DesktopName)Setup" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$DesktopDir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
             $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $tool)
             $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
             $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
             $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-            $p = [Diagnostics.Process]::Start($psi)
+            # The answers' stream uses the console's input encoding; with a UTF-8 one that has a BOM, the BOM goes in
+            # front of the first answer and the uninstaller reads it as "no". So: UTF-8 without a BOM while it starts.
+            $inBefore = [Console]::InputEncoding
+            try { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } catch { }
+            try { $p = [Diagnostics.Process]::Start($psi) } finally { try { [Console]::InputEncoding = $inBefore } catch { } }
             foreach ($answer in 's', 's', '', '') { $p.StandardInput.WriteLine($answer) }   # remove: yes; its settings: yes; Enter
             $p.StandardInput.Close()
             $out = $p.StandardOutput.ReadToEnd()
@@ -1313,8 +1320,8 @@ function Remove-MacDesktop {
         Invoke-Change 'put the Windows taskbar and desktop icons back as they were before JanOS' {
             $state = Read-State $UserStateFile
             if ($state.ContainsKey('TaskbarAutoHideBefore')) { Set-TaskbarAutoHide ([bool]$state['TaskbarAutoHideBefore']) } else { Set-TaskbarAutoHide $false }
-            if ($state.ContainsKey('HideIconsBefore') -and $null -ne $state['HideIconsBefore']) { Set-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -Value ([int]$state['HideIconsBefore']) -Type DWord }
-            else { Remove-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -ErrorAction SilentlyContinue }
+            # the Windows desktop shows its icons again (a "before" noted by a later install may already say hidden)
+            Remove-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -ErrorAction SilentlyContinue
             foreach ($k in 'DesktopSettingsBefore', 'TaskbarAutoHideBefore', 'HideIconsBefore', 'DesktopInstalledByJanOS', 'LookAuto', 'LookPlugged', 'Icons') { $state.Remove($k) | Out-Null }
             $state['Skips'] = @(@($state['Skips']) + 'Desktop', 'Icons' | Where-Object { $_ } | Sort-Object -Unique)
             Save-State $state $UserStateFile
@@ -1325,6 +1332,21 @@ function Remove-MacDesktop {
         }
     }
     if ($script:Failures) { return 1 }
+    # what its uninstaller could not take away: its sign-in task when it was registered as administrator, and files
+    # still loaded into open apps (deleted at the next sign-in)
+    if (-not $script:DryRunMode -and (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue)) {
+        Unregister-ScheduledTask -TaskName $DesktopTask -Confirm:$false -ErrorAction SilentlyContinue
+        if (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue) {
+            Invoke-Step 'Mac desktop task' {
+                $code = Invoke-AdminPart 'uninstall-admin.ps1' @('DesktopTask')
+                if ($code) { throw "the administrator part ended with code $code" }
+            }
+        }
+    }
+    if (-not $script:DryRunMode -and (Test-Path -LiteralPath $DesktopDir)) {
+        Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce' -Name 'JanOS remove Mac desktop files' -Value ('cmd.exe /c rmdir /s /q "{0}"' -f $DesktopDir)
+        Write-Log "  A few of its files are still in use by open apps; they are deleted at your next sign-in." 'DarkGray'
+    }
     if (-not $script:DryRunMode) { Write-Log 'The Mac desktop is removed. JanOS updates will not install it again (to have it back: install.cmd).' 'Green' }
     return 0
 }

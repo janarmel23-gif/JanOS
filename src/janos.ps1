@@ -93,8 +93,9 @@ function Update-JanOS {
         $setup = Get-ChildItem -LiteralPath (Join-Path $tmp 'pkg') -Recurse -Filter install.ps1 | Where-Object { $_.Directory.Name -eq 'src' } | Select-Object -First 1
         if (-not $setup) { Write-Log 'The package has no src\install.ps1. Nothing was changed.' 'Red'; return 1 }
         # the same choices as last time: -Yes keeps the look, the boot picture and the parts left out
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup.FullName -Yes
-        return $LASTEXITCODE
+        # its output goes to the screen, not into this function's result (the exit code)
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup.FullName -Yes | Out-Host
+        return [int]$LASTEXITCODE
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

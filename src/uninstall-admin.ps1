@@ -1,5 +1,5 @@
 # JanOS uninstaller (administrator part). Started by uninstall.ps1 with one Windows prompt; not meant to be run alone.
-#   -Steps   comma list: Guard, SignIn, Icons, BootLogo, Spinner, FastStartup, Folders
+#   -Steps   comma list: Guard, SignIn, Icons, BootLogo, Spinner, FastStartup, Folders, DesktopTask
 param([string]$Steps = '', [string]$LogFile = '', [string]$UserDesktop = '', [switch]$DryRun)
 . (Join-Path $PSScriptRoot 'common.ps1')
 $script:DryRunMode = [bool]$DryRun
@@ -38,6 +38,14 @@ if ($todo -contains 'Icons') {
         Invoke-Change 'put the Windows icons back (the desktop''s tools\icones-sistema.ps1 -Desfazer)' {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool -Desfazer | Out-Null
             if ($LASTEXITCODE) { throw "icones-sistema.ps1 -Desfazer ended with code $LASTEXITCODE" }
+        }
+    }
+}
+
+if ($todo -contains 'DesktopTask') {
+    Invoke-Step 'Mac desktop task' {
+        Invoke-Change "remove the Mac desktop's sign-in task `"$DesktopTask`"" {
+            Unregister-ScheduledTask -TaskName $DesktopTask -Confirm:$false -ErrorAction Stop
         }
     }
 }
