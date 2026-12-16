@@ -7,6 +7,8 @@
 #   -SkipDesktop -SkipBootLogo -SkipSignIn -SkipIcons -SkipFastStartup -SkipRestorePoint -SkipProtect -SkipUpdateNotice
 #                       leave that part out
 #   -Include Desktop,Icons,Protect,...   put back parts left out last time (with -Yes, as JanOSSetup.exe uses it)
+#   -Language en|fil|es|...   the language of the messages (src\messages.txt); remembered for later updates. English
+#                       by default.
 # Startup sound: assets\my-startup-sound.wav (your own, never uploaded) plays at sign-in when it is there.
 # Boot picture, first found: -BootLogo, assets\my-boot-logo.* (your own, never uploaded), the picture used last time,
 # assets\boot-logo.png (the JanOS logo that comes with JanOS).
@@ -16,7 +18,8 @@ param(
     [ValidateSet('', 'Tahoe', 'Fast', 'Keep')][string]$Look = '',
     [switch]$Yes, [switch]$DryRun,
     [Alias('SkipWacOS')][switch]$SkipDesktop, [switch]$SkipProtect, [switch]$SkipUpdateNotice, [switch]$SkipBootLogo, [switch]$SkipSignIn, [switch]$SkipIcons, [switch]$SkipFastStartup, [switch]$SkipRestorePoint,
-    [string[]]$Include = @()
+    [string[]]$Include = @(),
+    [string]$Language = ''
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'images.ps1')
@@ -29,18 +32,20 @@ $script:LogFile = Join-Path $UserDir 'install.log'
 $work = Join-Path $env:TEMP ('janos-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $work | Out-Null
 
+$state = Read-State $UserStateFile
+if ($Language) { Set-JanOSLanguage $Language } elseif ($state['Language']) { Set-JanOSLanguage ([string]$state['Language']) } else { Set-JanOSLanguage 'en' }
+
 Write-Host ''
-Write-Host "  JanOS $JanOSVersion - Mac-style startup and desktop for Windows 10 and 11" -ForegroundColor White
+Write-Host ('  ' + (Get-Text 'header' $JanOSVersion)) -ForegroundColor White
 Write-Host ''
 $win = Get-WindowsInfo
 Write-Log ("JanOS {0} install{1} on {2} (build {3}), firmware {4}" -f $JanOSVersion, $(if ($DryRun) { ' (dry run)' } else { '' }), $win.Name, $win.Build, $(if ($win.Uefi) { 'UEFI' } else { 'Legacy BIOS' }))
-if ($win.Build -lt 10240) { Write-Log 'JanOS needs Windows 10 or 11.' 'Red'; exit 1 }
-if (-not $win.Is64) { Write-Log 'JanOS needs 64-bit Windows.' 'Red'; exit 1 }
-if ($BootLogo -and -not (Test-Path -LiteralPath $BootLogo)) { Write-Log "Picture not found: $BootLogo" 'Red'; exit 1 }
-if (Test-Admin) { Write-Log 'Note: install.cmd was started as administrator. It works, but the Mac desktop is installed for the account that runs it.' 'Yellow' }
+if ($win.Build -lt 10240) { Write-Log (Get-Text 'need_win') 'Red'; exit 1 }
+if (-not $win.Is64) { Write-Log (Get-Text 'need_64') 'Red'; exit 1 }
+if ($BootLogo -and -not (Test-Path -LiteralPath $BootLogo)) { Write-Log (Get-Text 'no_picture' $BootLogo) 'Red'; exit 1 }
+if (Test-Admin) { Write-Log (Get-Text 'as_admin') 'Yellow' }
 
 # ---------------------------------------------------------------- 1. choices (all questions first)
-$state = Read-State $UserStateFile
 # Parts left out: from the -Skip... options, plus (with -Yes, as janos update uses it) what was left out last time.
 $skip = @{ Desktop = [bool]$SkipDesktop; Protect = [bool]$SkipProtect; UpdateNotice = [bool]$SkipUpdateNotice; BootLogo = [bool]$SkipBootLogo; SignIn = [bool]$SkipSignIn; Icons = [bool]$SkipIcons; FastStartup = [bool]$SkipFastStartup; RestorePoint = [bool]$SkipRestorePoint }
 if ($Yes -and $state['Skips']) { foreach ($n in @($state['Skips'])) { if ($skip.ContainsKey([string]$n)) { $skip[[string]$n] = $true } } }
@@ -50,15 +55,15 @@ $plan = [ordered]@{ Desktop = $false; InstallDesktop = $false; Protect = $false;
 
 $hasDesktop = Test-MacDesktop
 if (-not $skip.Desktop) {
-    if ($hasDesktop) { $plan.Desktop = $true; Write-Log 'The Mac desktop is already installed.' 'Green' }
+    if ($hasDesktop) { $plan.Desktop = $true; Write-Log (Get-Text 'desktop_have') 'Green' }
     else {
-        Write-Host 'The Mac desktop: menu bar, Dock, Finder, Spotlight, Launchpad and Mac apps.'
-        Write-Host "$DesktopCredit JanOS downloads it from its official release."
-        if ($win.DesktopSupported) { $plan.InstallDesktop = Confirm-Choice 'Download and install the Mac desktop?' $true }
+        Write-Host (Get-Text 'desktop_what')
+        Write-Host (Get-Text 'desktop_credit')
+        if ($win.DesktopSupported) { $plan.InstallDesktop = Confirm-Choice (Get-Text 'q_desktop') $true }
         else {
-            Write-Host "The Mac desktop is made for Windows 11 22H2 or newer; on $($win.Name) parts of it may not work." -ForegroundColor Yellow
+            Write-Host (Get-Text 'desktop_old' $win.Name) -ForegroundColor Yellow
             # -Include Desktop (JanOSSetup.exe with the Mac desktop ticked) answers yes
-            $plan.InstallDesktop = Confirm-Choice 'Try the Mac desktop anyway?' ($included -contains 'Desktop')
+            $plan.InstallDesktop = Confirm-Choice (Get-Text 'q_desktop_try') ($included -contains 'Desktop')
         }
         $plan.Desktop = $plan.InstallDesktop
         if (-not $plan.InstallDesktop) { $skip.Desktop = $true }
@@ -71,45 +76,42 @@ if ($plan.Desktop) {
     else {
         $default = Get-DefaultLook
         $keepText = $default
-        if ($hasDesktop) { $keepText = 'keep ' + (Get-JanOSLook) }
+        if ($hasDesktop) { $keepText = Get-Text 'look_keep' (Get-JanOSLook) }
         if ($script:AssumeYes) { $a = '' }
         else {
             Write-Host ''
-            Write-Host 'Look:  1) Tahoe - Liquid Glass and real glass, the newest macOS look'
-            Write-Host '       2) Fast  - plain glass, lightest on the PC'
-            Write-Host "       (the glass stays frosted by itself on low-power PCs. Change it later: janos look tahoe|fast|auto)"
-            $a = Read-Host "1, 2 or Enter = $keepText"
+            Write-Host (Get-Text 'look_menu')
+            $a = Read-Host (Get-Text 'look_ask' $keepText)
         }
         switch ($a.Trim()) { '1' { $plan.Look = 'Tahoe' } '2' { $plan.Look = 'Fast' } default { if ($hasDesktop) { $plan.Look = 'Keep' } else { $plan.Look = $default } } }
     }
     # the sign-in screen
     $authuxBuilds = 26100, 26120, 26200, 26300
-    if (-not $skip.SignIn -and (Test-AuthUX)) { Write-Log 'Mac-style sign-in screen is already in use.' 'Green' }
+    if (-not $skip.SignIn -and (Test-AuthUX)) { Write-Log (Get-Text 'signin_have') 'Green' }
     elseif (-not $skip.SignIn -and $authuxBuilds -contains $win.Build) {
         Write-Host ''
-        Write-Host 'Mac-style sign-in and lock screen (AuthUX, comes with the Mac desktop).'
-        Write-Host 'If the sign-in screen ever fails: press Ctrl+Alt+Shift+W twice to get the Windows one back.'
-        $plan.SignIn = Confirm-Choice 'Use the Mac-style sign-in screen?' $true
+        Write-Host (Get-Text 'signin_what')
+        $plan.SignIn = Confirm-Choice (Get-Text 'q_signin') $true
         if (-not $plan.SignIn) { $skip.SignIn = $true }
-    } elseif (-not $skip.SignIn) { Write-Log "Mac-style sign-in screen: skipped (needs Windows 11 24H2 or newer, this is build $($win.Build))." 'DarkGray' }
+    } elseif (-not $skip.SignIn) { Write-Log (Get-Text 'signin_skip' $win.Build) 'DarkGray' }
 }
 
 # the boot picture
 $logo = $null
 if (-not $skip.BootLogo) {
-    if (-not $win.Uefi) { Write-Log 'Boot logo: skipped (this PC starts in Legacy BIOS mode; the logo needs UEFI).' 'Yellow' }
-    elseif (Test-BitLockerOn) { Write-Log 'Boot logo: skipped (BitLocker is on; changing the boot loader would ask for the recovery key).' 'Yellow' }
+    if (-not $win.Uefi) { Write-Log (Get-Text 'logo_legacy') 'Yellow' }
+    elseif (Test-BitLockerOn) { Write-Log (Get-Text 'logo_bitlocker') 'Yellow' }
     else {
         $plan.BootLogo = $true
         $assets = Join-Path $PackageDir 'assets'
         $mine = Get-ChildItem -LiteralPath $assets -File -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -eq 'my-boot-logo' } | Select-Object -First 1
         $installed = Get-ChildItem -LiteralPath (Join-Path $MachineDir 'HackBGRT') -Recurse -Filter splash.bmp -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($BootLogo) { $logo = @{ Path = $BootLogo; Kind = 'own'; Text = "your picture ($([IO.Path]::GetFileName($BootLogo)))" } }
+        if ($BootLogo) { $logo = @{ Path = $BootLogo; Kind = 'own'; Text = (Get-Text 'logo_yours' ([IO.Path]::GetFileName($BootLogo))) } }
         elseif ($DefaultLogo) { }
-        elseif ($mine) { $logo = @{ Path = $mine.FullName; Kind = 'own'; Text = "your picture (assets\$($mine.Name))" } }
-        elseif (Test-Path -LiteralPath $SavedLogo) { $logo = @{ Path = $SavedLogo; Kind = 'own'; Text = 'the boot picture you used last time' } }
-        elseif ($installed) { $logo = @{ Path = $installed.FullName; Kind = 'own'; Text = 'the boot picture already installed' } }
-        if (-not $logo) { $logo = @{ Path = (Join-Path $assets 'boot-logo.png'); Kind = 'builtin'; Text = 'the JanOS logo' } }
+        elseif ($mine) { $logo = @{ Path = $mine.FullName; Kind = 'own'; Text = (Get-Text 'logo_yours' "assets\$($mine.Name)") } }
+        elseif (Test-Path -LiteralPath $SavedLogo) { $logo = @{ Path = $SavedLogo; Kind = 'own'; Text = (Get-Text 'logo_last') } }
+        elseif ($installed) { $logo = @{ Path = $installed.FullName; Kind = 'own'; Text = (Get-Text 'logo_installed') } }
+        if (-not $logo) { $logo = @{ Path = (Join-Path $assets 'boot-logo.png'); Kind = 'builtin'; Text = (Get-Text 'logo_janos') } }
     }
 }
 $plan.RestorePoint = -not $skip.RestorePoint
@@ -119,16 +121,15 @@ if (-not $skip.Protect) {
     if ($state['Protect']) { $plan.Protect = $true }
     else {
         Write-Host ''
-        Write-Host 'JanOS Protect: moves known malware in Downloads, Desktop and Startup to the Recycle Bin, warns about'
-        Write-Host 'programs disguised as documents, and scans when the PC is idle (with Microsoft Defender).'
-        $plan.Protect = Confirm-Choice 'Turn on JanOS Protect?' $true
+        Write-Host (Get-Text 'protect_what')
+        $plan.Protect = Confirm-Choice (Get-Text 'q_protect') $true
         if (-not $plan.Protect) { $skip.Protect = $true }
     }
 }
 if (-not $skip.UpdateNotice) {
     if ($state['UpdateNotice']) { $plan.UpdateNotice = $true }
     else {
-        $plan.UpdateNotice = Confirm-Choice 'Show a notice when a new JanOS release is out?' $true
+        $plan.UpdateNotice = Confirm-Choice (Get-Text 'q_update') $true
         if (-not $plan.UpdateNotice) { $skip.UpdateNotice = $true }
     }
 }
@@ -136,29 +137,29 @@ $mySound = Get-ChildItem -LiteralPath (Join-Path $PackageDir 'assets') -File -Er
 if ($mySound) { $plan.Sound = $mySound.FullName }
 
 Write-Host ''
-Write-Host 'JanOS will:' -ForegroundColor White
-if ($plan.RestorePoint) { Write-Host '  - make a Windows restore point first' }
-if ($plan.InstallDesktop) { Write-Host '  - download and install the Mac desktop (official release, SHA-256 checked)' }
-if ($plan.Desktop) { Write-Host '  - show the battery percentage in the menu bar, hide the Windows taskbar and desktop icons at sign-in' }
-if ($plan.Look -ne 'Keep') { Write-Host "  - use the $($plan.Look) look" }
-if ($plan.Icons) { Write-Host '  - use Mac icons for folders, drives, Trash and file types' }
+Write-Host (Get-Text 'will') -ForegroundColor White
+if ($plan.RestorePoint) { Write-Host ('  - ' + (Get-Text 'will_restore')) }
+if ($plan.InstallDesktop) { Write-Host ('  - ' + (Get-Text 'will_desktop')) }
+if ($plan.Desktop) { Write-Host ('  - ' + (Get-Text 'will_taskbar')) }
+if ($plan.Look -ne 'Keep') { Write-Host ('  - ' + (Get-Text 'will_look' $plan.Look)) }
+if ($plan.Icons) { Write-Host ('  - ' + (Get-Text 'will_icons')) }
 if ($plan.BootLogo) {
-    Write-Host "  - show $($logo.Text) at power-on instead of the Windows logo (HackBGRT, SHA-256 checked)"
-    Write-Host '  - keep the boot logo in place after Windows updates (boot guard)'
+    Write-Host ('  - ' + (Get-Text 'will_logo' $logo.Text))
+    Write-Host ('  - ' + (Get-Text 'will_guard'))
 }
-Write-Host '  - hide the spinning dots under the boot logo'
-if ($plan.FastStartup) { Write-Host '  - turn on Fast Startup' }
-if ($plan.SignIn) { Write-Host '  - use the Mac-style sign-in and lock screen' }
-if ($plan.Protect) { Write-Host '  - turn on JanOS Protect' }
-if ($plan.UpdateNotice) { Write-Host '  - show a notice when a new JanOS release is out' }
-if ($plan.Sound) { Write-Host '  - play assets\my-startup-sound.wav when you sign in' }
-Write-Host '  - add the janos command (janos help lists it all) and Start menu shortcuts'
-Write-Host 'Windows asks once for administrator rights (restore point, boot logo, startup, system icons).'
-if (-not (Confirm-Choice 'Start?' $true)) { Write-Log 'Cancelled, nothing changed.'; exit 0 }
+Write-Host ('  - ' + (Get-Text 'will_dots'))
+if ($plan.FastStartup) { Write-Host ('  - ' + (Get-Text 'will_fast')) }
+if ($plan.SignIn) { Write-Host ('  - ' + (Get-Text 'will_signin')) }
+if ($plan.Protect) { Write-Host ('  - ' + (Get-Text 'will_protect')) }
+if ($plan.UpdateNotice) { Write-Host ('  - ' + (Get-Text 'will_update')) }
+if ($plan.Sound) { Write-Host ('  - ' + (Get-Text 'will_sound')) }
+Write-Host ('  - ' + (Get-Text 'will_janos'))
+Write-Host (Get-Text 'admin_once')
+if (-not (Confirm-Choice (Get-Text 'q_start') $true)) { Write-Log (Get-Text 'cancelled'); exit 0 }
 
 # ---------------------------------------------------------------- 2. the Mac desktop
 if ($plan.InstallDesktop) {
-    Invoke-Step 'Mac desktop' {
+    Invoke-Step (Get-Text 'step_desktop') {
         if ($script:DryRunMode) { Write-Log '  [dry run] would download the latest official Mac desktop release, check its SHA-256 and run its installer' 'DarkGray'; return }
         $rel = $null; $src = $null
         foreach ($s in $DesktopSources) {
@@ -172,31 +173,33 @@ if ($plan.InstallDesktop) {
         if (-not ([string]$asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) { throw 'the package has no SHA-256 to check' }
         $sha = $Matches[1].ToUpper()
         $zip = Join-Path $work ([IO.Path]::GetFileName([string]$asset.name))
-        Write-Log "  downloading the Mac desktop $($rel.tag_name) from $($src.Name)..."
+        Write-Log ('  ' + (Get-Text 'desktop_download' @($rel.tag_name, $src.Name)))
         Invoke-WebRequest -UseBasicParsing -Headers $UserAgentHeader -Uri $url -OutFile $zip
         if ((Get-FileSha256 $zip) -ne $sha) { throw 'the download does not match the published SHA-256; nothing was installed' }
-        Write-Log '  SHA-256 checked.' 'Green'
+        Write-Log ('  ' + (Get-Text 'sha_ok')) 'Green'
         $pkg = Join-Path $work 'desktop'
         Expand-Archive -LiteralPath $zip -DestinationPath $pkg -Force
         $setup = Get-ChildItem -LiteralPath $pkg -Recurse -Filter instalar.ps1 | Select-Object -First 1
         if (-not $setup) { throw 'the Mac desktop package has no instalar.ps1' }
-        Write-Host ''
-        Write-Host '  The Mac desktop installer asks its own questions in Portuguese:' -ForegroundColor Yellow
-        Write-Host '    s = yes, n = no. "O que instalar?" -> 1 (everything). "Baixar ..." = download fonts/sounds/cursor.'
-        Write-Host '    "Abrir ... sozinho toda vez que voce entrar no Windows?" -> s (start the Mac desktop at every sign-in).'
-        Write-Host ''
-        $p = Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $setup.FullName)) -WorkingDirectory $setup.DirectoryName -Wait -PassThru -NoNewWindow
-        if (-not (Test-MacDesktop)) { throw "the Mac desktop installer ended (code $($p.ExitCode)) but the Mac desktop is not there" }
+        # Its installer runs in its own silent mode (-Silencioso, made by its author for unattended runs): no questions,
+        # yes to everything JanOS used to tell people to answer (all of it, fonts, sounds, cursor, start at sign-in).
+        # What it prints goes to the log, so this window shows JanOS's messages in the chosen language.
+        Write-Log ('  ' + (Get-Text 'desktop_installing'))
+        $out = Join-Path $work 'desktop-out.txt'; $err = Join-Path $work 'desktop-err.txt'
+        $p = Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $setup.FullName), '-Silencioso') -WorkingDirectory $setup.DirectoryName -Wait -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+        $said = @(foreach ($f in $out, $err) { if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllLines($f, [Console]::OutputEncoding) } }) | Where-Object { $_.Trim() }
+        if ($script:LogFile -and $said) { Add-Content -LiteralPath $script:LogFile -Value ($said | ForEach-Object { "    desktop installer: $_" }) -Encoding UTF8 }
+        if (-not (Test-MacDesktop)) { throw "the Mac desktop installer ended (code $($p.ExitCode)) but the Mac desktop is not there: $(($said | Select-Object -Last 2) -join ' ')" }
         $state['DesktopInstalledByJanOS'] = $true
         Save-State $state $UserStateFile
-        Write-Log '  Mac desktop installed.' 'Green'
+        Write-Log ('  ' + (Get-Text 'desktop_done')) 'Green'
     }
     if (-not (Test-MacDesktop) -and -not $script:DryRunMode) { $plan.Desktop = $false; $plan.Icons = $false; $plan.SignIn = $false }
 }
 
 # ---------------------------------------------------------------- 3. desktop settings, look, Windows taskbar at sign-in
 if ($plan.Desktop) {
-    Invoke-Step 'Menu bar, look and Windows taskbar' {
+    Invoke-Step (Get-Text 'step_taskbar') {
         $want = @{ barra_bateria_estilo = 'separado'; ocultar_windows = '1' }
         if ($plan.Look -ne 'Keep') { foreach ($k in $Looks[$plan.Look].Keys) { $want[$k] = $Looks[$plan.Look][$k] } }
         # While the desktop runs it turns auto-hide off and keeps the real choice in barra_windows_ocultar_antes.
@@ -204,9 +207,7 @@ if ($plan.Desktop) {
         $desktopChoice = Get-DesktopSetting 'barra_windows_ocultar_antes'
         if ((Test-MacDesktopRunning) -and $null -ne $desktopChoice) { $autoHide = ($desktopChoice -eq '1') }
         $hideIcons = (Get-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -ErrorAction SilentlyContinue).HideIcons
-        $what = 'close the Mac desktop, set battery % beside the battery icon, hide Windows while it runs'
-        if ($plan.Look -ne 'Keep') { $what += ", use the $($plan.Look) look" }
-        Invoke-Change ($what + ', auto-hide the Windows taskbar, hide Windows desktop icons, start the Mac desktop') {
+        Invoke-Change (Get-Text 'do_taskbar') {
             Save-DesktopBefore $state @($want.Keys)
             Save-Before $state 'TaskbarAutoHideBefore' $autoHide
             Save-Before $state 'HideIconsBefore' $hideIcons
@@ -218,22 +219,22 @@ if ($plan.Desktop) {
             Set-TaskbarAutoHide $true
             Set-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -Value 1 -Type DWord
             Start-MacDesktop
-            if (Wait-DesktopSetting 'barra_windows_ocultar_antes' '1') { Write-Log '  The Mac desktop took over the taskbar setting.' 'Green' }
-            else { Write-Log '  The Mac desktop did not confirm the taskbar setting yet (it will at the next sign-in).' 'Yellow' }
+            if (Wait-DesktopSetting 'barra_windows_ocultar_antes' '1') { Write-Log ('  ' + (Get-Text 'taskbar_ok')) 'Green' }
+            else { Write-Log ('  ' + (Get-Text 'taskbar_later')) 'Yellow' }
         }
     }
 }
 
 # ---------------------------------------------------------------- 4. Mac icons (the .ico files the desktop's icon tool needs)
 if ($plan.Icons) {
-    Invoke-Step 'Mac icons' {
+    Invoke-Step (Get-Text 'step_icons') {
         $target = Join-Path $DesktopDir 'bin\icones-sistema'
         if ($script:DryRunMode -and -not (Test-MacDesktop)) { Write-Log '  [dry run] would make the Mac icons from the pictures the Mac desktop installs, then point Windows to them' 'DarkGray'; return }
         if ($script:DryRunMode) { $target = Join-Path $work 'icons-test' }
         $r = New-SystemIconSet -IconRoot (Join-Path $DesktopDir 'icones') -OutDir $target
-        Write-Log ("  {0} icons made{1}" -f $r.Made, $(if ($script:DryRunMode) { " (test copy in $target)" } else { '' }))
+        Write-Log ('  ' + (Get-Text 'icons_made' $r.Made) + $(if ($script:DryRunMode) { " (test copy in $target)" } else { '' }))
         if ($r.Missing.Count) { throw ("no picture for: " + ($r.Missing -join ', ') + '. Icons left as they are.') }
-        Invoke-Change 'point Windows to the Mac icons (the desktop''s tools\icones-sistema.ps1)' {
+        Invoke-Change (Get-Text 'do_icons') {
             & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $DesktopDir 'tools\icones-sistema.ps1') | Out-Null
             if ($LASTEXITCODE) { throw "icones-sistema.ps1 ended with code $LASTEXITCODE" }
             $state['Icons'] = $true
@@ -245,11 +246,11 @@ if ($plan.Icons) {
 # ---------------------------------------------------------------- 5. boot logo picture
 $script:BootBmp = ''
 if ($plan.BootLogo) {
-    Invoke-Step 'Boot logo picture' {
+    Invoke-Step (Get-Text 'step_logo') {
         $screen = Get-ScreenSize
         $bmp = Join-Path $work 'splash.bmp'
         New-BootBmp -Source $logo.Path -Kind $logo.Kind -Path $bmp -ScreenWidth $screen.Width -ScreenHeight $screen.Height
-        Write-Log ("  ready: {0} ({1})" -f $logo.Text, $bmp)
+        Write-Log ('  ' + (Get-Text 'logo_ready' $logo.Text))
         if (-not $script:DryRunMode -and $logo.Path -ne $SavedLogo) { Copy-Item -LiteralPath $bmp -Destination $SavedLogo -Force }
         $script:BootBmp = $bmp
     }
@@ -265,14 +266,14 @@ if ($plan.FastStartup) { $steps += 'FastStartup' }
 if ($plan.Icons -and ($state['Icons'] -or $script:DryRunMode)) { $steps += 'IconsExtra' }
 if ($plan.SignIn) { $steps += 'SignIn' }
 if ($plan.BootLogo -or $plan.Spinner) { $steps += 'Guard' }
-Invoke-Step 'Administrator part' {
+Invoke-Step (Get-Text 'step_admin') {
     $code = Invoke-AdminPart 'install-admin.ps1' $steps -Bmp $script:BootBmp
     if ($code) { throw "the administrator part ended with code $code (details in $($script:LogFile))" }
 }
 
 # ---------------------------------------------------------------- 7. the janos command and Start menu shortcuts
-Invoke-Step 'janos command' {
-    Invoke-Change "copy JanOS to $AppDir, add the janos command and Start menu shortcuts" {
+Invoke-Step (Get-Text 'step_janos') {
+    Invoke-Change (Get-Text 'do_copy' $AppDir) {
         if ($PackageDir.TrimEnd('\') -ne $AppDir.TrimEnd('\')) {
             New-Item -ItemType Directory -Force (Join-Path $AppDir 'src'), (Join-Path $AppDir 'assets') | Out-Null
             New-Item -ItemType Directory -Force (Join-Path $AppDir 'rules') | Out-Null
@@ -291,22 +292,23 @@ Invoke-Step 'janos command' {
         New-JanOSShortcuts
         $state['Shortcuts'] = $true
         $state['Version'] = $JanOSVersion
+        $state['Language'] = $script:JanOSLanguage
         $state['Skips'] = @($skip.Keys | Where-Object { $skip[$_] } | Sort-Object)
         Save-State $state $UserStateFile
     }
 }
 
 # ---------------------------------------------------------------- 8. extras (tasks for this account, run from the copy in $AppDir)
-if ($plan.Protect) { Invoke-Step 'JanOS Protect' { [void](Set-Protect $true) } }
-if ($plan.UpdateNotice) { Invoke-Step 'Update notice' { Set-UpdateNotice $true } }
-if ($plan.Sound) { Invoke-Step 'Startup sound' { if (Set-StartupSound $plan.Sound) { throw 'not set' } } }
+if ($plan.Protect) { Invoke-Step (Get-Text 'step_protect') { [void](Set-Protect $true) } }
+if ($plan.UpdateNotice) { Invoke-Step (Get-Text 'step_update') { Set-UpdateNotice $true } }
+if ($plan.Sound) { Invoke-Step (Get-Text 'step_sound') { if (Set-StartupSound $plan.Sound) { throw 'not set' } } }
 if (-not $script:DryRunMode) { [void](Update-JanOSTaskActions) }   # tasks of older versions: no terminal window at sign-in
 if (-not $script:DryRunMode) { $state = Read-State $UserStateFile; $state['Skips'] = @($skip.Keys | Where-Object { $skip[$_] } | Sort-Object); Save-State $state $UserStateFile }
 
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
-if ($script:DryRunMode) { Write-Log 'Dry run finished. Nothing was changed.' 'Green' }
-elseif ($script:Failures) { Write-Log 'JanOS is installed, but some parts failed (see above). Run install.cmd again after fixing them.' 'Yellow' }
-else { Write-Log 'JanOS is installed. Restart the PC to see the new startup. Check it any time: janos status (in a new window).' 'Green' }
-Write-Log "Log: $($script:LogFile)" 'DarkGray'
+if ($script:DryRunMode) { Write-Log (Get-Text 'done_dry') 'Green' }
+elseif ($script:Failures) { Write-Log (Get-Text 'done_partial') 'Yellow' }
+else { Write-Log (Get-Text 'done_ok') 'Green' }
+Write-Log (Get-Text 'log' $script:LogFile) 'DarkGray'
 exit [int]($script:Failures -gt 0)

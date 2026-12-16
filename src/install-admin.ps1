@@ -1,8 +1,9 @@
 # JanOS installer (administrator part). Started by install.ps1 with one Windows prompt; not meant to be run alone.
 #   -Steps   comma list: RestorePoint, BootLogo, Spinner, FastStartup, IconsExtra, SignIn, Guard, WindowsUpdate,
 #            FoldersOn, FoldersOff, FoldersAllow (-Data: the program)
-param([string]$Steps = '', [string]$LogFile = '', [string]$UserDesktop = '', [string]$Bmp = '', [string]$Data = '', [switch]$DryRun)
+param([string]$Steps = '', [string]$LogFile = '', [string]$UserDesktop = '', [string]$Bmp = '', [string]$Data = '', [switch]$DryRun, [string]$Language = '')
 . (Join-Path $PSScriptRoot 'common.ps1')
+Set-JanOSLanguage $Language
 $script:DryRunMode = [bool]$DryRun
 $script:LogFile = $LogFile
 if ($UserDesktop) { $DesktopDir = $UserDesktop }   # the account that ran the installer (may differ from the administrator)
@@ -22,7 +23,7 @@ if (-not $DryRun) { Initialize-MachineDir }
 
 # ---------------------------------------------------------------- restore point (before anything changes)
 if ($todo -contains 'RestorePoint') {
-    Invoke-Step 'Restore point' {
+    Invoke-Step (Get-Text 'a_restore') {
         Invoke-Change 'make a Windows restore point "Before JanOS" (turns on System Protection for drive C: if it is off)' {
             $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
             $freq = (Get-ItemProperty $k -Name SystemRestorePointCreationFrequency -ErrorAction SilentlyContinue).SystemRestorePointCreationFrequency
@@ -50,7 +51,7 @@ if ($todo -contains 'RestorePoint') {
 
 # ---------------------------------------------------------------- boot logo (HackBGRT)
 if ($todo -contains 'BootLogo') {
-    Invoke-Step 'Boot logo' {
+    Invoke-Step (Get-Text 'a_logo') {
         $secure = $false
         try { $secure = [bool](Confirm-SecureBootUEFI -ErrorAction Stop) } catch { }
         if ($secure) {
@@ -99,7 +100,7 @@ if ($todo -contains 'BootLogo') {
 
 # ---------------------------------------------------------------- spinning dots
 if ($todo -contains 'Spinner') {
-    Invoke-Step 'Boot dots' {
+    Invoke-Step (Get-Text 'a_dots') {
         $before = Get-BootDotsSetting
         Invoke-Change 'hide the spinning dots (bcdedit {globalsettings} custom:16000069 true)' {
             if (-not $mstate.ContainsKey('SpinnerSet')) { $mstate['SpinnerBefore'] = $before }
@@ -113,7 +114,7 @@ if ($todo -contains 'Spinner') {
 
 # ---------------------------------------------------------------- Fast Startup
 if ($todo -contains 'FastStartup') {
-    Invoke-Step 'Fast Startup' {
+    Invoke-Step (Get-Text 'a_fast') {
         $powerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power'
         $bootKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
         $hib = (Get-ItemProperty $powerKey -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled
@@ -134,7 +135,7 @@ if ($todo -contains 'FastStartup') {
 
 # ---------------------------------------------------------------- Mac icons for user folders and the system folder icon
 if ($todo -contains 'IconsExtra') {
-    Invoke-Step 'Mac icons (folders, system)' {
+    Invoke-Step (Get-Text 'a_icons') {
         $tool = Join-Path $DesktopDir 'tools\icones-sistema-extra.ps1'
         if (-not $script:DryRunMode -and -not (Test-Path -LiteralPath $tool)) { throw "the desktop's icon tool was not found ($tool)" }
         Invoke-Change 'set Mac icons on Documents, Pictures, Music, Videos and the default folder icon (the desktop''s tools\icones-sistema-extra.ps1)' {
@@ -146,7 +147,7 @@ if ($todo -contains 'IconsExtra') {
 
 # ---------------------------------------------------------------- Mac-style sign-in screen (AuthUX, ships with the Mac desktop)
 if ($todo -contains 'SignIn') {
-    Invoke-Step 'Mac-style sign-in screen' {
+    Invoke-Step (Get-Text 'a_signin') {
         if (Test-AuthUX) { Write-Log '  already in use, left as it is.' 'Green'; return }
         $tool = Join-Path $DesktopDir 'tools\authux\instalar.ps1'
         if (-not $script:DryRunMode -and -not (Test-Path -LiteralPath $tool)) { throw "AuthUX not found in the Mac desktop ($tool)" }
@@ -161,7 +162,7 @@ if ($todo -contains 'SignIn') {
 
 # ---------------------------------------------------------------- boot guard: keeps the logo and hidden dots after Windows updates
 if ($todo -contains 'Guard') {
-    Invoke-Step 'Boot guard' {
+    Invoke-Step (Get-Text 'a_guard') {
         if (-not ($mstate['BootLogo'] -or $mstate['SpinnerSet'] -or $script:DryRunMode)) { Write-Log '  nothing to guard (no boot logo, dots not set).' 'DarkGray'; return }
         Invoke-Change "check the boot logo and dots at every startup and sign-in (task `"$GuardTaskName`", runs as SYSTEM)" {
             $guard = Join-Path $MachineDir 'guard.ps1'
@@ -185,7 +186,7 @@ if ($todo -contains 'Guard') {
 
 # ---------------------------------------------------------------- private folders (Defender Controlled folder access)
 if ($todo -contains 'FoldersOn' -or $todo -contains 'FoldersOff' -or $todo -contains 'FoldersAllow') {
-    Invoke-Step 'Private folders' {
+    Invoke-Step (Get-Text 'a_folders') {
         $now = [int](Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess
         if ($todo -contains 'FoldersOn') {
             Invoke-Change 'turn on Controlled folder access (Windows Security > Ransomware protection)' {
@@ -212,7 +213,7 @@ if ($todo -contains 'FoldersOn' -or $todo -contains 'FoldersOff' -or $todo -cont
 
 # ---------------------------------------------------------------- Windows updates (janos windows-update)
 if ($todo -contains 'WindowsUpdate') {
-    Invoke-Step 'Windows updates' {
+    Invoke-Step (Get-Text 'a_winupdate') {
         if ($script:DryRunMode) { Write-Log '  [dry run] would download and install the updates Windows Update offers' 'DarkGray'; return }
         $session = New-Object -ComObject Microsoft.Update.Session
         $session.ClientApplicationID = 'JanOS'

@@ -354,7 +354,8 @@ class SetupForm : Form
         detail.Text = "";
         bool uninstall = modeUninstall.Checked;
         string installArgs = InstallArguments();
-        var t = new Thread(delegate () { Work(uninstall, installArgs); });
+        string language = lang.Code;
+        var t = new Thread(delegate () { Work(uninstall, installArgs, language); });
         t.IsBackground = true;
         t.Start();
     }
@@ -375,7 +376,7 @@ class SetupForm : Form
         return b.ToString();
     }
 
-    void Work(bool uninstall, string installArgs)
+    void Work(bool uninstall, string installArgs, string language)
     {
         string tmp = null;
         try
@@ -394,6 +395,8 @@ class SetupForm : Form
                 script = Path.Combine(pkg, @"src\install.ps1");
             }
             if (cancelRequested) { throw new OperationCanceledException(); }
+            // the JanOS window speaks the language chosen here (JanOS 1.2.7 and newer read -Language)
+            if (File.ReadAllText(script).Contains("[string]$Language")) { installArgs += " -Language " + language; }
             UI(delegate
             {
                 installerRunning = true;

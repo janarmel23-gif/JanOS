@@ -9,7 +9,7 @@ on the user's own PC, from its official source.
 - License: WacOS Source-Available License. It allows personal, non-commercial use and forbids
   redistribution, repacks and reuse of its code. JanOS does not copy, change or redistribute
   any part of WacOS. It downloads the official release package, checks the SHA-256 published with it, and runs
-  WacOS's own installer. It also runs WacOS's own tools on the PC where WacOS is installed:
+  WacOS's own installer in its own unattended mode (`instalar.ps1 -Silencioso`), keeping what it prints in JanOS's log. It also runs WacOS's own tools on the PC where WacOS is installed:
   tools\icones-sistema.ps1, tools\icones-sistema-extra.ps1, tools\authux, tools\desinstalar.ps1.
 - The Mac icon files JanOS converts to .ico are the ones WacOS installed on the same PC. They stay on that PC.
 - For anything beyond personal use, ask the author: https://github.com/renzyxx

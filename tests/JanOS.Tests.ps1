@@ -260,6 +260,38 @@ Describe 'setup wizard' {
             $langs[$code]['name'] | Should -Not -BeNullOrEmpty
         }
     }
+    It 'has every installer message in every language, with the same {0} places' {
+        $langs = [ordered]@{}; $cur = $null
+        foreach ($line in [IO.File]::ReadAllLines((Join-Path $Root 'src\messages.txt'), [Text.Encoding]::UTF8)) {
+            $l = $line.Trim()
+            if (-not $l -or $l.StartsWith('#')) { continue }
+            if ($l -match '^\[(.+)\]$') { $cur = $Matches[1]; $langs[$cur] = @{}; continue }
+            $i = $l.IndexOf('=')
+            if ($i -gt 0) { $langs[$cur][$l.Substring(0, $i)] = $l.Substring($i + 1) }
+        }
+        @($langs.Keys)[0] | Should -Be 'en'
+        foreach ($code in $langs.Keys) {
+            foreach ($k in $langs['en'].Keys) {
+                "$code $k" | Should -Not -Be "$code $k missing" -Because ([string]$langs[$code][$k])
+                $langs[$code][$k] | Should -Not -BeNullOrEmpty -Because "$code $k"
+                $want = @([regex]::Matches($langs['en'][$k], '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object -Unique) -join ''
+                $got = @([regex]::Matches($langs[$code][$k], '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object -Unique) -join ''
+                "$code $k $got" | Should -Be "$code $k $want"
+            }
+        }
+        $used = foreach ($f in 'install.ps1', 'uninstall.ps1', 'common.ps1', 'install-admin.ps1', 'uninstall-admin.ps1') {
+            [regex]::Matches((Get-Content -LiteralPath (Join-Path $Root "src\$f") -Raw), "Get-Text '(\w+)'") | ForEach-Object { $_.Groups[1].Value }
+        }
+        foreach ($k in $used) { $langs['en'].Keys | Should -Contain $k }
+    }
+    It 'texts come in the language asked for, English by default' {
+        Set-JanOSLanguage 'de'
+        Get-Text 'q_start' | Should -Be 'Starten?'
+        Get-Text 'header' '9.9' | Should -BeLike 'JanOS 9.9 *'
+        Set-JanOSLanguage 'xx'
+        $script:JanOSLanguage | Should -Be 'en'
+        Get-Text 'q_start' | Should -Be 'Start?'
+    }
     It 'leaves out only parts the installer knows' {
         $cs = Get-Content -LiteralPath (Join-Path $Root 'setup\JanOSSetup.cs') -Raw
         $names = [regex]::Matches([regex]::Match($cs, 'PartNames = \{([^}]+)\}').Groups[1].Value, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value }

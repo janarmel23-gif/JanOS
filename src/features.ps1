@@ -1264,6 +1264,31 @@ function Set-Optimize {
     }
 }
 
+# ---------------------------------------------------------------- the Mac desktop's own uninstaller, answered here
+# It asks in Portuguese; JanOS answers (yes, remove; yes, its settings too; Enter) and keeps what it says in the log, so
+# no Portuguese question shows. Throws when the Mac desktop is still there afterwards.
+function Invoke-DesktopUninstaller {
+    param([string]$Tool)
+    # its uninstaller asks the desktop to quit and gives up after 20 s; JanOS closes it first, with its update window
+    Stop-MacDesktop
+    Get-Process -Name "$($DesktopName)Setup" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$DesktopDir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $Tool)
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    # The answers' stream uses the console's input encoding; with a UTF-8 one that has a BOM, the BOM goes in
+    # front of the first answer and the uninstaller reads it as "no". So: UTF-8 without a BOM while it starts.
+    $inBefore = [Console]::InputEncoding
+    try { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } catch { }
+    try { $p = [Diagnostics.Process]::Start($psi) } finally { try { [Console]::InputEncoding = $inBefore } catch { } }
+    foreach ($answer in 's', 's', '', '') { $p.StandardInput.WriteLine($answer) }   # remove: yes; its settings: yes; Enter
+    $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ($out -split "`r?`n" | Where-Object { $_ } | ForEach-Object { "    desktop uninstaller: $_" }) -Encoding UTF8 }
+    if (Test-MacDesktop) { throw "the Mac desktop is still installed; its uninstaller said: $(($out -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 2) -join ' ')" }
+}
+
 # ---------------------------------------------------------------- janos desktop remove: back to the Windows taskbar
 # Takes the Mac desktop off this PC and keeps the rest of JanOS. Order: the Mac icons first (their undo tool is in the
 # desktop's folder), then the desktop's own uninstaller (its questions are answered here: yes, remove; yes, its
@@ -1294,24 +1319,7 @@ function Remove-MacDesktop {
 
     Invoke-Step 'Mac desktop' {
         Invoke-Change "run the Mac desktop's own uninstaller (it may show a Yes/No box about the icon cache: Yes is fine)" {
-            # its uninstaller asks the desktop to quit and gives up after 20 s; JanOS closes it first, with its update window
-            Stop-MacDesktop
-            Get-Process -Name "$($DesktopName)Setup" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$DesktopDir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-            $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $tool)
-            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
-            $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-            # The answers' stream uses the console's input encoding; with a UTF-8 one that has a BOM, the BOM goes in
-            # front of the first answer and the uninstaller reads it as "no". So: UTF-8 without a BOM while it starts.
-            $inBefore = [Console]::InputEncoding
-            try { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } catch { }
-            try { $p = [Diagnostics.Process]::Start($psi) } finally { try { [Console]::InputEncoding = $inBefore } catch { } }
-            foreach ($answer in 's', 's', '', '') { $p.StandardInput.WriteLine($answer) }   # remove: yes; its settings: yes; Enter
-            $p.StandardInput.Close()
-            $out = $p.StandardOutput.ReadToEnd()
-            $p.WaitForExit()
-            if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ($out -split "`r?`n" | Where-Object { $_ } | ForEach-Object { "    desktop uninstaller: $_" }) -Encoding UTF8 }
-            if (Test-MacDesktop) { throw "the Mac desktop is still installed; its uninstaller said: $(($out -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 2) -join ' ')" }
+            Invoke-DesktopUninstaller $tool
         }
     }
     if ($script:Failures) { return 1 }

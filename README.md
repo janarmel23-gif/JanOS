@@ -55,13 +55,15 @@ JanOS release itself and checks its SHA-256 first. Run it again later to update 
 
 - **21 languages**: English (the default), Filipino, Español, Português (Brasil), Français, Deutsch, Italiano,
   Nederlands, Polski, Türkçe, Русский, Українська, Bahasa Indonesia, Tiếng Việt, ไทย, हिन्दी, العربية, 日本語, 한국어,
-  简体中文, 繁體中文. The wizard is in your language; the JanOS window that shows each step is in English.
+  简体中文, 繁體中文. The wizard and the JanOS window that shows each step both use the language you pick, and
+  `janos update` keeps it. (`install.cmd -Language de` does the same without the wizard.)
 - If Windows shows *"Windows protected your PC"*, click **More info** > **Run anyway**: the exe is not signed.
-- Then follow steps 5 to 7 below. The Mac desktop's own installer asks its questions in the JanOS window
-  (in Portuguese: **s** = yes, **n** = no, **1** = everything).
+- Then follow steps 5 to 7 below. Nothing asks questions in Portuguese any more: JanOS installs the Mac desktop
+  with its own unattended mode (everything, fonts, sounds, cursor, start at sign-in) and keeps its output in the log.
 - JanOSSetup.exe also works from inside the extracted JanOS folder: then it installs those files instead of downloading.
 
-To add a language, copy the `[en]` block in [`setup/languages.txt`](setup/languages.txt) and translate it.
+To add a language, copy the `[en]` block in [`setup/languages.txt`](setup/languages.txt) (the wizard) and in
+[`src/messages.txt`](src/messages.txt) (the installer window) and translate them.
 
 ### Quick install (one line)
 
@@ -104,7 +106,7 @@ Then follow steps 4 to 7 below.
 
 | Question | What it means |
 |---|---|
-| Download and install the Mac desktop? | Answer **y**. Its own installer then asks in Portuguese: **s** = yes, **n** = no. Type **1** for everything, and **s** to start it at every sign-in. |
+| Download and install the Mac desktop? | Answer **y**. JanOS installs all of it (fonts, sounds, cursor, start at every sign-in) with no more questions. |
 | Look: 1, 2 or Enter | **1 = Tahoe**: Liquid Glass, the newest macOS look. **2 = Fast**: plain, best for low-power PCs. Enter takes the suggestion for your PC. |
 | Use the Mac-style sign-in screen? | Windows 11 24H2 or newer only. If it ever fails, press **Ctrl+Alt+Shift+W** twice to get the Windows one back. |
 | Turn on JanOS Protect? | The malware shield ([below](#janos-protect)). **y** is the default. |

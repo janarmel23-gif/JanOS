@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$JanOSVersion = '1.2.6'
+$JanOSVersion = '1.2.7'
 # The GitHub repository JanOS updates itself from (owner/name). Change it if you publish JanOS under another name.
 $JanOSRepo = 'janarmel23-gif/JanOS'
 $script:Failures = 0
@@ -50,6 +50,40 @@ $DesktopCredit = "The Mac desktop is separate software by renzyxx, free for pers
 # Names of earlier JanOS versions in state.json, read under their new names.
 $StateRenames = @{ "$($DesktopName)SettingsBefore" = 'DesktopSettingsBefore'; "$($DesktopName)InstalledByJanOS" = 'DesktopInstalledByJanOS' }
 
+# ---------------------------------------------------------------- the language of the installer's messages
+# The texts are in src\messages.txt (UTF-8, so this file stays plain ASCII): [code], then key=value lines. English is
+# the default and fills in any text a language does not have. {0}, {1}... are filled in by Get-Text.
+$script:Texts = $null
+$script:JanOSLanguage = 'en'
+function Set-JanOSLanguage {
+    param([string]$Code)
+    $all = @{}; $cur = $null
+    $file = Join-Path $SrcDir 'messages.txt'
+    if (Test-Path -LiteralPath $file) {
+        foreach ($line in [IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8)) {
+            $l = $line.Trim()
+            if (-not $l -or $l.StartsWith('#')) { continue }
+            if ($l -match '^\[(.+)\]$') { $cur = $Matches[1]; $all[$cur] = @{}; continue }
+            $i = $l.IndexOf('=')
+            if ($cur -and $i -gt 0) { $all[$cur][$l.Substring(0, $i).Trim()] = $l.Substring($i + 1).Trim().Replace('\n', "`n") }
+        }
+    }
+    if (-not $Code -or -not $all.ContainsKey($Code)) { $Code = 'en' }
+    $script:JanOSLanguage = $Code
+    $t = @{}
+    foreach ($c in @('en', $Code)) { if ($all.ContainsKey($c)) { foreach ($k in $all[$c].Keys) { $t[$k] = $all[$c][$k] } } }
+    $script:Texts = $t
+}
+
+function Get-Text {
+    param([string]$Key, [object[]]$Arguments = @())
+    if ($null -eq $script:Texts) { Set-JanOSLanguage 'en' }
+    $s = [string]$script:Texts[$Key]
+    if (-not $s) { $s = $Key }
+    if ($Arguments.Count) { $s = $s -f $Arguments }
+    return $s
+}
+
 # ---------------------------------------------------------------- logging, prompts, state
 function Write-Log {
     param([string]$Message, [string]$Color = 'Gray')
@@ -62,18 +96,19 @@ function Write-Log {
 function Confirm-Choice {
     param([string]$Question, [bool]$Default = $true)
     if ($script:AssumeYes) { return $Default }
-    $hint = '[y/N]'
-    if ($Default) { $hint = '[Y/n]' }
+    $hint = Get-Text 'hint_no'
+    if ($Default) { $hint = Get-Text 'hint_yes' }
     $a = Read-Host "$Question $hint"
     if ([string]::IsNullOrWhiteSpace($a)) { return $Default }
-    return (@('y', 'yes') -contains $a.Trim().ToLower())
+    $yes = @('y', 'yes') + @((Get-Text 'yes_words') -split ',' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+    return ($yes -contains $a.Trim().ToLower())
 }
 
 # Runs one step; a failing step is logged and the next steps still run.
 function Invoke-Step {
     param([string]$Title, [scriptblock]$Body)
     Write-Log "[$Title]" 'Cyan'
-    try { & $Body } catch { $script:Failures++; Write-Log "  failed: $($_.Exception.Message)" 'Red' }
+    try { & $Body } catch { $script:Failures++; Write-Log ('  ' + (Get-Text 'failed' $_.Exception.Message)) 'Red' }
 }
 
 # Makes a change, or only says what it would do in a dry run.
@@ -262,13 +297,13 @@ function Wait-DesktopSetting {
 function Invoke-AdminPart {
     param([string]$Script, [string[]]$Steps, [string]$Bmp = '', [string]$Data = '')
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $SrcDir $Script)),
-        '-Steps', ($Steps -join ','), '-LogFile', ('"{0}"' -f $script:LogFile), '-UserDesktop', ('"{0}"' -f $DesktopDir))
+        '-Steps', ($Steps -join ','), '-LogFile', ('"{0}"' -f $script:LogFile), '-UserDesktop', ('"{0}"' -f $DesktopDir), '-Language', $script:JanOSLanguage)
     if ($Bmp) { $argList += @('-Bmp', ('"{0}"' -f $Bmp)) }
     if ($Data) { $argList += @('-Data', ('"{0}"' -f $Data)) }
     if ($script:DryRunMode) { $argList += '-DryRun' }
     if ((Test-Admin) -or $script:DryRunMode) { $p = Start-Process powershell -ArgumentList $argList -Wait -PassThru -NoNewWindow }
     else {
-        Write-Log '  waiting for the Windows administrator prompt (click Yes)...' 'Yellow'
+        Write-Log ('  ' + (Get-Text 'admin_wait')) 'Yellow'
         $p = Start-Process powershell -ArgumentList $argList -Verb RunAs -Wait -PassThru
     }
     return $p.ExitCode
