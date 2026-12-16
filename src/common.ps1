@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$JanOSVersion = '1.2.0'
+$JanOSVersion = '1.2.1'
 # The GitHub repository JanOS updates itself from (owner/name). Change it if you publish JanOS under another name.
 $JanOSRepo = 'janarmel23-gif/JanOS'
 $script:Failures = 0
@@ -45,7 +45,7 @@ $DesktopSources = @(
     @{ Name = 'GitLab'; Manifest = "https://gitlab.com/renzyx/$DesktopName/-/raw/main/atualizacao.json"; Origin = "https://gitlab.com/renzyx/$DesktopName/" }
 )
 $DesktopReleasePage = "https://github.com/renzyxreal/$DesktopName/releases/latest"
-$DesktopCredit = "The Mac desktop is $DesktopName by renzyxx, separate software, free for personal, non-commercial use under its own license."
+$DesktopCredit = "The Mac desktop is separate software by renzyxx, free for personal, non-commercial use under its own license."
 
 # Names of earlier JanOS versions in state.json, read under their new names.
 $StateRenames = @{ "$($DesktopName)SettingsBefore" = 'DesktopSettingsBefore'; "$($DesktopName)InstalledByJanOS" = 'DesktopInstalledByJanOS' }
