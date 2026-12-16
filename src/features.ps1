@@ -43,7 +43,13 @@ function Get-JanOSScript {
 
 function Get-CurrentUserId { [Security.Principal.WindowsIdentity]::GetCurrent().Name }
 
-function New-LogonTrigger { New-ScheduledTaskTrigger -AtLogOn -User (Get-CurrentUserId) }
+# -Delay (e.g. PT3M): work that can wait keeps out of the way of the sign-in, when the desktop and apps start.
+function New-LogonTrigger {
+    param([string]$Delay = '')
+    $t = New-ScheduledTaskTrigger -AtLogOn -User (Get-CurrentUserId)
+    if ($Delay) { $t.Delay = $Delay }
+    return $t
+}
 
 # Runs "janos <Arguments>" hidden, as this account, at the given triggers.
 # ---------------------------------------------------------------- small native programs, built on this PC
@@ -186,7 +192,7 @@ function Set-UpdateNotice {
     $state = Read-State $UserStateFile
     if ($On) {
         Invoke-Change "check for a new JanOS release at sign-in and every day, and show a notice (task `"$($TaskNames.Update)`"; it installs nothing by itself)" {
-            Register-JanOSTask $TaskNames.Update 'update check -Notify' @((New-LogonTrigger), (New-ScheduledTaskTrigger -Daily -At '12:00')) 'JanOS: shows a notice when a new JanOS release is out (checked at sign-in and every day). It installs nothing by itself.'
+            Register-JanOSTask $TaskNames.Update 'update check -Notify' @((New-LogonTrigger 'PT3M'), (New-ScheduledTaskTrigger -Daily -At '12:00')) 'JanOS: shows a notice when a new JanOS release is out (checked at sign-in and every day). It installs nothing by itself.'
             $state['UpdateNotice'] = $true
             Save-State $state $UserStateFile
         }
@@ -389,7 +395,7 @@ function Set-Look {
         if (-not $state['LookAuto']) { return 0 }
         $p = Get-PowerInfo
         $want = Get-LookForPower $p.HasBattery $p.OnBattery ([string]$state['LookPlugged'])
-        if ((Get-JanOSLook) -ne $want) { Set-DesktopLook $want }
+        if ((Get-JanOSLook) -ne $want -or -not (Test-LookSet)) { Set-DesktopLook $want }
         return 0
     }
     if (-not $r) {
@@ -416,7 +422,7 @@ function Set-Look {
             $state['LookPlugged'] = $plugged
             Save-State $state $UserStateFile
             $want = Get-LookForPower $p.HasBattery $p.OnBattery $plugged
-            if ((Get-JanOSLook) -ne $want) { Set-DesktopLook $want } else { Write-Log "Look stays $want for now." 'Green' }
+            if ((Get-JanOSLook) -ne $want -or -not (Test-LookSet)) { Set-DesktopLook $want } else { Write-Log "Look stays $want for now." 'Green' }
         }
         return 0
     }
@@ -670,12 +676,53 @@ function New-JanOSShortcuts {
     $sh = New-Object -ComObject WScript.Shell
     $cmd = "$env:SystemRoot\System32\cmd.exe"
     $janos = Join-Path $AppDir 'janos.cmd'
-    foreach ($s in @(@('JanOS status', 'status'), @('JanOS doctor', 'doctor'))) {
+    # /k keeps the window open to read; /c closes it when done
+    foreach ($s in @(@('JanOS status', 'status', '/k'), @('JanOS doctor', 'doctor', '/k'), @('Restart JanOS', 'restart', '/c'))) {
         $l = $sh.CreateShortcut((Join-Path $StartMenuDir "$($s[0]).lnk"))
-        $l.TargetPath = $cmd; $l.Arguments = ('/k "{0}" {1}' -f $janos, $s[1]); $l.WorkingDirectory = $AppDir; $l.Save()
+        $l.TargetPath = $cmd; $l.Arguments = ('{2} "{0}" {1}' -f $janos, $s[1], $s[2]); $l.WorkingDirectory = $AppDir; $l.Save()
     }
     $l = $sh.CreateShortcut((Join-Path $StartMenuDir 'Uninstall JanOS.lnk'))
     $l.TargetPath = Join-Path $AppDir 'uninstall.cmd'; $l.WorkingDirectory = $AppDir; $l.Save()
+}
+
+# janos restart (and the Restart JanOS shortcut): closes the Mac desktop and opens it again as this account, to clear
+# a stuck menu or a slow desktop. One started with administrator rights can only be closed with them: Windows asks once.
+function Restart-MacDesktop {
+    if (-not (Test-MacDesktop)) { Write-Host 'The Mac desktop is not installed.' -ForegroundColor Yellow; return 1 }
+    Write-Log 'Restarting the Mac desktop...'
+    Stop-MacDesktop
+    if (Test-MacDesktopRunning) {
+        Write-Log '  it runs with administrator rights: click Yes in the Windows prompt to close it' 'Yellow'
+        Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList ('-NoProfile -Command "Stop-Process -Name {0} -Force -ErrorAction SilentlyContinue"' -f $DesktopProcess)
+        Start-Sleep -Milliseconds 700
+    }
+    Start-MacDesktop
+    if (Test-MacDesktopRunning) { Write-Log 'Mac desktop restarted.' 'Green'; return 0 }
+    Write-Log 'The Mac desktop did not start again. Sign out and in, or run: janos doctor' 'Red'
+    return 1
+}
+
+# janos screenshot windows|mac: which tool takes screenshots. windows = the Windows Snipping Tool alone, the lightest:
+# the desktop's own Mac screenshot tool stops running in the background (captura_mac=0). mac = the desktop's tool again.
+function Set-ScreenshotTool {
+    param([string]$Tool)
+    if (-not (Test-MacDesktop)) { Write-Host 'The Mac screenshot tool is part of the Mac desktop, which is not installed.' -ForegroundColor Yellow; return 1 }
+    $now = if ((Get-DesktopSetting 'captura_mac') -eq '0') { 'windows' } else { 'mac' }
+    switch ($Tool.ToLower()) {
+        'windows' { $value = '0'; $what = 'take screenshots with the Windows Snipping Tool only (the Mac screenshot tool stops running)' }
+        'mac' { $value = $null; $what = 'take screenshots with the Mac desktop''s screenshot tool again' }
+        default { Write-Host "Use: janos screenshot windows | mac   (now: $now; windows is lighter on a slow PC)"; return [int]($Tool -ne '') }
+    }
+    Invoke-Change "$what (the Mac desktop closes and opens again)" {
+        $state = Read-State $UserStateFile
+        Save-DesktopBefore $state @('captura_mac')
+        Save-State $state $UserStateFile
+        Stop-MacDesktop
+        Set-DesktopSettings @{ captura_mac = $value }
+        Start-MacDesktop
+        Write-Log "Screenshots: $($Tool.ToLower())." 'Green'
+    }
+    return 0
 }
 
 function Add-JanOSToPath {
@@ -813,6 +860,11 @@ function Invoke-Doctor {
         else {
             if (-not (Test-MacDesktopRunning)) { & $add 'The Mac desktop is not running.' { Start-MacDesktop } $null }
             $checked++
+            $checked++
+            if (-not (Test-LookSet)) {
+                $fit = Get-DefaultLook
+                & $add "No look is set (a reinstall of the Mac desktop resets it), so the desktop runs its own heavier default." ([scriptblock]::Create("Set-DesktopLook '$fit'")) $null
+            }
             if ((Get-DesktopSetting 'barra_bateria_estilo') -ne 'separado' -or (Get-DesktopSetting 'ocultar_windows') -ne '1') {
                 & $add 'The battery % or the hidden Windows taskbar setting was changed.' { Stop-MacDesktop; Set-DesktopSettings @{ barra_bateria_estilo = 'separado'; ocultar_windows = '1' }; Start-MacDesktop } $null
             }
@@ -820,12 +872,8 @@ function Invoke-Doctor {
     }
     if ($state['Icons'] -and (Test-MacDesktop)) {
         $checked++
-        $icon = [string](Get-ItemProperty 'HKCU:\Software\Classes\Folder\DefaultIcon' -ErrorAction SilentlyContinue).'(default)'
-        if ($icon -notlike '*icones-sistema*') {
-            & $add 'The Mac icons were replaced by the Windows ones.' {
-                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $DesktopDir 'tools\icones-sistema.ps1') | Out-Null
-                if ($LASTEXITCODE) { throw "the icon tool ended with code $LASTEXITCODE" }
-            } $null
+        if (-not (Test-MacIconsOn)) {
+            & $add 'The Mac icons were replaced by the Windows ones.' { [void](Clear-OrphanMacIcon); Invoke-DesktopIconTool 'icones-sistema.ps1' } $null
         }
     }
     # the janos command and shortcuts
@@ -840,7 +888,7 @@ function Invoke-Doctor {
         @{ On = $state['UpdateNotice']; Name = $TaskNames.Update; Fix = { Set-UpdateNotice $true } },
         @{ On = $state['AppearanceAuto']; Name = $TaskNames.Appearance; Fix = { $a = (Read-State $UserStateFile)['AppearanceAuto']; [void](Set-AppearanceMode 'auto' $a.Light $a.Dark) } },
         @{ On = $state['LookAuto']; Name = $TaskNames.Look; Fix = { [void](Set-Look 'auto') } },
-        @{ On = @($state['Watches'] | Where-Object { $_ }).Count; Name = $TaskNames.Watch; Fix = { Register-JanOSTask $TaskNames.Watch 'watch check -Notify' @((New-LogonTrigger), (New-ScheduledTaskTrigger -Daily -At '09:00'), (New-ScheduledTaskTrigger -Daily -At '18:00')) 'JanOS: checks the web pages you watch and shows a notice when they change.' } },
+        @{ On = @($state['Watches'] | Where-Object { $_ }).Count; Name = $TaskNames.Watch; Fix = { Register-JanOSTask $TaskNames.Watch 'watch check -Notify' @((New-LogonTrigger 'PT3M'), (New-ScheduledTaskTrigger -Daily -At '09:00'), (New-ScheduledTaskTrigger -Daily -At '18:00')) 'JanOS: checks the web pages you watch and shows a notice when they change.' } },
         @{ On = $state['StartupSound']; Name = $TaskNames.Sound; Fix = { Register-JanOSTask $TaskNames.Sound 'sound play' @(New-LogonTrigger) 'JanOS: plays your startup sound when you sign in.' } }
     )
     if ((Get-OldStyleJanOSTasks).Count -and (Get-CSharpCompiler)) {
@@ -899,6 +947,22 @@ function Invoke-Doctor {
 }
 
 # ---------------------------------------------------------------- report: one zip for a bug report
+# The Mac desktop's own watchdog writes a line to bin\shell.log each time its interface stops answering for a second or
+# more (a click or a menu then does nothing until it answers again), and a crash dump (travou-*.dmp) for a long one.
+# Returns the count and the longest since the desktop started, or $null when there is no log.
+function Get-MacDesktopFreeze {
+    $log = Join-Path $DesktopDir 'bin\shell.log'
+    if (-not (Test-Path -LiteralPath $log)) { return $null }
+    $lines = @(Get-Content -LiteralPath $log -Encoding UTF8 -ErrorAction SilentlyContinue)
+    if (-not $lines.Count) { return $null }
+    $ms = @($lines | ForEach-Object { if ($_ -match '^\d\d:\d\d:\d\d sentinela: a interface voltou depois de (\d+) ms') { [int]$Matches[1] } })
+    [pscustomobject]@{
+        Count     = $ms.Count
+        LongestMs = [int]($ms | Measure-Object -Maximum).Maximum
+        Since     = if ($lines[0] -match '^(\d\d:\d\d)') { $Matches[1] } else { '?' }
+    }
+}
+
 function New-JanOSReport {
     param([scriptblock]$Status)
     $stamp = Get-Date -Format 'yyyyMMdd-HHmm'
@@ -911,6 +975,16 @@ function New-JanOSReport {
             if ($f[0] -and (Test-Path -LiteralPath $f[0])) { Copy-Item -LiteralPath $f[0] -Destination (Join-Path $tmp $f[1]) -ErrorAction SilentlyContinue }
         }
         if ($Status) { (& $Status 6>&1 | Out-String -Width 200) | Set-Content -LiteralPath (Join-Path $tmp 'status.txt') -Encoding UTF8 }
+        # the Mac desktop's own logs and freeze dumps: what its author needs for a freeze or a crash
+        $deskBin = Join-Path $DesktopDir 'bin'
+        if (Test-Path -LiteralPath $deskBin) {
+            $deskDir = Join-Path $tmp 'mac-desktop'
+            New-Item -ItemType Directory -Force $deskDir | Out-Null
+            Get-ChildItem -LiteralPath $deskBin -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.log' -or $_.Name -like 'versao.txt' } |
+                Copy-Item -Destination $deskDir -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $deskBin -Filter 'travou-*.dmp' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 3 |
+                Copy-Item -Destination $deskDir -ErrorAction SilentlyContinue
+        }
         $win = Get-WindowsInfo
         $lines = @(
             "JanOS $JanOSVersion",
@@ -925,7 +999,8 @@ function New-JanOSReport {
         Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $dest -Force
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
     Write-Log "Report saved: $dest" 'Green'
-    Write-Host '  It has the JanOS logs and settings, and your Windows user name in file paths. Look inside before you share it.' -ForegroundColor DarkGray
+    Write-Host '  It has the JanOS logs and settings, the Mac desktop''s logs and its newest freeze dumps (mac-desktop folder: the dumps hold' -ForegroundColor DarkGray
+    Write-Host '  some of its memory), and your Windows user name in file paths. Look inside before you share it.' -ForegroundColor DarkGray
     return 0
 }
 
@@ -1141,7 +1216,7 @@ function Invoke-PageWatch {
                 $state['Watches'] = @($list)
                 Save-State $state $UserStateFile
                 if (-not (Test-JanOSTask $WatchTask)) {
-                    Register-JanOSTask $WatchTask 'watch check -Notify' @((New-LogonTrigger), (New-ScheduledTaskTrigger -Daily -At '09:00'), (New-ScheduledTaskTrigger -Daily -At '18:00')) 'JanOS: checks the web pages you watch and shows a notice when they change.'
+                    Register-JanOSTask $WatchTask 'watch check -Notify' @((New-LogonTrigger 'PT3M'), (New-ScheduledTaskTrigger -Daily -At '09:00'), (New-ScheduledTaskTrigger -Daily -At '18:00')) 'JanOS: checks the web pages you watch and shows a notice when they change.'
                 }
             }
             if ($script:DryRunMode) { return 0 }
@@ -1197,8 +1272,29 @@ $OptimizeTweaks = @(
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR'; Name = 'AppCaptureEnabled'; Value = 0; Type = 'DWord'; Text = '' },
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338389Enabled'; Value = 0; Type = 'DWord'; Text = 'stop Windows tips and suggestions running in the background' },
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SystemPaneSuggestionsEnabled'; Value = 0; Type = 'DWord'; Text = '' },
-    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SoftLandingEnabled'; Value = 0; Type = 'DWord'; Text = '' }
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SoftLandingEnabled'; Value = 0; Type = 'DWord'; Text = '' },
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'EnableTransparency'; Value = 0; Type = 'DWord'; Text = 'turn off Windows transparency (less work for the graphics chip)' },
+    @{ Path = 'HKCU:\Control Panel\Desktop\WindowMetrics'; Name = 'MinAnimate'; Value = '0'; Type = 'String'; Text = 'open, minimize and maximize windows without the slow animation' },
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarAnimations'; Value = 0; Type = 'DWord'; Text = '' },
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search'; Name = 'BingSearchEnabled'; Value = 0; Type = 'DWord'; Text = 'no web results in Windows search (less work in the background)' }
 )
+
+# janos optimize on, and the installer on a low-end PC: applies $OptimizeTweaks, noting the values from before
+function Enable-Optimize {
+    $state = Read-State $UserStateFile
+    $before = @{}
+    if ($state['OptimizeBefore']) { foreach ($p in $state['OptimizeBefore'].PSObject.Properties) { $before[$p.Name] = $p.Value } }
+    foreach ($t in $OptimizeTweaks) {
+        $id = "$($t.Path)|$($t.Name)"
+        if (-not $before.ContainsKey($id)) { $before[$id] = (Get-ItemProperty -Path $t.Path -Name $t.Name -ErrorAction SilentlyContinue).($t.Name) }
+        if (-not (Test-Path $t.Path)) { New-Item -Path $t.Path -Force | Out-Null }
+        Set-ItemProperty -Path $t.Path -Name $t.Name -Value $t.Value -Type $t.Type
+    }
+    $state['OptimizeBefore'] = [pscustomobject]$before
+    $state['Optimize'] = $true
+    Save-State $state $UserStateFile
+    if ($state['Protect']) { [void](Build-ProtectWatcher) }
+}
 
 function Get-ProcessMemoryMB {
     param([string[]]$Names)
@@ -1217,18 +1313,7 @@ function Set-Optimize {
             foreach ($t in $OptimizeTweaks) { if ($t.Text) { Write-Host "  - $($t.Text)" } }
             Write-Host '  - keep JanOS Protect as a small native program (a few MB instead of ~80 MB)'
             Invoke-Change 'apply them (janos optimize off undoes them)' {
-                $before = @{}
-                if ($state['OptimizeBefore']) { foreach ($p in $state['OptimizeBefore'].PSObject.Properties) { $before[$p.Name] = $p.Value } }
-                foreach ($t in $OptimizeTweaks) {
-                    $id = "$($t.Path)|$($t.Name)"
-                    if (-not $before.ContainsKey($id)) { $before[$id] = (Get-ItemProperty -Path $t.Path -Name $t.Name -ErrorAction SilentlyContinue).($t.Name) }
-                    if (-not (Test-Path $t.Path)) { New-Item -Path $t.Path -Force | Out-Null }
-                    Set-ItemProperty -Path $t.Path -Name $t.Name -Value $t.Value -Type $t.Type
-                }
-                $state['OptimizeBefore'] = [pscustomobject]$before
-                $state['Optimize'] = $true
-                Save-State $state $UserStateFile
-                if ($state['Protect']) { [void](Build-ProtectWatcher) }
+                Enable-Optimize
                 Write-Log 'Optimized. The menu and sign-in changes take effect at your next sign-in.' 'Green'
             }
             return 0
@@ -1253,6 +1338,11 @@ function Set-Optimize {
             Write-Row 'Optimize' $(if ($state['Optimize']) { 'on (janos optimize off to undo)' } else { 'off (janos optimize on)' }) $(if ($state['Optimize']) { $true } else { $null })
             $desk = Get-ProcessMemoryMB @($DesktopProcess)
             if ($null -ne $desk) { Write-Row 'Mac desktop' "$desk MB of memory (the Fast look is the lightest: janos look fast)" $null }
+            $f = Get-MacDesktopFreeze
+            if ($f) {
+                $text = if ($f.Count) { '{0} since it started at {1}, the longest {2:0.0} s (widgets with a clock make them more often)' -f $f.Count, $f.Since, ($f.LongestMs / 1000) } else { "none since it started at $($f.Since)" }
+                Write-Row 'Desktop freezes' $text $(if ($f.Count -gt 5) { $false } else { $null })
+            }
             $shield = Get-ProcessMemoryMB @('JanOSProtect')
             if ($null -ne $shield) { Write-Row 'JanOS Protect' "$shield MB of memory" $null }
             $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue

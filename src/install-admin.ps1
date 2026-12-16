@@ -139,8 +139,7 @@ if ($todo -contains 'IconsExtra') {
         $tool = Join-Path $DesktopDir 'tools\icones-sistema-extra.ps1'
         if (-not $script:DryRunMode -and -not (Test-Path -LiteralPath $tool)) { throw "the desktop's icon tool was not found ($tool)" }
         Invoke-Change 'set Mac icons on Documents, Pictures, Music, Videos and the default folder icon (the desktop''s tools\icones-sistema-extra.ps1)' {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool | Out-Null
-            if ($LASTEXITCODE) { throw "icones-sistema-extra.ps1 ended with code $LASTEXITCODE" }
+            Invoke-DesktopIconTool 'icones-sistema-extra.ps1'
         }
     }
 }

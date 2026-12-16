@@ -310,7 +310,7 @@ function Set-Protect {
     $state = Read-State $UserStateFile
     if ($On) {
         Invoke-Change "turn on JanOS Protect (tasks `"$($ProtectTasks.Watch)`" at sign-in and `"$($ProtectTasks.Scan)`" when the PC is idle)" {
-            Register-JanOSTask $ProtectTasks.Watch 'protect start' @(New-LogonTrigger) 'JanOS Protect: moves known malware in Downloads, Desktop and Startup to the Recycle Bin and warns about suspicious programs.' -NoTimeLimit
+            Register-JanOSTask $ProtectTasks.Watch 'protect start' @(New-LogonTrigger 'PT30S') 'JanOS Protect: moves known malware in Downloads, Desktop and Startup to the Recycle Bin and warns about suspicious programs.' -NoTimeLimit
             Register-JanOSTask $ProtectTasks.Scan 'protect scan -Quiet' @(New-ScheduledTaskTrigger -Daily -At '13:00') 'JanOS Protect Remediator: when the PC is awake and idle, updates the signatures, checks your folders and runs a Microsoft Defender quick scan.' -WhenIdle
             $state['Protect'] = $true
             Save-State $state $UserStateFile

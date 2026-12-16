@@ -37,8 +37,8 @@ if ($todo -contains 'Icons') {
         $tool = Join-Path $DesktopDir 'tools\icones-sistema.ps1'
         if (-not (Test-Path -LiteralPath $tool)) { throw "the desktop's icon tool was not found ($tool)" }
         Invoke-Change 'put the Windows icons back (the desktop''s tools\icones-sistema.ps1 -Desfazer)' {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool -Desfazer | Out-Null
-            if ($LASTEXITCODE) { throw "icones-sistema.ps1 -Desfazer ended with code $LASTEXITCODE" }
+            Invoke-DesktopIconTool 'icones-sistema.ps1' -Undo
+            [void](Clear-OrphanMacIcon)   # what an undo with no backup leaves on
         }
     }
 }

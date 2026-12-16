@@ -169,7 +169,7 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 |---|---|
 | `janos status` | What JanOS changed and whether each part still works |
 | `janos doctor` | Finds what broke (Mac desktop not running, boot guard, icons, tasks...) and fixes it |
-| `janos report` | A zip of the logs and settings on your Desktop, for a bug report |
+| `janos report` | A zip of the logs and settings on your Desktop, for a bug report. It also holds the Mac desktop's own logs and its newest freeze dumps, for a freeze or crash in the desktop itself (report those to its author) |
 | `janos look goldengate` / `tahoe` / `fast` / `auto` | The desktop look. **goldengate** = macOS 27: a smaller light-glass Dock, a see-through menu bar and smaller desktop icons. **auto** = Fast on battery, and the look you had (Golden Gate or Tahoe) when plugged in |
 | `janos glass clear` / `tinted` / `0`-`100` | Liquid Glass from clear to fully tinted, like the macOS 27 slider |
 | `janos icons small` / `smaller` / `default` | Size of the desktop icons |
@@ -183,7 +183,9 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 | `janos protect folders allow "C:\path\app.exe"` | Let an app you trust change the private folders |
 | `janos privacy` | Which apps used the camera, microphone, location or screen capture, and when (in use now is shown in yellow) |
 | `janos watch add <url> ["text"]` | A notice when the page changes, or when the text shows up or goes away (checked at sign-in, 9:00 and 18:00); `janos watch list`, `janos watch remove <n>` |
-| `janos optimize on` / `off` / `status` | Sign-in apps start without Windows' 10-second wait, menus open faster, Game Bar recording and Windows tips stop running in the background. `off` puts back each old value. `status` shows the memory JanOS and the Mac desktop use |
+| `janos optimize on` / `off` / `status` | Sign-in apps start without Windows' 10-second wait, menus open faster, no transparency (the Mac desktop's glass follows it) or window animations, Game Bar recording, Windows tips and web results in search stop running in the background. The installer turns it on by itself on a low-end PC (4 cores or fewer, or under 8 GB). `off` puts back each old value. `status` shows the memory JanOS and the Mac desktop use |
+| `janos restart` | Close the Mac desktop and open it again as your account: a stuck menu, a slow desktop. Also in the Start menu as **Restart JanOS** |
+| `janos screenshot windows` / `mac` | `windows`: screenshots with the Windows Snipping Tool only, the lightest (the desktop's Mac screenshot tool stops running in the background). `mac`: its Mac tool again |
 | `janos windows-update` | Checks Windows Update and installs what it offers, without opening Settings (one administrator prompt) |
 | `janos update` | Install the newest JanOS release (SHA-256 checked), keeping your choices |
 | `janos update check` | Only say whether a new JanOS release is out |
@@ -226,6 +228,12 @@ JanOS keeps its own footprint small: the shield is a ~3 MB native program, the o
 run for a moment and exit (nothing else stays in memory), and the Remediator scan runs only when the PC is idle.
 `janos optimize on` adds the Windows settings that make the PC feel quicker, all per account and all undone by
 `janos optimize off`. The **Fast** look is the lightest for the Mac desktop, and `janos look auto` uses it on battery.
+On a low-end PC, JanOS picks Fast and the speed settings by itself, and its own sign-in work (update check, page
+watch) waits 3 minutes so the desktop starts first. If screenshots lag, `janos screenshot windows`. Live desktop
+widgets (clocks with seconds, weather) cost a little all the time: untick the ones you do not need in their menu.
+If a click or a menu sometimes does nothing for a second, `janos optimize status` shows how often the desktop's own
+interface stopped answering. Those stops happen inside the Mac desktop (on this kind of PC mostly while a clock widget
+redraws); fewer clock widgets make them rarer, and `janos report` collects what its author needs to fix them.
 `janos optimize status` shows how much memory the Mac desktop and JanOS Protect use.
 
 JanOS does not touch Windows services, the page file, Defender or telemetry policies: those "tweaks" often break

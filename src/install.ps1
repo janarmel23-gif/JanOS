@@ -17,7 +17,7 @@ param(
     [switch]$DefaultLogo,
     [ValidateSet('', 'Tahoe', 'Fast', 'Keep')][string]$Look = '',
     [switch]$Yes, [switch]$DryRun,
-    [Alias('SkipWacOS')][switch]$SkipDesktop, [switch]$SkipProtect, [switch]$SkipUpdateNotice, [switch]$SkipBootLogo, [switch]$SkipSignIn, [switch]$SkipIcons, [switch]$SkipFastStartup, [switch]$SkipRestorePoint,
+    [Alias('SkipWacOS')][switch]$SkipDesktop, [switch]$SkipOptimize, [switch]$SkipProtect, [switch]$SkipUpdateNotice, [switch]$SkipBootLogo, [switch]$SkipSignIn, [switch]$SkipIcons, [switch]$SkipFastStartup, [switch]$SkipRestorePoint,
     [string[]]$Include = @(),
     [string]$Language = ''
 )
@@ -47,11 +47,11 @@ if (Test-Admin) { Write-Log (Get-Text 'as_admin') 'Yellow' }
 
 # ---------------------------------------------------------------- 1. choices (all questions first)
 # Parts left out: from the -Skip... options, plus (with -Yes, as janos update uses it) what was left out last time.
-$skip = @{ Desktop = [bool]$SkipDesktop; Protect = [bool]$SkipProtect; UpdateNotice = [bool]$SkipUpdateNotice; BootLogo = [bool]$SkipBootLogo; SignIn = [bool]$SkipSignIn; Icons = [bool]$SkipIcons; FastStartup = [bool]$SkipFastStartup; RestorePoint = [bool]$SkipRestorePoint }
+$skip = @{ Desktop = [bool]$SkipDesktop; Optimize = [bool]$SkipOptimize; Protect = [bool]$SkipProtect; UpdateNotice = [bool]$SkipUpdateNotice; BootLogo = [bool]$SkipBootLogo; SignIn = [bool]$SkipSignIn; Icons = [bool]$SkipIcons; FastStartup = [bool]$SkipFastStartup; RestorePoint = [bool]$SkipRestorePoint }
 if ($Yes -and $state['Skips']) { foreach ($n in @($state['Skips'])) { if ($skip.ContainsKey([string]$n)) { $skip[[string]$n] = $true } } }
 $included = @($Include -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($n in $included) { foreach ($k in @($skip.Keys)) { if ($k -eq $n) { $skip[$k] = $false } } }
-$plan = [ordered]@{ Desktop = $false; InstallDesktop = $false; Protect = $false; UpdateNotice = $false; Sound = $null; Look = 'Keep'; Icons = $false; BootLogo = $false; Spinner = $true; FastStartup = -not $skip.FastStartup; SignIn = $false }
+$plan = [ordered]@{ Optimize = $false; Desktop = $false; InstallDesktop = $false; Protect = $false; UpdateNotice = $false; Sound = $null; Look = 'Keep'; Icons = $false; BootLogo = $false; Spinner = $true; FastStartup = -not $skip.FastStartup; SignIn = $false }
 
 $hasDesktop = Test-MacDesktop
 if (-not $skip.Desktop) {
@@ -76,7 +76,7 @@ if ($plan.Desktop) {
     else {
         $default = Get-DefaultLook
         $keepText = $default
-        if ($hasDesktop) { $keepText = Get-Text 'look_keep' (Get-JanOSLook) }
+        if ($hasDesktop -and (Test-LookSet)) { $keepText = Get-Text 'look_keep' (Get-JanOSLook) }
         if ($script:AssumeYes) { $a = '' }
         else {
             Write-Host ''
@@ -85,6 +85,8 @@ if ($plan.Desktop) {
         }
         switch ($a.Trim()) { '1' { $plan.Look = 'Tahoe' } '2' { $plan.Look = 'Fast' } default { if ($hasDesktop) { $plan.Look = 'Keep' } else { $plan.Look = $default } } }
     }
+    # nothing to keep: no look is set, so the desktop runs its own default; use the one that suits this PC
+    if ($plan.Look -eq 'Keep' -and -not (Test-LookSet)) { $plan.Look = Get-DefaultLook }
     # the sign-in screen
     $authuxBuilds = 26100, 26120, 26200, 26300
     if (-not $skip.SignIn -and (Test-AuthUX)) { Write-Log (Get-Text 'signin_have') 'Green' }
@@ -118,6 +120,8 @@ $plan.RestorePoint = -not $skip.RestorePoint
 
 # the extras: malware shield, update notice, startup sound
 if (-not $skip.Protect) {
+    # speed settings (janos optimize): on by default on a low-end PC (4 cores or fewer, or under 8 GB), kept once on
+    $plan.Optimize = -not $skip.Optimize -and ([bool]$state['Optimize'] -or (Get-DefaultLook) -eq 'Fast')
     if ($state['Protect']) { $plan.Protect = $true }
     else {
         Write-Host ''
@@ -150,6 +154,7 @@ if ($plan.BootLogo) {
 Write-Host ('  - ' + (Get-Text 'will_dots'))
 if ($plan.FastStartup) { Write-Host ('  - ' + (Get-Text 'will_fast')) }
 if ($plan.SignIn) { Write-Host ('  - ' + (Get-Text 'will_signin')) }
+if ($plan.Optimize) { Write-Host ('  - ' + (Get-Text 'will_optimize')) }
 if ($plan.Protect) { Write-Host ('  - ' + (Get-Text 'will_protect')) }
 if ($plan.UpdateNotice) { Write-Host ('  - ' + (Get-Text 'will_update')) }
 if ($plan.Sound) { Write-Host ('  - ' + (Get-Text 'will_sound')) }
@@ -158,7 +163,7 @@ Write-Host (Get-Text 'admin_once')
 if (-not (Confirm-Choice (Get-Text 'q_start') $true)) { Write-Log (Get-Text 'cancelled'); exit 0 }
 # the steps below, for JanOSSetup.exe's progress bar (2 = the administrator part and the janos command)
 Add-SetupStep (2 + [int][bool]$plan.InstallDesktop + [int][bool]$plan.Desktop + [int][bool]$plan.Icons + [int][bool]$plan.BootLogo +
-    [int][bool]$plan.Protect + [int][bool]$plan.UpdateNotice + [int][bool]$plan.Sound)
+    [int][bool]$plan.Optimize + [int][bool]$plan.Protect + [int][bool]$plan.UpdateNotice + [int][bool]$plan.Sound)
 
 # ---------------------------------------------------------------- 2. the Mac desktop
 if ($plan.InstallDesktop) {
@@ -238,8 +243,9 @@ if ($plan.Icons) {
         Write-Log ('  ' + (Get-Text 'icons_made' $r.Made) + $(if ($script:DryRunMode) { " (test copy in $target)" } else { '' }))
         if ($r.Missing.Count) { throw ("no picture for: " + ($r.Missing -join ', ') + '. Icons left as they are.') }
         Invoke-Change (Get-Text 'do_icons') {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $DesktopDir 'tools\icones-sistema.ps1') | Out-Null
-            if ($LASTEXITCODE) { throw "icones-sistema.ps1 ended with code $LASTEXITCODE" }
+            $orphans = Clear-OrphanMacIcon
+            if ($orphans) { Write-Log "  cleared $orphans Mac icon settings an earlier run left with no backup" }
+            Invoke-DesktopIconTool 'icones-sistema.ps1'
             $state['Icons'] = $true
             Save-State $state $UserStateFile
         }
@@ -302,6 +308,7 @@ Invoke-Step (Get-Text 'step_janos') {
 }
 
 # ---------------------------------------------------------------- 8. extras (tasks for this account, run from the copy in $AppDir)
+if ($plan.Optimize) { Invoke-Step (Get-Text 'step_optimize') { Invoke-Change (Get-Text 'will_optimize') { Enable-Optimize } } }
 if ($plan.Protect) { Invoke-Step (Get-Text 'step_protect') { [void](Set-Protect $true) } }
 if ($plan.UpdateNotice) { Invoke-Step (Get-Text 'step_update') { Set-UpdateNotice $true } }
 if ($plan.Sound) { Invoke-Step (Get-Text 'step_sound') { if (Set-StartupSound $plan.Sound) { throw 'not set' } } }

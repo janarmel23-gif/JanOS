@@ -22,7 +22,8 @@ function Show-Status {
     if (Test-MacDesktop) {
         if (Test-MacDesktopRunning) { Write-Row 'Mac desktop' 'installed, running' $true }
         else { Write-Row 'Mac desktop' 'installed, not running (it starts at sign-in)' $false }
-        Write-Row 'Look' ((Get-JanOSLook) + $(if ($state['LookAuto']) { " (automatic: Fast on battery, $(if ($state['LookPlugged']) { $state['LookPlugged'] } else { 'Tahoe' }) plugged in)" } else { '' })) $null
+        if (-not (Test-LookSet)) { Write-Row 'Look' "the desktop's own default (not set: janos look fast is the lightest)" $false }
+        else { Write-Row 'Look' ((Get-JanOSLook) + $(if ($state['LookAuto']) { " (automatic: Fast on battery, $(if ($state['LookPlugged']) { $state['LookPlugged'] } else { 'Tahoe' }) plugged in)" } else { '' })) $null }
         $battery = (Get-DesktopSetting 'barra_bateria_estilo') -eq 'separado'
         Write-Row 'Battery %' $(if ($battery) { 'shown beside the battery icon' } else { 'not shown' }) $battery
         $hidden = (Get-DesktopSetting 'barra_windows_ocultar_antes') -eq '1'
@@ -117,6 +118,8 @@ function Show-Help {
     Write-Host '  janos privacy                      which apps used the camera, microphone, location, screen'
     Write-Host '  janos watch add <url> ["text"]     a notice when a web page changes; also list, remove <n>'
     Write-Host '  janos optimize on|off|status       snappier menus and sign-in, less in the background'
+    Write-Host '  janos restart                      close the Mac desktop and open it again (a stuck menu, a slow desktop)'
+    Write-Host '  janos screenshot windows|mac       screenshots with the Windows Snipping Tool (lighter) or the Mac tool'
     Write-Host '  janos desktop remove               take the Mac desktop off this PC, keep the rest of JanOS'
     Write-Host '  janos windows-update               check for Windows updates and install them'
     Write-Host '  janos update                       install the newest JanOS release from GitHub'
@@ -147,6 +150,8 @@ switch ($Command.ToLower()) {
     'privacy' { $code = Show-PrivacyReport }
     'watch' { $code = Invoke-PageWatch $Value $Value2 $Value3 -Notify:$Notify }
     'optimize' { $code = Set-Optimize $Value }
+    'restart' { $code = Restart-MacDesktop }
+    'screenshot' { $code = Set-ScreenshotTool $Value }
     'desktop' {
         switch ($Value.ToLower()) {
             'remove' { $code = Remove-MacDesktop }

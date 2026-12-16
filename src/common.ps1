@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$JanOSVersion = '1.2.8'
+$JanOSVersion = '1.2.9'
 # The GitHub repository JanOS updates itself from (owner/name). Change it if you publish JanOS under another name.
 $JanOSRepo = 'janarmel23-gif/JanOS'
 $script:Failures = 0
@@ -244,6 +244,10 @@ $Looks = @{
     GoldenGate = @{ liquid_glass = '1'; vidro_real = '1'; liquid_estilo = 'nitido'; tamanho = '40'; dock_cor = 'clara'; dock_opacidade = '0.7'; barra_translucida = '1'; mesa_icone_tamanho = '48' }
 }
 
+# False when no look is set in the desktop's settings (never chosen, or a reinstall of the desktop reset them): the
+# desktop then runs its own default look, which is not the light Fast one.
+function Test-LookSet { $null -ne (Get-DesktopSetting 'liquid_glass') }
+
 function Get-JanOSLook {
     if ((Get-DesktopSetting 'liquid_glass') -ne '1') { return 'Fast' }
     if ((Get-DesktopSetting 'dock_cor') -eq 'clara' -and (Get-DesktopSetting 'barra_translucida') -eq '1') { return 'GoldenGate' }
@@ -278,8 +282,11 @@ function Stop-MacDesktop {
     Start-Sleep -Milliseconds 700
 }
 
+# Never as administrator: a desktop started with administrator rights (JanOS run from an administrator window) loses
+# clicks and keeps menus stuck, and the account itself can not close it any more. Explorer starts it as the account.
 function Start-MacDesktop {
     if (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName $DesktopTask }
+    elseif (Test-Admin) { Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"{0}"' -f $DesktopExe) }
     else { Start-Process -FilePath $DesktopExe -WorkingDirectory (Split-Path -Parent $DesktopExe) }
     for ($i = 0; $i -lt 30 -and -not (Test-MacDesktopRunning); $i++) { Start-Sleep -Milliseconds 500 }
 }
@@ -294,6 +301,69 @@ function Wait-DesktopSetting {
 }
 
 # Runs install-admin.ps1 or uninstall-admin.ps1 with one Windows administrator prompt. Returns its exit code.
+# ---------------------------------------------------------------- the Mac desktop's icon tools
+# They keep their backups (what their undo puts back) in <desktop>\docs. A reinstall of the desktop can leave that
+# folder out, and then a tool sets the icons and fails only when it saves the backup: so JanOS makes the folder first.
+# What the tool prints goes to the log.
+function Invoke-DesktopIconTool {
+    param([string]$Name, [switch]$Undo)
+    $tool = Join-Path $DesktopDir "tools\$Name"
+    if (-not (Test-Path -LiteralPath $tool)) { throw "the desktop's icon tool was not found ($tool)" }
+    New-Item -ItemType Directory -Force (Join-Path $DesktopDir 'docs') | Out-Null
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $tool))
+    if ($Undo) { $argList += '-Desfazer' }
+    $tmp = Join-Path $env:TEMP ('janos-icons-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    $p = Start-Process powershell -ArgumentList $argList -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$tmp.out" -RedirectStandardError "$tmp.err"
+    foreach ($f in "$tmp.out", "$tmp.err") {
+        if (-not (Test-Path -LiteralPath $f)) { continue }
+        foreach ($l in [IO.File]::ReadAllLines($f, [Console]::OutputEncoding)) {
+            if ($l.Trim() -and $script:LogFile) { try { Add-Content -LiteralPath $script:LogFile -Value ('{0}     icon tool: {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $l.Trim()) -Encoding UTF8 } catch { } }
+        }
+        Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+    }
+    if ($p.ExitCode) { throw "$Name ended with code $($p.ExitCode) (its messages are in $($script:LogFile))" }
+}
+
+function Test-MacIconsOn {
+    ([string](Get-ItemProperty 'HKCU:\Software\Classes\Folder\DefaultIcon' -ErrorAction SilentlyContinue).'(default)') -like '*\icones-sistema\*'
+}
+
+# Mac icons left on with no backup to undo them (an earlier run whose backup could not be saved): take out every
+# per-user icon setting that points to the desktop's icon folder, so Windows shows its own icons again and the tool
+# can start over and save a real backup. The Recycle Bin gets its Windows icons back. Returns how many were cleared.
+function Clear-OrphanMacIcon {
+    if (Test-Path -LiteralPath (Join-Path $DesktopDir 'docs\backup-icones-sistema.json')) { return 0 }
+    $hk = [Microsoft.Win32.Registry]::CurrentUser
+    $paths = New-Object System.Collections.Generic.List[string]
+    $explorer = 'Software\Microsoft\Windows\CurrentVersion\Explorer'
+    foreach ($parent in 'Software\Classes', 'Software\Classes\Applications\Explorer.exe\Drives', "$explorer\CLSID") {
+        $k = $hk.OpenSubKey($parent)
+        if (-not $k) { continue }
+        foreach ($n in $k.GetSubKeyNames()) { $paths.Add("$parent\$n\DefaultIcon") }
+        $k.Close()
+    }
+    $paths.Add("$explorer\Shell Icons")
+    $bin = '{645FF040-5081-101B-9F08-00AA002F954E}'
+    $count = 0
+    foreach ($path in $paths) {
+        $k = $hk.OpenSubKey($path, $true)
+        if (-not $k) { continue }
+        $cleared = 0
+        foreach ($v in $k.GetValueNames()) {
+            if ([string]$k.GetValue($v, '', 'DoNotExpandEnvironmentNames') -like '*\bin\icones-sistema\*') { $k.DeleteValue($v); $cleared++ }
+        }
+        if ($cleared -and $path -like "*$bin*") {
+            $windows = '%SystemRoot%\System32\imageres.dll,'
+            $k.SetValue('', $windows + '-54', 'ExpandString'); $k.SetValue('full', $windows + '-54', 'ExpandString'); $k.SetValue('empty', $windows + '-55', 'ExpandString')
+        }
+        $empty = $k.ValueCount -eq 0 -and $k.SubKeyCount -eq 0
+        $k.Close()
+        if ($cleared -and $empty) { $hk.DeleteSubKey($path, $false) }
+        $count += $cleared
+    }
+    return $count
+}
+
 # JanOSSetup.exe runs the installer with no window (JANOS_SETUP_UI=1) and shows its progress from the log:
 # this log-only line tells it how many more steps ([...] lines) to expect.
 $script:SetupUI = [bool]$env:JANOS_SETUP_UI

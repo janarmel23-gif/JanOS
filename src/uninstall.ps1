@@ -31,7 +31,7 @@ if (-not (Confirm-Choice (Get-Text 'q_u_undo') $true)) { Write-Log (Get-Text 'ca
 $steps = @()
 if ($mstate['Guard']) { $steps += 'Guard' }   # first, so it can not put the boot logo back
 if ($mstate['SignIn']) { $steps += 'SignIn' }
-if ($state['Icons'] -and $hasDesktop) { $steps += 'Icons' }
+if (($state['Icons'] -or (Test-MacIconsOn)) -and $hasDesktop) { $steps += 'Icons' }
 if ($mstate['BootLogo']) { $steps += 'BootLogo' }
 if ($mstate['SpinnerSet']) { $steps += 'Spinner' }
 if ($mstate['FastStartupSet']) { $steps += 'FastStartup' }
