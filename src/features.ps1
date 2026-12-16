@@ -67,9 +67,10 @@ function Get-CSharpCompiler {
 }
 
 # Builds bin\<Name>.exe from src\<Name>.cs when it is missing or its source changed (checked by the SHA-256 noted next
-# to it). -BeforeReplace runs before a running copy is replaced. Returns $true when the program is ready.
+# to it). -BeforeReplace runs before a running copy is replaced. -Define sets C# conditional symbols (/define).
+# Returns $true when the program is ready.
 function Build-JanOSProgram {
-    param([string]$Name, [string[]]$References = @(), [scriptblock]$BeforeReplace)
+    param([string]$Name, [string[]]$References = @(), [string[]]$Define = @(), [scriptblock]$BeforeReplace)
     $exe = Join-Path $JanOSBinDir "$Name.exe"
     $src = Join-Path $SrcDir "$Name.cs"
     if (-not (Test-Path -LiteralPath $src)) { return (Test-Path -LiteralPath $exe) }
@@ -80,7 +81,7 @@ function Build-JanOSProgram {
     if (-not $csc) { return $false }
     New-Item -ItemType Directory -Force $JanOSBinDir | Out-Null
     $tmp = "$exe.new"
-    $refs = @($References | ForEach-Object { "/reference:$_" })
+    $refs = @($References | ForEach-Object { "/reference:$_" }) + @($Define | ForEach-Object { "/define:$_" })
     $out = & $csc /nologo /target:winexe /optimize+ /platform:anycpu "/out:$tmp" @refs $src 2>&1
     if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $tmp)) { Write-Log "could not build $Name.exe: $($out -join ' ')" 'Yellow'; return $false }
     if ($BeforeReplace) { & $BeforeReplace }
@@ -169,6 +170,21 @@ function Invoke-UpdateCheck {
         return 1
     }
     $newer = Test-NewerVersion $rel.Version $JanOSVersion
+    # the Mac desktop's updates come through JanOS too: a new official build is a notice like a JanOS release.
+    # Not with JanOS Desktop: it is part of JanOS, and the Mac desktop is not used then.
+    $desk = $null
+    if ((Test-MacDesktop) -and $Notify -and (Get-DesktopChoice) -ne 'janos') {
+        $d = Get-MacDesktopRelease
+        if ($d -and (Test-NewerBuild $d.Tag (Get-MacDesktopBuild))) { $desk = $d.Tag }
+    }
+    if ($Notify -and $desk) {
+        $state = Read-State $UserStateFile
+        if ($state['DesktopUpdateNotified'] -ne $desk) {
+            [void](Show-JanOSToast "Mac desktop $desk is available" 'JanOS installs it and keeps your settings. Open JanOS Update in the Start menu, or run: janos update')
+            $state['DesktopUpdateNotified'] = $desk
+            Save-State $state $UserStateFile
+        }
+    }
     if ($Notify) {
         # once per new release, and again each week while it is not installed
         $state = Read-State $UserStateFile
@@ -270,6 +286,99 @@ public static class JanOSSettingChange {
 '@
     }
     [JanOSSettingChange]::Send('ImmersiveColorSet')
+}
+
+# ---------------------------------------------------------------- Mac accent color (janos accent)
+# The accent colors of a Mac (System Settings > Appearance > Accent color), as Windows' own accent color: Settings,
+# buttons, links, selections and the Start menu use it. The Windows values from before are noted once, for default
+# and for uninstall. Windows' automatic accent (picked from the wallpaper) is turned off while one is chosen.
+$MacAccents = [ordered]@{
+    blue = @(0, 122, 255); purple = @(175, 82, 222); pink = @(255, 45, 85); red = @(255, 59, 48)
+    orange = @(255, 149, 0); yellow = @(255, 204, 0); green = @(52, 199, 89); graphite = @(142, 142, 147)
+}
+$AccentKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent'
+$DwmKey = 'HKCU:\Software\Microsoft\Windows\DWM'
+$DesktopColorKey = 'HKCU:\Control Panel\Desktop'
+$AccentValues = @(
+    @{ Path = $AccentKey; Name = 'AccentPalette'; Type = 'Binary' }, @{ Path = $AccentKey; Name = 'AccentColorMenu'; Type = 'DWord' },
+    @{ Path = $AccentKey; Name = 'StartColorMenu'; Type = 'DWord' }, @{ Path = $DwmKey; Name = 'AccentColor'; Type = 'DWord' },
+    @{ Path = $DwmKey; Name = 'ColorizationColor'; Type = 'DWord' }, @{ Path = $DwmKey; Name = 'ColorizationAfterglow'; Type = 'DWord' },
+    @{ Path = $DesktopColorKey; Name = 'AutoColorization'; Type = 'String' }
+)
+
+# The 8 shades Windows keeps for an accent (3 lighter, the color, 3 darker, a gray), as R,G,B,0 bytes.
+function Get-AccentPalette {
+    param([int[]]$Rgb)
+    $mix = { param($c, $to, $f) [byte][math]::Round($c + ($to - $c) * $f) }
+    $shades = @(@(255, 0.6), @(255, 0.4), @(255, 0.2), @(0, 0), @(0, 0.2), @(0, 0.4), @(0, 0.6))
+    $bytes = New-Object System.Collections.Generic.List[byte]
+    foreach ($s in $shades) { foreach ($c in $Rgb) { $bytes.Add((& $mix $c $s[0] $s[1])) }; $bytes.Add(0) }
+    foreach ($b in 0x88, 0x88, 0x88, 0) { $bytes.Add([byte]$b) }
+    return , $bytes.ToArray()
+}
+
+# a color as the signed DWORD Windows stores: alpha, then the bytes in the order given (ABGR for accents, ARGB for DWM)
+function ConvertTo-ColorDword {
+    param([int]$Alpha, [int]$A, [int]$B, [int]$C)
+    [int]((([long]$Alpha -shl 24) -bor ([long]$A -shl 16) -bor ([long]$B -shl 8) -bor [long]$C) - 0x100000000)
+}
+function ConvertTo-Abgr { param([byte[]]$Rgb) ConvertTo-ColorDword 0xFF $Rgb[2] $Rgb[1] $Rgb[0] }
+
+function Set-MacAccent {
+    param([string]$Color)
+    $c = $Color.ToLower()
+    $state = Read-State $UserStateFile
+    if ($c -eq 'default' -or $c -eq 'off') {
+        if (-not $state['AccentBefore']) { Write-Host 'The accent color is already the Windows one.'; return 0 }
+        Invoke-Change 'put the Windows accent color back as it was' {
+            foreach ($p in $state['AccentBefore'].PSObject.Properties) {
+                $path, $name = $p.Name -split '\|', 2
+                $t = $AccentValues | Where-Object { $_.Path -eq $path -and $_.Name -eq $name } | Select-Object -First 1
+                if ($null -eq $p.Value) { Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue }
+                elseif ($t.Type -eq 'Binary') { Set-ItemProperty -Path $path -Name $name -Value ([Convert]::FromBase64String([string]$p.Value)) -Type Binary }
+                else { Set-ItemProperty -Path $path -Name $name -Value $p.Value -Type $t.Type }
+            }
+            foreach ($k in 'AccentBefore', 'Accent') { $state.Remove($k) | Out-Null }
+            Save-State $state $UserStateFile
+            Send-ThemeChange
+            Write-Log 'Accent color: Windows, as before.' 'Green'
+        }
+        return 0
+    }
+    if (-not $MacAccents.Contains($c)) {
+        $now = if ($state['Accent']) { $state['Accent'] } else { 'the Windows one' }
+        Write-Host "Use: janos accent $($MacAccents.Keys -join '|')|default   (now: $now)"
+        return [int]($Color -ne '')
+    }
+    $rgb = [byte[]]$MacAccents[$c]
+    $palette = Get-AccentPalette $rgb
+    $base = ConvertTo-Abgr $rgb
+    $start = ConvertTo-Abgr ([byte[]]$palette[20..22])     # the second darker shade, as Windows uses for Start
+    $argb = ConvertTo-ColorDword 0xC4 $rgb[0] $rgb[1] $rgb[2]
+    Invoke-Change "use the Mac $c accent color in Windows (Settings, buttons, links, selections, Start)" {
+        if (-not $state['AccentBefore']) {
+            $before = [ordered]@{}
+            foreach ($v in $AccentValues) {
+                $old = (Get-ItemProperty -Path $v.Path -Name $v.Name -ErrorAction SilentlyContinue).($v.Name)
+                if ($null -ne $old -and $v.Type -eq 'Binary') { $old = [Convert]::ToBase64String([byte[]]$old) }
+                $before["$($v.Path)|$($v.Name)"] = $old
+            }
+            $state['AccentBefore'] = [pscustomobject]$before
+        }
+        foreach ($k in $AccentKey, $DwmKey) { if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null } }
+        Set-ItemProperty -Path $AccentKey -Name AccentPalette -Value $palette -Type Binary
+        Set-ItemProperty -Path $AccentKey -Name AccentColorMenu -Value $base -Type DWord
+        Set-ItemProperty -Path $AccentKey -Name StartColorMenu -Value $start -Type DWord
+        Set-ItemProperty -Path $DwmKey -Name AccentColor -Value $base -Type DWord
+        Set-ItemProperty -Path $DwmKey -Name ColorizationColor -Value $argb -Type DWord
+        Set-ItemProperty -Path $DwmKey -Name ColorizationAfterglow -Value $argb -Type DWord
+        Set-ItemProperty -Path $DesktopColorKey -Name AutoColorization -Value '0' -Type String
+        $state['Accent'] = $c
+        Save-State $state $UserStateFile
+        Send-ThemeChange
+        Write-Log "Accent color: $c." 'Green'
+    }
+    return 0
 }
 
 # Light or Dark for Windows and apps, right away. The values from before JanOS are noted once, for uninstall.
@@ -445,6 +554,7 @@ function Set-Look {
 # janos glass clear | tinted | 0-100 (how tinted)
 function Set-Glass {
     param([string]$Value)
+    if ((Get-DesktopChoice) -eq 'janos') { return (Set-DockGlass $Value) }
     if (-not (Test-MacDesktop)) { Write-Host 'The glass is part of the Mac desktop, which is not installed.' -ForegroundColor Yellow; return 1 }
     $v = $Value.ToLower()
     $want = $null
@@ -469,6 +579,25 @@ function Set-Glass {
         Set-DesktopSettings $want
         Start-MacDesktop
         Write-Log "Glass is now $v." 'Green'
+    }
+    return 0
+}
+
+# JanOS Desktop: the Dock from clear (0) to tinted (100), at once (no restart)
+function Set-DockGlass {
+    param([string]$Value)
+    $v = $Value.ToLower()
+    $n = $null
+    if ($v -eq 'clear') { $n = 20 } elseif ($v -eq 'tinted') { $n = 80 } elseif ($v -match '^\d{1,3}$' -and [int]$v -le 100) { $n = [int]$v }
+    if ($null -eq $n) {
+        $now = Get-JanOSDesktopSetting 'glass'
+        if (-not $now) { $now = 'not set (solid)' }
+        Write-Host "Use: janos glass clear | tinted | 0-100   (now: $now)"
+        return $(if ($v) { 1 } else { 0 })
+    }
+    Invoke-Change "make the Dock glass $n of 100" {
+        Set-JanOSDesktopSetting 'glass' ([string]$n)
+        Write-Log "The Dock's glass is now $n of 100." 'Green'
     }
     return 0
 }
@@ -677,7 +806,7 @@ function New-JanOSShortcuts {
     $cmd = "$env:SystemRoot\System32\cmd.exe"
     $janos = Join-Path $AppDir 'janos.cmd'
     # /k keeps the window open to read; /c closes it when done
-    foreach ($s in @(@('JanOS status', 'status', '/k'), @('JanOS doctor', 'doctor', '/k'), @('Restart JanOS', 'restart', '/c'))) {
+    foreach ($s in @(@('JanOS status', 'status', '/k'), @('JanOS doctor', 'doctor', '/k'), @('Restart JanOS', 'restart', '/c'), @('JanOS Update', 'update', '/k'))) {
         $l = $sh.CreateShortcut((Join-Path $StartMenuDir "$($s[0]).lnk"))
         $l.TargetPath = $cmd; $l.Arguments = ('{2} "{0}" {1}' -f $janos, $s[1], $s[2]); $l.WorkingDirectory = $AppDir; $l.Save()
     }
@@ -688,6 +817,7 @@ function New-JanOSShortcuts {
 # janos restart (and the Restart JanOS shortcut): closes the Mac desktop and opens it again as this account, to clear
 # a stuck menu or a slow desktop. One started with administrator rights can only be closed with them: Windows asks once.
 function Restart-MacDesktop {
+    if ((Get-DesktopChoice) -eq 'janos') { return (Restart-JanOSDesktop) }
     if (-not (Test-MacDesktop)) { Write-Host 'The Mac desktop is not installed.' -ForegroundColor Yellow; return 1 }
     Write-Log 'Restarting the Mac desktop...'
     Stop-MacDesktop
@@ -700,6 +830,164 @@ function Restart-MacDesktop {
     if (Test-MacDesktopRunning) { Write-Log 'Mac desktop restarted.' 'Green'; return 0 }
     Write-Log 'The Mac desktop did not start again. Sign out and in, or run: janos doctor' 'Red'
     return 1
+}
+
+# The sign-in task the Mac desktop's own installer makes: the same name and settings, so its own uninstaller removes it
+# too. An install of the desktop that was stopped part way leaves it out, and then the desktop does not start after a
+# restart of the PC.
+function Register-MacDesktopTask {
+    $user = Get-CurrentUserId
+    $action = New-ScheduledTaskAction -Execute $DesktopExe -WorkingDirectory (Split-Path -Parent $DesktopExe)
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4 -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $DesktopTask -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) -Principal $principal -Settings $settings -Description 'Starts the Mac desktop at sign-in (made by JanOS the way its own installer makes it)' -Force | Out-Null
+}
+
+# ---------------------------------------------------------------- JanOS Desktop: JanOS's own menu bar and Dock
+# Built from src\JanOSDesktop.cs, so every JanOS update (from JanOS's own GitHub) updates it too. The task
+# "JanOS Desktop" starts it at sign-in as this account, with normal rights. It quits when the event
+# Local\JanOSDesktopQuit is set, and gives the Windows taskbar back; JanOSDesktop.exe -restore does that last part
+# when it was stopped another way.
+function Stop-JanOSDesktop {
+    if (-not (Test-JanOSDesktopRunning)) { return }
+    try {
+        $quit = [Threading.EventWaitHandle]::OpenExisting('Local\JanOSDesktopQuit')
+        [void]$quit.Set()
+        $quit.Dispose()
+    } catch { Write-Verbose "JanOS Desktop has no quit event: $($_.Exception.Message)" }
+    for ($i = 0; $i -lt 20 -and (Test-JanOSDesktopRunning); $i++) { Start-Sleep -Milliseconds 250 }
+    if (Test-JanOSDesktopRunning) {
+        Get-Process $JanOSDesktopProcess -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+        if (Test-Path -LiteralPath $JanOSDesktopExe) { Start-Process -FilePath $JanOSDesktopExe -ArgumentList '-restore' -Wait }
+    }
+}
+
+# Never as administrator, like the Mac desktop: the task (normal rights) or Explorer starts it as the account.
+function Start-JanOSDesktop {
+    if ((Test-JanOSDesktopRunning) -or -not (Test-Path -LiteralPath $JanOSDesktopExe)) { return }
+    if (Get-ScheduledTask -TaskName $JanOSDesktopTask -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName $JanOSDesktopTask }
+    elseif (Test-Admin) { Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"{0}"' -f $JanOSDesktopExe) }
+    else { Start-Process -FilePath $JanOSDesktopExe }
+    for ($i = 0; $i -lt 20 -and -not (Test-JanOSDesktopRunning); $i++) { Start-Sleep -Milliseconds 250 }
+}
+
+function Restart-JanOSDesktop {
+    Write-Log 'Restarting JanOS Desktop...'
+    if ($script:DryRunMode) { Write-Log '  [dry run] would build JanOS Desktop again if its source changed, close it and open it again' 'DarkGray'; return 0 }
+    if (-not (Install-JanOSDesktop)) { return 1 }
+    Stop-JanOSDesktop
+    Start-JanOSDesktop
+    if (Test-JanOSDesktopRunning) { Write-Log 'JanOS Desktop restarted.' 'Green'; return 0 }
+    Write-Log 'JanOS Desktop did not start again. Run: janos doctor' 'Red'
+    return 1
+}
+
+# The Windows parts JanOS Desktop's Now Playing is built against (Windows' media controls, Windows 10 1809 and newer).
+function Get-JanOSDesktopReferenceList {
+    $csc = Get-CSharpCompiler
+    if (-not $csc) { return @() }
+    $fw = Split-Path $csc
+    $wm = Join-Path $env:WINDIR 'System32\WinMetadata'
+    $refs = @((Join-Path $fw 'System.Runtime.dll'), (Join-Path $fw 'System.Runtime.InteropServices.WindowsRuntime.dll'), (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'))
+    if (@($refs | Where-Object { -not (Test-Path -LiteralPath $_) }).Count) { return @() }
+    return $refs
+}
+
+# Builds JanOSDesktop.exe from this JanOS (again only when its source changed) and makes its sign-in task.
+# Without Windows' media controls it is built without Now Playing. Returns $true when both are ready.
+function Install-JanOSDesktop {
+    if ($script:DryRunMode) { Write-Log '  [dry run] would build JanOS Desktop from src\JanOSDesktop.cs and start it at sign-in' 'DarkGray'; return $true }
+    $refs = @(Get-JanOSDesktopReferenceList)
+    $built = $false
+    if ($refs.Count) { $built = Build-JanOSProgram 'JanOSDesktop' -References $refs -BeforeReplace { Stop-JanOSDesktop } }
+    if (-not $built) {
+        $built = Build-JanOSProgram 'JanOSDesktop' -Define 'NOMEDIA' -BeforeReplace { Stop-JanOSDesktop }
+        if ($built) { Write-Log '  JanOS Desktop was built without Now Playing: this Windows has no media controls for apps' 'Yellow' }
+    }
+    if (-not $built) {
+        Write-Log 'JanOS Desktop could not be built: it needs the C# compiler of .NET Framework 4, which is part of Windows (details in the log).' 'Red'
+        return $false
+    }
+    $action = New-ScheduledTaskAction -Execute $JanOSDesktopExe
+    $principal = New-ScheduledTaskPrincipal -UserId (Get-CurrentUserId) -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4 -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $JanOSDesktopTask -Action $action -Trigger (New-LogonTrigger) -Principal $principal -Settings $settings -Description 'JanOS Desktop: the menu bar and Dock of JanOS (janos desktop mac turns it off)' -Force | Out-Null
+    return $true
+}
+
+# With JanOS Desktop the Mac desktop's sign-in task is turned off (MacTaskOff notes it, to turn it on again later).
+function Disable-MacDesktopTask {
+    $mac = Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue
+    if (-not $mac -or $mac.State -eq 'Disabled') { return }
+    try {
+        Disable-ScheduledTask -TaskName $DesktopTask -ErrorAction Stop | Out-Null
+        $s = Read-State $UserStateFile
+        $s['MacTaskOff'] = $true
+        Save-State $s $UserStateFile
+    } catch { Write-Log "  the Mac desktop's sign-in task could not be turned off ($($_.Exception.Message)): it may start beside JanOS Desktop at sign-in" 'Yellow' }
+}
+
+# janos desktop [janos|mac|remove]: which desktop runs.
+#   janos = JanOS Desktop, JanOS's own menu bar and Dock (comes and updates with JanOS)
+#   mac   = the Mac desktop (WacOS by renzyxx, installed separately)
+# The other one stays installed, so switching back is one command.
+function Set-DesktopChoice {
+    param([string]$Choice)
+    $now = Get-DesktopChoice
+    if (-not $Choice) {
+        if ($now -eq 'janos') { Write-Row 'Desktop' "JanOS Desktop, $(if (Test-JanOSDesktopRunning) { 'running' } else { 'not running (janos doctor)' })" (Test-JanOSDesktopRunning) }
+        else { Write-Row 'Desktop' "the Mac desktop, $(if (-not (Test-MacDesktop)) { 'not installed' } elseif (Test-MacDesktopRunning) { 'running' } else { 'not running' })" $null }
+        Write-Host '  Change it: janos desktop janos  (JanOS''s own menu bar and Dock)   or   janos desktop mac'
+        return 0
+    }
+    $state = Read-State $UserStateFile
+    switch ($Choice.ToLower()) {
+        'janos' {
+            Write-Log 'Building JanOS Desktop from this JanOS...'
+            if (-not (Install-JanOSDesktop)) { return 1 }
+            Invoke-Change 'use JanOS Desktop: the Mac desktop closes and stays installed (janos desktop mac brings it back)' {
+                $state['DesktopChoice'] = 'janos'
+                Save-State $state $UserStateFile
+                Stop-MacDesktop
+                Disable-MacDesktopTask
+                # the Mac desktop draws its own desktop icons, so JanOS hid the Windows ones: JanOS Desktop shows them
+                if ((Get-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -ErrorAction SilentlyContinue).HideIcons -eq 1) {
+                    Start-Process -FilePath $JanOSDesktopExe -ArgumentList '-icons', 'show' -Wait
+                    $s = Read-State $UserStateFile
+                    $s['DesktopIconsShown'] = $true
+                    Save-State $s $UserStateFile
+                }
+                Start-JanOSDesktop
+            }
+            if ($script:DryRunMode) { Write-Log 'Dry run finished. Nothing was changed.' 'Green'; return 0 }
+            if (Test-JanOSDesktopRunning) { Write-Log 'JanOS Desktop is on: the menu bar at the top and the Dock at the bottom. janos desktop mac switches back.' 'Green'; return 0 }
+            Write-Log 'JanOS Desktop did not start. Run: janos doctor' 'Red'
+            return 1
+        }
+        { $_ -in 'mac', 'wacos' } {
+            Invoke-Change 'use the Mac desktop again (JanOS Desktop closes and gives the Windows taskbar back)' {
+                Stop-JanOSDesktop
+                Unregister-ScheduledTask -TaskName $JanOSDesktopTask -Confirm:$false -ErrorAction SilentlyContinue
+                $off = $state['MacTaskOff']
+                if ($state['DesktopIconsShown'] -and (Test-MacDesktop) -and (Test-Path -LiteralPath $JanOSDesktopExe)) { Start-Process -FilePath $JanOSDesktopExe -ArgumentList '-icons', 'hide' -Wait }
+                foreach ($k in 'DesktopChoice', 'MacTaskOff', 'DesktopIconsShown') { $state.Remove($k) | Out-Null }
+                Save-State $state $UserStateFile
+                if (Test-MacDesktop) {
+                    if ($off) { Enable-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue | Out-Null }
+                    if (-not (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue)) { Register-MacDesktopTask }
+                    Start-MacDesktop
+                }
+            }
+            if ($script:DryRunMode) { Write-Log 'Dry run finished. Nothing was changed.' 'Green'; return 0 }
+            if (-not (Test-MacDesktop)) { Write-Log 'JanOS Desktop is off and the Windows taskbar is back. The Mac desktop is not installed (install.cmd installs it).' 'Yellow'; return 0 }
+            if (Test-MacDesktopRunning) { Write-Log 'The Mac desktop is back. janos desktop janos switches to JanOS Desktop.' 'Green'; return 0 }
+            Write-Log 'The Mac desktop did not start. Run: janos doctor' 'Red'
+            return 1
+        }
+        'remove' { return (Remove-MacDesktop) }
+        default { Write-Host 'Use: janos desktop janos|mac|remove' -ForegroundColor Yellow; return 1 }
+    }
 }
 
 # janos screenshot windows|mac: which tool takes screenshots. windows = the Windows Snipping Tool alone, the lightest:
@@ -853,17 +1141,33 @@ function Invoke-Doctor {
     $checked = 0
     $add = { param($Text, $Fix, $Admin) [void]$problems.Add([pscustomobject]@{ Text = $Text; Fix = $Fix; Admin = @($Admin | Where-Object { $_ }) }) }
 
+    # JanOS Desktop, when it is the desktop
+    $janosDesk = (Get-DesktopChoice) -eq 'janos'
+    if ($janosDesk) {
+        $checked++
+        if (-not (Test-Path -LiteralPath $JanOSDesktopExe) -or -not (Get-ScheduledTask -TaskName $JanOSDesktopTask -ErrorAction SilentlyContinue)) {
+            & $add 'JanOS Desktop is missing its program or its sign-in task.' { if (Install-JanOSDesktop) { Start-JanOSDesktop } } $null
+        } elseif (-not (Test-JanOSDesktopRunning)) { & $add 'JanOS Desktop is not running.' { Start-JanOSDesktop } $null }
+        $checked++
+        if (Test-MacDesktopRunning) { & $add 'The Mac desktop runs beside JanOS Desktop.' { Stop-MacDesktop } $null }
+    }
     # the Mac desktop
     if ($state.ContainsKey('DesktopSettingsBefore')) {
         $checked++
-        if (-not (Test-MacDesktop)) { & $add 'The Mac desktop is not installed any more. Run install.cmd to get it back.' $null $null }
+        if (-not (Test-MacDesktop)) { if (-not $janosDesk) { & $add 'The Mac desktop is not installed any more. Run install.cmd to get it back.' $null $null } }
         else {
-            if (-not (Test-MacDesktopRunning)) { & $add 'The Mac desktop is not running.' { Start-MacDesktop } $null }
+            if (-not $janosDesk -and -not (Test-MacDesktopRunning)) { & $add 'The Mac desktop is not running.' { Start-MacDesktop } $null }
             $checked++
+            if (-not $janosDesk -and -not (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue)) {
+                & $add 'The Mac desktop has no sign-in task, so it does not start after a restart (its install was stopped part way).' { Register-MacDesktopTask } $null
+            }
             $checked++
             if (-not (Test-LookSet)) {
                 $fit = Get-DefaultLook
                 & $add "No look is set (a reinstall of the Mac desktop resets it), so the desktop runs its own heavier default." ([scriptblock]::Create("Set-DesktopLook '$fit'")) $null
+            }
+            if (@($DesktopUpdateOff.Keys | Where-Object { (Get-DesktopSetting $_) -ne $DesktopUpdateOff[$_] }).Count) {
+                & $add 'The Mac desktop checks for its own updates again (JanOS installs them: janos update).' { Stop-MacDesktop; Set-DesktopSettings $DesktopUpdateOff; Start-MacDesktop } $null
             }
             if ((Get-DesktopSetting 'barra_bateria_estilo') -ne 'separado' -or (Get-DesktopSetting 'ocultar_windows') -ne '1') {
                 & $add 'The battery % or the hidden Windows taskbar setting was changed.' { Stop-MacDesktop; Set-DesktopSettings @{ barra_bateria_estilo = 'separado'; ocultar_windows = '1' }; Start-MacDesktop } $null
@@ -1010,6 +1314,19 @@ function Remove-JanOSExtras {
     foreach ($n in $TaskNames.Values) {
         if (Test-JanOSTask $n) { Invoke-Change "remove the task `"$n`"" { Unregister-JanOSTask $n } }
     }
+    if ($state['DesktopChoice'] -or (Test-JanOSDesktopRunning) -or (Get-ScheduledTask -TaskName $JanOSDesktopTask -ErrorAction SilentlyContinue)) {
+        Invoke-Change 'remove JanOS Desktop (the Windows taskbar comes back; the Mac desktop starts again if it is installed)' {
+            Stop-JanOSDesktop
+            Unregister-ScheduledTask -TaskName $JanOSDesktopTask -Confirm:$false -ErrorAction SilentlyContinue
+            $off = $state['MacTaskOff']
+            foreach ($k in 'DesktopChoice', 'MacTaskOff', 'DesktopIconsShown') { $state.Remove($k) | Out-Null }
+            Save-State $state $UserStateFile
+            if (Test-MacDesktop) {
+                if ($off) { Enable-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue | Out-Null }
+                Start-MacDesktop
+            }
+        }
+    }
     [void](Set-AppearanceMode 'off')
     if ($state['MacKeys']) {
         [void](Set-MacKeys $false)
@@ -1022,6 +1339,7 @@ function Remove-JanOSExtras {
         Save-State $state $UserStateFile
     }
     if ($state['OptimizeBefore']) { [void](Set-Optimize 'off') }
+    if ($state['AccentBefore']) { [void](Set-MacAccent 'default') }
     if (-not $script:DryRunMode) {
         $state = Read-State $UserStateFile
         Save-State $state $UserStateFile

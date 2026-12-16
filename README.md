@@ -31,6 +31,7 @@ installing, from the official releases, and checks each download's SHA-256 befor
 | Light and dark mode by time of day, like the macOS *Auto* appearance | yes | yes |
 | Mac keyboard shortcuts: Alt+C, Alt+V, Alt+Q... (with PowerToys) | yes | yes |
 | Your own startup sound | yes | yes |
+| **JanOS Desktop**: JanOS's own menu bar and Dock, light on a slow PC, updated with JanOS ([below](#janos-desktop)) | yes | yes |
 | Mac desktop: menu bar with battery %, Dock, Finder, Spotlight, Launchpad, Mission Control ([credits](#credits-and-licenses)) | 22H2 or newer | optional, experimental |
 | Look: **Golden Gate** (macOS 27: a smaller light-glass Dock, see-through menu bar, smaller desktop icons), **Tahoe** (Liquid Glass), **Fast**, or **automatic** (Fast on battery) | with the Mac desktop | with the Mac desktop |
 | Liquid Glass from clear to tinted (`janos glass`), desktop icon size (`janos icons`) | with the Mac desktop | with the Mac desktop |
@@ -171,10 +172,11 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 | `janos doctor` | Finds what broke (Mac desktop not running, boot guard, icons, tasks...) and fixes it |
 | `janos report` | A zip of the logs and settings on your Desktop, for a bug report. It also holds the Mac desktop's own logs and its newest freeze dumps, for a freeze or crash in the desktop itself (report those to its author) |
 | `janos look goldengate` / `tahoe` / `fast` / `auto` | The desktop look. **goldengate** = macOS 27: a smaller light-glass Dock, a see-through menu bar and smaller desktop icons. **auto** = Fast on battery, and the look you had (Golden Gate or Tahoe) when plugged in |
-| `janos glass clear` / `tinted` / `0`-`100` | Liquid Glass from clear to fully tinted, like the macOS 27 slider |
+| `janos glass clear` / `tinted` / `0`-`100` | Liquid Glass from clear to fully tinted, like the macOS 27 slider. With JanOS Desktop it sets the Dock's glass, at once |
 | `janos icons small` / `smaller` / `default` | Size of the desktop icons |
 | `janos appearance light` / `dark` | Light or dark mode for Windows and apps |
 | `janos appearance auto 07:00 19:00` | Light by day, dark by night (times optional) |
+| `janos accent blue` / `purple` / `pink` / `red` / `orange` / `yellow` / `green` / `graphite` / `default` | A Mac accent color for Windows itself: Settings, buttons, links, selections, Start. `default` puts the Windows one back |
 | `janos logo "C:\path\picture.png"` | Change the boot logo without reinstalling; `janos logo default` for the JanOS logo |
 | `janos sound "C:\path\sound.wav"` | Play your sound when you sign in; `janos sound off`, `janos sound play` to test |
 | `janos keys mac` | Mac shortcuts (Alt is where Command is): Alt+C/V/X copy/paste/cut, Alt+Z undo, Alt+Shift+Z redo, Alt+A/S/F/W/T/N/P/R, Alt+Q quit. Uses Microsoft PowerToys (offered with winget if missing); your own remaps stay. `janos keys off` |
@@ -184,15 +186,77 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 | `janos privacy` | Which apps used the camera, microphone, location or screen capture, and when (in use now is shown in yellow) |
 | `janos watch add <url> ["text"]` | A notice when the page changes, or when the text shows up or goes away (checked at sign-in, 9:00 and 18:00); `janos watch list`, `janos watch remove <n>` |
 | `janos optimize on` / `off` / `status` | Sign-in apps start without Windows' 10-second wait, menus open faster, no transparency (the Mac desktop's glass follows it) or window animations, Game Bar recording, Windows tips and web results in search stop running in the background. The installer turns it on by itself on a low-end PC (4 cores or fewer, or under 8 GB). `off` puts back each old value. `status` shows the memory JanOS and the Mac desktop use |
-| `janos restart` | Close the Mac desktop and open it again as your account: a stuck menu, a slow desktop. Also in the Start menu as **Restart JanOS** |
+| `janos desktop janos` / `janos desktop mac` | Which desktop runs: **JanOS Desktop**, JanOS's own menu bar and Dock ([below](#janos-desktop)), or the Mac desktop. The other one stays installed, so switching back is one command. `janos desktop` alone shows which one runs |
+| `janos restart` | Close the desktop (JanOS Desktop or the Mac desktop) and open it again as your account: a stuck menu, a slow desktop. Also in the Start menu as **Restart JanOS** |
 | `janos screenshot windows` / `mac` | `windows`: screenshots with the Windows Snipping Tool only, the lightest (the desktop's Mac screenshot tool stops running in the background). `mac`: its Mac tool again |
 | `janos windows-update` | Checks Windows Update and installs what it offers, without opening Settings (one administrator prompt) |
-| `janos update` | Install the newest JanOS release (SHA-256 checked), keeping your choices |
+| `janos update` | JanOS Update (also in the Start menu): the installed and newest versions of JanOS and of the Mac desktop, and installing what is newer (SHA-256 checked), keeping your choices. JanOS keeps the Mac desktop's updates: its own update notice and automatic install are off, a new official release of it shows in JanOS's notice, and JanOS puts its settings back after installing it |
 | `janos update check` | Only say whether a new JanOS release is out |
 | `janos update notify on` / `off` | The notice when a new JanOS release is out |
 | `janos export` / `janos import <file.zip>` | Save your choices (look, glass, icon size, appearance, Protect, private folders, optimize, watched pages, shortcuts), boot picture and sound, and use them on another PC |
 | `janos desktop remove` | Take the Mac desktop off this PC and keep the rest of JanOS: the Windows taskbar, Start menu, desktop icons and Windows icons come back (one administrator prompt for the icons). Updates then leave the desktop out; `install.cmd` brings it back |
 | `janos uninstall` | Undo JanOS |
+
+## JanOS Desktop
+
+JanOS Desktop is JanOS's own menu bar and Dock, written for JanOS from scratch (`src/JanOSDesktop.cs`). JanOS builds
+it on your PC with the C# compiler that comes with Windows, so it needs no download and every JanOS update from
+[JanOS's GitHub](https://github.com/janarmel23-gif/JanOS/releases) updates it too. `janos desktop janos` turns it on
+(the Mac desktop closes and stays installed); `janos desktop mac` goes back.
+
+- **Menu bar**: see-through, with the wallpaper showing behind it; its text turns dark or light to stay readable. The
+  JanOS menu (About This PC, JanOS Settings, Windows Settings, App Store, JanOS Update, Force Quit, Sleep, Restart,
+  Shut Down, Lock Screen, Log Out), the name of the app in front with Hide and Quit, then **File, Edit, View, Window
+  and Help** for that app (they send the app its usual keys: Ctrl+N, Ctrl+S, Ctrl+Z, Ctrl+C...). On the right: the
+  time (click for notifications), quick settings, Search, Wi-Fi or network, and the battery.
+- **Search or Ask** (**Alt+Space**, or the magnifier in the menu bar): a big rounded panel in the middle of the screen.
+  Empty, it shows what it can do. Type to find apps (Store apps too), settings pages, and your files and folders by
+  name (from the Windows Search index, so answers come at once), each file with its type, size, date and folder.
+  **Alt+1** shows all your apps as a grid of icons (type to narrow it), **Alt+2** only files, **Alt+3** only settings,
+  **Alt+0** everything; Tab goes through them, or click the buttons under the search line. It also works
+  sums (`12*7+1`, Enter copies the result) and starts timers (`timer 5`, `t 90s`, `timer 1.5h`). Up/Down and Enter
+  open; Ctrl+Enter shows a file in its folder. The last line is **Ask**, which sends the question to the web. What you
+  type stays on your PC until you choose Ask. Ask goes to a Bing search unless you set another address (see the
+  settings below), for example a chat assistant you use: `ask=https://chatgpt.com/?q={q}` or
+  `ask=https://www.perplexity.ai/search?q={q}`. While JanOS Desktop runs, Alt+Space no longer opens Windows' small
+  window menu (right-click a title bar for it).
+- **Live items in the menu bar**: **Now Playing** shows the song or video playing in any app that uses Windows' media
+  controls (Spotify, a browser, Media Player...). Click it for Play/Pause, Next, Previous or Hide Now Playing. A
+  **timer** from Search counts down next to it; click it to pause, add a minute or cancel. When it ends you hear a
+  sound and see a notice.
+- **Dock**: glass with a bright edge. File Explorer, the apps pinned to your Windows taskbar and System Settings at
+  first, a dot under the open apps, open apps that are not kept in it after a line, and **Downloads** and the
+  **Trash** (the Recycle Bin) at the end. Click to open or bring to the front; right-click for Keep in Dock, Remove
+  from Dock and Quit, or Empty Trash (Windows asks first). The list is a plain text file you can edit:
+  `%LOCALAPPDATA%\JanOS\dock.txt`.
+- **JanOS Settings** (JanOS menu > JanOS Settings, or search for it): one window with a sidebar of colored icons and
+  rounded pages. **General**, **Software Update** (your JanOS version, Check for Updates against JanOS's GitHub,
+  the update notice), **Appearance** (Light, Dark or Auto; the Dock's glass with a live preview and a slider; the
+  accent color), **Desktop & Dock**, **Menu Bar**, **Search or Ask** (Alt+Space on or off, and where Ask sends
+  questions: Bing, Google, DuckDuckGo, ChatGPT, Perplexity or Copilot) and **JanOS Protect**. Wi-Fi, Bluetooth,
+  Displays, Sound and the other Windows items open the right page of Windows Settings.
+- **Light**: no measurable CPU while idle and about 30 MB of memory. Nothing redraws on a timer that ticks every
+  second (the clock redraws once a minute; a timer you start redraws its few digits each second while it runs), so it
+  does not slow a weak PC. Now Playing changes only when Windows reports a change, so it does not poll. Light or dark follows Windows, and the
+  highlight follows the accent color (`janos accent`). Maximized windows stop at the menu bar and above the Dock, and both hide for full-screen apps.
+- The Windows taskbar is hidden while it runs and comes back when it quits (JanOS menu > Quit JanOS Desktop).
+- **Settings** in `%LOCALAPPDATA%\JanOS\desktop.txt`, one `key=value` per line. JanOS Desktop reads the file again
+  as soon as it changes, with no restart:
+
+  | Key | What it does |
+  |---|---|
+  | `glass=0`-`100` | The Dock from clear to tinted (`janos glass` sets it) |
+  | `nowplaying=0` | No Now Playing in the menu bar (its menu's Hide Now Playing sets it) |
+  | `ask=https://...{q}...` | Where Ask sends a question; `{q}` stands for it. Only `https://` addresses are used |
+  | `search_key=off` | Alt+Space does not open Search or Ask (the magnifier still does) |
+  | `menubar=solid` | A plain menu bar instead of the see-through one |
+  | `appmenus=0` | No File, Edit, View, Window and Help in the menu bar |
+  | `dock_ends=0` | No Downloads and Trash at the end of the Dock |
+
+  JanOS Settings changes these for you.
+
+It is new: the Mac desktop still has more (Finder, Launchpad, widgets, real blur behind the glass).
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what comes next.
 
 ## JanOS Protect
 
@@ -273,6 +337,10 @@ guard's `C:\ProgramData\JanOS\guard.log`. `janos doctor` fixes most problems; `j
 **New JanOS Protect signatures** (no release needed): add entries to `rules/protect-rules.json`, raise its `version`
 (for example `2026.12.1` to `2027.1.1`) and push to `main`. Every PC with JanOS Protect picks the list up within a day.
 Use hashes from a source you trust, such as MalwareBazaar; a wrong hash sends a good file to the Recycle Bin.
+
+The **Fast** look also turns off the desktop's opening zoom, genie effect (scale instead), glass menus and menu bar,
+drawn shadows and moving backgrounds. Measured on a 4-core Intel N150, opening System Settings froze the desktop about
+a second and held its opening animation 1.5 s; with Fast, neither happened in 4 of 4 tries.
 
 **A new JanOS version**: publish a release as below. Every PC with the update notice shows a notification the same
 day, and `janos update` installs it.

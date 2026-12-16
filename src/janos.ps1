@@ -19,8 +19,15 @@ function Show-Status {
     Write-Host ''
     if (-not $state.Count -and -not $m.Count) { Write-Host '  JanOS is not installed. Run install.cmd.' -ForegroundColor Yellow; return }
 
+    $janosDesk = (Get-DesktopChoice) -eq 'janos'
+    if ($janosDesk) {
+        if (Test-JanOSDesktopRunning) { Write-Row 'JanOS Desktop' 'on, running (menu bar and Dock; janos desktop mac switches back)' $true }
+        else { Write-Row 'JanOS Desktop' 'on, not running (janos doctor starts it)' $false }
+    }
     if (Test-MacDesktop) {
-        if (Test-MacDesktopRunning) { Write-Row 'Mac desktop' 'installed, running' $true }
+        if ($janosDesk) { Write-Row 'Mac desktop' 'installed, not used (JanOS Desktop is the desktop)' $null }
+        elseif (Test-MacDesktopRunning) { Write-Row 'Mac desktop' 'installed, running' $true }
+        elseif (-not (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue)) { Write-Row 'Mac desktop' 'installed, not running, and it does not start at sign-in (janos doctor fixes it)' $false }
         else { Write-Row 'Mac desktop' 'installed, not running (it starts at sign-in)' $false }
         if (-not (Test-LookSet)) { Write-Row 'Look' "the desktop's own default (not set: janos look fast is the lightest)" $false }
         else { Write-Row 'Look' ((Get-JanOSLook) + $(if ($state['LookAuto']) { " (automatic: Fast on battery, $(if ($state['LookPlugged']) { $state['LookPlugged'] } else { 'Tahoe' }) plugged in)" } else { '' })) $null }
@@ -76,12 +83,46 @@ function Show-Status {
     Write-Host ''
 }
 
+# janos update (and the JanOS Update shortcut): the installed version, the newest release on GitHub, and the update.
 function Update-JanOS {
+    $state = Read-State $UserStateFile
+    Write-Host ''
+    Write-Host '  JanOS Update' -ForegroundColor Cyan
+    Write-Host ('  Installed version   {0}' -f $JanOSVersion)
     try { $rel = Get-JanOSRelease }
-    catch { Write-Log "Could not check for a JanOS update: $($_.Exception.Message)" 'Yellow'; return 1 }
-    if (-not (Test-NewerVersion $rel.Version $JanOSVersion)) { Write-Log "JanOS $JanOSVersion is up to date." 'Green'; return 0 }
-    Write-Host "JanOS $($rel.Version) is available (this is $JanOSVersion)."
+    catch {
+        Write-Host '  Latest version      (could not reach GitHub)'
+        Write-Log "Could not check for a JanOS update: $($_.Exception.Message)" 'Yellow'; return 1
+    }
+    $when = if ($rel.Published) { ' ({0})' -f $rel.Published.ToString('yyyy-MM-dd HH:mm') } else { '' }
+    Write-Host ('  Latest version      {0}{1}   github.com/{2}' -f $rel.Version, $when, $JanOSRepo)
+    # the Mac desktop: JanOS installs its official releases (its own update check is off), then puts JanOS's settings back
+    $deskNewer = $false
+    if ((Get-DesktopChoice) -eq 'janos') {
+        # JanOS Desktop is part of JanOS: built from this version, so the JanOS update above updates it too
+        Write-Host ('  JanOS Desktop       built from JanOS {0}, updates with JanOS   {1}' -f $JanOSVersion, $(if (Test-JanOSDesktopRunning) { 'running' } else { 'not running (janos doctor)' }))
+        if (Test-MacDesktop) { Write-Host ('  Mac desktop         {0}, not used and not updated (janos desktop mac switches back)' -f $(if (Get-MacDesktopBuild) { Get-MacDesktopBuild } else { '?' })) }
+    } elseif (Test-MacDesktop) {
+        $have = Get-MacDesktopBuild
+        $d = Get-MacDesktopRelease
+        $latest = if ($d) { $d.Tag } else { '(could not reach its project)' }
+        Write-Host ('  Mac desktop         {0}, latest {1}   official release by renzyxx, installed by JanOS' -f $(if ($have) { $have } else { '?' }), $latest)
+        $deskNewer = $d -and (Test-NewerBuild $d.Tag $have)
+    }
+    Write-Host ('  Notify me           {0}' -f $(if ($state['UpdateNotice']) { 'on, at sign-in and every day (janos update notify off)' } else { 'off (janos update notify on)' }))
+    Write-Host ''
+    $janosNewer = Test-NewerVersion $rel.Version $JanOSVersion
+    if (-not $janosNewer -and -not $deskNewer) { Write-Log "JanOS $JanOSVersion$(if ((Get-DesktopChoice) -eq 'janos') { ' and JanOS Desktop are' } elseif (Test-MacDesktop) { ' and the Mac desktop are' } else { ' is' }) up to date." 'Green'; return 0 }
+    if ($janosNewer) { Write-Host "JanOS $($rel.Version) is available (this is $JanOSVersion)." -ForegroundColor Yellow }
+    if ($deskNewer) { Write-Host "Mac desktop $($d.Tag) is available (this is $have). JanOS installs it and puts its settings back." -ForegroundColor Yellow }
     if (-not (Confirm-Choice 'Update now?' $true)) { return 0 }
+    $more = @('-Yes')
+    if ($deskNewer) { $more += '-UpdateDesktop' }
+    if (-not $janosNewer) {
+        # only the desktop: this JanOS's own installer, with the same choices as last time
+        $p = Start-Process powershell.exe -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $SrcDir 'install.ps1'))) + $more) -NoNewWindow -Wait -PassThru
+        return [int]$p.ExitCode
+    }
     $tmp = Join-Path $env:TEMP ('janos-update-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
@@ -96,7 +137,7 @@ function Update-JanOS {
         # the same choices as last time: -Yes keeps the look, the boot picture, the parts left out and the language.
         # It writes straight to this window (not through a pipe, which would garble letters outside English) and its
         # output stays out of this function's result (the exit code).
-        $p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $setup.FullName), '-Yes') -NoNewWindow -Wait -PassThru
+        $p = Start-Process powershell.exe -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $setup.FullName)) + $more) -NoNewWindow -Wait -PassThru
         return [int]$p.ExitCode
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -107,9 +148,10 @@ function Show-Help {
     Write-Host '  janos doctor                       find what broke and fix it'
     Write-Host '  janos report                       a zip of the logs for a bug report (on your Desktop)'
     Write-Host '  janos look goldengate|tahoe|fast|auto   desktop look; goldengate = macOS 27; auto = Fast on battery'
-    Write-Host '  janos glass clear|tinted|0-100     Liquid Glass, from clear to fully tinted'
+    Write-Host '  janos glass clear|tinted|0-100     Liquid Glass (Mac desktop) or the Dock''s glass (JanOS Desktop), clear to tinted'
     Write-Host '  janos icons small|smaller|default  size of the desktop icons'
     Write-Host '  janos appearance light|dark|auto [07:00 19:00]   light/dark mode, or both by time of day'
+    Write-Host '  janos accent blue|purple|pink|red|orange|yellow|green|graphite|default   Mac accent color in Windows'
     Write-Host '  janos logo <picture>|default       change the boot logo'
     Write-Host '  janos sound <file.wav>|off|play    a startup sound at sign-in'
     Write-Host '  janos keys mac|off                 Mac shortcuts: Alt+C/V/X/Z/A/S/F/W/T/N/P/R/Q (PowerToys)'
@@ -118,11 +160,12 @@ function Show-Help {
     Write-Host '  janos privacy                      which apps used the camera, microphone, location, screen'
     Write-Host '  janos watch add <url> ["text"]     a notice when a web page changes; also list, remove <n>'
     Write-Host '  janos optimize on|off|status       snappier menus and sign-in, less in the background'
-    Write-Host '  janos restart                      close the Mac desktop and open it again (a stuck menu, a slow desktop)'
+    Write-Host '  janos desktop janos|mac            the desktop: JanOS Desktop (JanOS''s own menu bar and Dock) or the Mac desktop'
+    Write-Host '  janos restart                      close the desktop and open it again (a stuck menu, a slow desktop)'
     Write-Host '  janos screenshot windows|mac       screenshots with the Windows Snipping Tool (lighter) or the Mac tool'
     Write-Host '  janos desktop remove               take the Mac desktop off this PC, keep the rest of JanOS'
     Write-Host '  janos windows-update               check for Windows updates and install them'
-    Write-Host '  janos update                       install the newest JanOS release from GitHub'
+    Write-Host '  janos update                       JanOS Update: JanOS and the Mac desktop, your versions, the newest, installing them'
     Write-Host '  janos update check                 only say whether a new JanOS release is out'
     Write-Host '  janos update notify on|off         a notice when a new JanOS release is out'
     Write-Host '  janos export [file.zip]            save your JanOS choices, boot picture and sound'
@@ -151,12 +194,10 @@ switch ($Command.ToLower()) {
     'watch' { $code = Invoke-PageWatch $Value $Value2 $Value3 -Notify:$Notify }
     'optimize' { $code = Set-Optimize $Value }
     'restart' { $code = Restart-MacDesktop }
+    'accent' { $code = Set-MacAccent $Value }
     'screenshot' { $code = Set-ScreenshotTool $Value }
     'desktop' {
-        switch ($Value.ToLower()) {
-            'remove' { $code = Remove-MacDesktop }
-            default { Write-Host "Mac desktop: $(if (Test-MacDesktop) { 'installed' } else { 'not installed' }).   Remove it: janos desktop remove"; $code = [int]($Value -ne '') }
-        }
+        $code = Set-DesktopChoice $Value
     }
     'windows-update' { $code = Invoke-WindowsUpdate -Notify:$Notify }
     'update' {

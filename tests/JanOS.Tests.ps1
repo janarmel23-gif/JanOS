@@ -241,6 +241,57 @@ Describe 'windowless task launcher' {
     }
 }
 
+Describe 'JanOS Desktop' {
+    It 'builds, runs a preview and quits at once when asked' {
+        if (-not (Get-CSharpCompiler)) { Set-ItResult -Skipped -Because 'no C# compiler of .NET Framework 4'; return }
+        $src = Join-Path $Root 'src\JanOSDesktop.cs'
+        # without Windows' media controls (no Now Playing), as on old Windows 10
+        $out = & (Get-CSharpCompiler) /nologo /target:winexe /warn:4 /define:NOMEDIA "/out:$(Join-Path $Temp 'JanOSDesktop-nomedia.exe')" $src 2>&1
+        $LASTEXITCODE | Should -Be 0
+        "$out" | Should -Not -Match 'warning'
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        $refs = @(Get-JanOSDesktopReferenceList | ForEach-Object { "/reference:$_" })
+        if (-not $refs.Count) { $refs = @('/define:NOMEDIA') }
+        $out = & (Get-CSharpCompiler) /nologo /target:winexe /warn:4 "/out:$exe" @refs $src 2>&1
+        $LASTEXITCODE | Should -Be 0
+        "$out" | Should -Not -Match 'warning'
+        $p = Start-Process $exe -ArgumentList '-preview', '60' -PassThru
+        try {
+            $quit = $null
+            for ($i = 0; $i -lt 40 -and -not $quit -and -not $p.HasExited; $i++) {
+                Start-Sleep -Milliseconds 250
+                try { $quit = [Threading.EventWaitHandle]::OpenExisting('Local\JanOSDesktopPreviewQuit') } catch { $quit = $null }
+            }
+            $p.HasExited | Should -BeFalse
+            $quit | Should -Not -BeNullOrEmpty
+            [void]$quit.Set()
+            $p.WaitForExit(5000) | Should -BeTrue
+            $p.ExitCode | Should -Be 0
+        } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+    }
+
+    It 'keeps its settings in desktop.txt' {
+        Get-JanOSDesktopSetting 'glass' | Should -BeNullOrEmpty
+        Set-JanOSDesktopSetting 'glass' '40'
+        Set-JanOSDesktopSetting 'ask' 'https://example.com/?q={q}'
+        Get-JanOSDesktopSetting 'glass' | Should -Be '40'
+        Get-JanOSDesktopSetting 'ask' | Should -Be 'https://example.com/?q={q}'
+        Set-JanOSDesktopSetting 'glass' $null
+        (Get-Content -LiteralPath $JanOSDesktopSettingsFile) -match '^glass=' | Should -BeNullOrEmpty
+        Get-JanOSDesktopSetting 'ask' | Should -Be 'https://example.com/?q={q}'
+        Remove-Item -LiteralPath $JanOSDesktopSettingsFile
+    }
+
+    It 'is never started instead of the Mac desktop unless chosen' {
+        Get-DesktopChoice | Should -Be 'mac'
+        $s = Read-State $UserStateFile
+        $s['DesktopChoice'] = 'janos'
+        Save-State $s $UserStateFile
+        try { Get-DesktopChoice | Should -Be 'janos' }
+        finally { $s.Remove('DesktopChoice'); Save-State $s $UserStateFile }
+    }
+}
+
 Describe 'setup wizard' {
     It 'has every text of English in every language, and English first' {
         $langs = [ordered]@{}; $cur = $null

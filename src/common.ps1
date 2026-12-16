@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$JanOSVersion = '1.2.9'
+$JanOSVersion = '1.3.0'
 # The GitHub repository JanOS updates itself from (owner/name). Change it if you publish JanOS under another name.
 $JanOSRepo = 'janarmel23-gif/JanOS'
 $script:Failures = 0
@@ -39,12 +39,77 @@ $DesktopProcess = "$($DesktopName)Shell"
 $DesktopExe = Join-Path $DesktopDir "bin\$DesktopProcess.exe"
 $DesktopTask = $DesktopName
 $DesktopSettingsFile = Join-Path $env:APPDATA 'Shell\ajustes.txt'
+
+# ---------------------------------------------------------------- JanOS Desktop (JanOS's own menu bar and Dock)
+# Written for JanOS (src\JanOSDesktop.cs) and built on this PC, so it comes and updates with JanOS from JanOS's own
+# GitHub. janos desktop janos|wacos picks which desktop runs; the choice is DesktopChoice in the state file.
+$JanOSDesktopProcess = 'JanOSDesktop'
+$JanOSDesktopExe = Join-Path $UserDir "bin\$JanOSDesktopProcess.exe"
+$JanOSDesktopTask = 'JanOS Desktop'
+$JanOSDesktopSettingsFile = Join-Path $UserDir 'desktop.txt'
+function Get-DesktopChoice { if ((Read-State $UserStateFile)['DesktopChoice'] -eq 'janos') { 'janos' } else { 'mac' } }
+
+# JanOS Desktop's own settings (desktop.txt, key=value): it reads the file again as soon as it changes
+function Get-JanOSDesktopSetting {
+    param([string]$Name)
+    if (-not (Test-Path $JanOSDesktopSettingsFile)) { return $null }
+    foreach ($line in [IO.File]::ReadAllLines($JanOSDesktopSettingsFile)) {
+        if ($line -match '^\s*([^#=][^=]*?)\s*=\s*(.*?)\s*$' -and $Matches[1] -eq $Name) { return $Matches[2] }
+    }
+    return $null
+}
+
+function Set-JanOSDesktopSetting {
+    param([string]$Name, [string]$Value)
+    $values = [ordered]@{}
+    if (Test-Path $JanOSDesktopSettingsFile) {
+        foreach ($line in [IO.File]::ReadAllLines($JanOSDesktopSettingsFile)) {
+            if ($line -match '^\s*([^#=][^=]*?)\s*=\s*(.*?)\s*$') { $values[$Matches[1]] = $Matches[2] }
+        }
+    }
+    if ([string]::IsNullOrEmpty($Value)) { $values.Remove($Name) } else { $values[$Name] = $Value }
+    $lines = @('# JanOS Desktop settings, key=value (README: JanOS Desktop)') + @($values.Keys | Sort-Object | ForEach-Object { "$_=$($values[$_])" })
+    New-Item -ItemType Directory -Force (Split-Path $JanOSDesktopSettingsFile) | Out-Null
+    [IO.File]::WriteAllLines($JanOSDesktopSettingsFile, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
+}
+function Test-JanOSDesktopRunning { [bool](Get-Process $JanOSDesktopProcess -ErrorAction SilentlyContinue) }
 # A package is accepted only from the same project and only with a SHA-256 digest.
 $DesktopSources = @(
     @{ Name = 'GitHub'; Manifest = "https://api.github.com/repos/renzyxreal/$DesktopName/releases/latest"; Origin = "https://github.com/renzyxreal/$DesktopName/releases/download/" },
     @{ Name = 'GitLab'; Manifest = "https://gitlab.com/renzyx/$DesktopName/-/raw/main/atualizacao.json"; Origin = "https://gitlab.com/renzyx/$DesktopName/" }
 )
 $DesktopReleasePage = "https://github.com/renzyxreal/$DesktopName/releases/latest"
+# JanOS keeps the Mac desktop's updates: its own update notice and automatic install are off (two of its own settings),
+# and janos update installs a new official release of it, then puts the JanOS settings back on it.
+$DesktopUpdateOff = @{ avisar_atualizacao = '0'; atualizacao_automatica = '0' }
+
+# The latest official Mac desktop release (its project only): the release, its tag (build-71) and where it came from.
+function Get-MacDesktopRelease {
+    foreach ($s in $DesktopSources) {
+        try {
+            $rel = Invoke-RestMethod -UseBasicParsing -Headers $UserAgentHeader -Uri $s.Manifest -TimeoutSec 20
+            if ($rel.assets) { return [pscustomobject]@{ Release = $rel; Tag = [string]$rel.tag_name; Source = $s } }
+        } catch { Write-Log "  $($s.Name) not reachable: $($_.Exception.Message)" 'DarkGray' }
+    }
+    return $null
+}
+
+# The installed desktop's build (the first line of bin\versao.txt, as build-71), or $null.
+function Get-MacDesktopBuild {
+    $f = Join-Path $DesktopDir 'bin\versao.txt'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    $first = @(Get-Content -LiteralPath $f -Encoding UTF8 -TotalCount 1)[0]
+    if ($first) { return $first.Trim() } else { return $null }
+}
+
+# True when build-NN $Latest is newer than build-NN $Installed.
+function Test-NewerBuild {
+    param([string]$Latest, [string]$Installed)
+    $a = [regex]::Match([string]$Latest, '\d+'); $b = [regex]::Match([string]$Installed, '\d+')
+    if (-not $a.Success) { return $false }
+    if (-not $b.Success) { return $true }
+    return ([long]$a.Value -gt [long]$b.Value)
+}
 $DesktopCredit = "The Mac desktop is separate software by renzyxx, free for personal, non-commercial use under its own license."
 
 # Names of earlier JanOS versions in state.json, read under their new names.
@@ -159,7 +224,9 @@ function Get-JanOSRelease {
     $url = [string]$asset.browser_download_url
     if (-not $url.StartsWith("https://github.com/$JanOSRepo/releases/download/", [StringComparison]::OrdinalIgnoreCase)) { throw "the package is not on $JanOSRepo ($url)" }
     if (-not ([string]$asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) { throw 'the package has no SHA-256 to check' }
-    [pscustomobject]@{ Version = ([string]$rel.tag_name).TrimStart('v'); Url = $url; Name = [string]$asset.name; Sha256 = $Matches[1].ToUpper() }
+    $published = $null
+    try { $published = ([datetime]$rel.published_at).ToLocalTime() } catch { $published = $null }
+    [pscustomobject]@{ Version = ([string]$rel.tag_name).TrimStart('v'); Url = $url; Name = [string]$asset.name; Sha256 = $Matches[1].ToUpper(); Published = $published; Page = [string]$rel.html_url }
 }
 
 # ---------------------------------------------------------------- this PC
@@ -221,6 +288,17 @@ function Get-DesktopSetting {
     return $null
 }
 
+function Read-DesktopSettings {
+    $all = @{}
+    if (Test-Path -LiteralPath $DesktopSettingsFile) {
+        foreach ($l in [IO.File]::ReadAllLines($DesktopSettingsFile)) {
+            $p = $l -split '=', 2
+            if ($p.Count -eq 2 -and $p[0]) { $all[$p[0]] = $p[1] }
+        }
+    }
+    return $all
+}
+
 # $Values: key -> value; a $null value removes the key. Keeps the desktop's format: sorted lines, UTF-8 with BOM.
 function Set-DesktopSettings {
     param([hashtable]$Values)
@@ -242,6 +320,15 @@ $Looks = @{
     Tahoe      = @{ liquid_glass = '1'; vidro_real = '1'; liquid_estilo = $null; tamanho = $null; dock_cor = $null; dock_opacidade = $null; barra_translucida = $null; mesa_icone_tamanho = $null }
     Fast       = @{ liquid_glass = '0'; vidro_real = '0'; liquid_estilo = $null; tamanho = $null; dock_cor = $null; dock_opacidade = $null; barra_translucida = $null; mesa_icone_tamanho = $null }
     GoldenGate = @{ liquid_glass = '1'; vidro_real = '1'; liquid_estilo = 'nitido'; tamanho = '40'; dock_cor = 'clara'; dock_opacidade = '0.7'; barra_translucida = '1'; mesa_icone_tamanho = '48' }
+}
+# Fast also turns off the desktop's costly motion and effects. Measured on a 4-core Intel N150: opening System
+# Settings froze the desktop about 1 s and held its opening animation 1.5 s; with these, neither (4 of 4 opens).
+# animar_abertura: the zoom when an app opens; reduzir_movimento: less motion; minimizar_efeito escala: scale, not
+# genie; menu_vidro/barra_vidro: glass menus and menu bar; sombras_mac: drawn window shadows; fundo_dinamico and
+# ilha_fundo_animado: moving wallpaper and island background. The other looks use the desktop's own defaults.
+$FastSpeed = @{ animar_abertura = '0'; reduzir_movimento = '1'; minimizar_efeito = 'escala'; menu_vidro = '0'; barra_vidro = '0'; sombras_mac = '0'; fundo_dinamico = '0'; ilha_fundo_animado = '0' }
+foreach ($lookName in @($Looks.Keys)) {
+    foreach ($k in $FastSpeed.Keys) { $Looks[$lookName][$k] = if ($lookName -eq 'Fast') { $FastSpeed[$k] } else { $null } }
 }
 
 # False when no look is set in the desktop's settings (never chosen, or a reinstall of the desktop reset them): the
@@ -285,6 +372,7 @@ function Stop-MacDesktop {
 # Never as administrator: a desktop started with administrator rights (JanOS run from an administrator window) loses
 # clicks and keeps menus stuck, and the account itself can not close it any more. Explorer starts it as the account.
 function Start-MacDesktop {
+    if ((Get-DesktopChoice) -eq 'janos') { return }     # JanOS Desktop is the desktop: the Mac desktop stays closed
     if (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName $DesktopTask }
     elseif (Test-Admin) { Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"{0}"' -f $DesktopExe) }
     else { Start-Process -FilePath $DesktopExe -WorkingDirectory (Split-Path -Parent $DesktopExe) }

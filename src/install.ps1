@@ -17,6 +17,7 @@ param(
     [switch]$DefaultLogo,
     [ValidateSet('', 'Tahoe', 'Fast', 'Keep')][string]$Look = '',
     [switch]$Yes, [switch]$DryRun,
+    [switch]$UpdateDesktop,
     [Alias('SkipWacOS')][switch]$SkipDesktop, [switch]$SkipOptimize, [switch]$SkipProtect, [switch]$SkipUpdateNotice, [switch]$SkipBootLogo, [switch]$SkipSignIn, [switch]$SkipIcons, [switch]$SkipFastStartup, [switch]$SkipRestorePoint,
     [string[]]$Include = @(),
     [string]$Language = ''
@@ -55,7 +56,8 @@ $plan = [ordered]@{ Optimize = $false; Desktop = $false; InstallDesktop = $false
 
 $hasDesktop = Test-MacDesktop
 if (-not $skip.Desktop) {
-    if ($hasDesktop) { $plan.Desktop = $true; Write-Log (Get-Text 'desktop_have') 'Green' }
+    # -UpdateDesktop (janos update, when a new official release of the desktop is out): its installer runs again
+    if ($hasDesktop) { $plan.Desktop = $true; $plan.InstallDesktop = [bool]$UpdateDesktop; Write-Log (Get-Text 'desktop_have') 'Green' }
     else {
         Write-Host (Get-Text 'desktop_what')
         Write-Host (Get-Text 'desktop_credit')
@@ -162,17 +164,17 @@ Write-Host ('  - ' + (Get-Text 'will_janos'))
 Write-Host (Get-Text 'admin_once')
 if (-not (Confirm-Choice (Get-Text 'q_start') $true)) { Write-Log (Get-Text 'cancelled'); exit 0 }
 # the steps below, for JanOSSetup.exe's progress bar (2 = the administrator part and the janos command)
-Add-SetupStep (2 + [int][bool]$plan.InstallDesktop + [int][bool]$plan.Desktop + [int][bool]$plan.Icons + [int][bool]$plan.BootLogo +
+$janosDesk = (Get-DesktopChoice) -eq 'janos'
+Add-SetupStep (2 + [int]$janosDesk + [int][bool]$plan.InstallDesktop + [int][bool]$plan.Desktop + [int][bool]$plan.Icons + [int][bool]$plan.BootLogo +
     [int][bool]$plan.Optimize + [int][bool]$plan.Protect + [int][bool]$plan.UpdateNotice + [int][bool]$plan.Sound)
 
 # ---------------------------------------------------------------- 2. the Mac desktop
 if ($plan.InstallDesktop) {
     Invoke-Step (Get-Text 'step_desktop') {
         if ($script:DryRunMode) { Write-Log '  [dry run] would download the latest official Mac desktop release, check its SHA-256 and run its installer' 'DarkGray'; return }
+        $found = Get-MacDesktopRelease
         $rel = $null; $src = $null
-        foreach ($s in $DesktopSources) {
-            try { $rel = Invoke-RestMethod -UseBasicParsing -Headers $UserAgentHeader -Uri $s.Manifest -TimeoutSec 20; $src = $s; if ($rel.assets) { break } } catch { Write-Log "  $($s.Name) not reachable: $($_.Exception.Message)" 'DarkGray' }
-        }
+        if ($found) { $rel = $found.Release; $src = $found.Source }
         if (-not $rel) { throw "could not reach the Mac desktop releases. Install it by hand from $DesktopReleasePage and run install.cmd again." }
         $asset = @($rel.assets) | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
         if (-not $asset) { throw 'the latest Mac desktop release has no .zip package' }
@@ -193,6 +195,8 @@ if ($plan.InstallDesktop) {
         # yes to everything JanOS used to tell people to answer (all of it, fonts, sounds, cursor, start at sign-in).
         # What it prints goes to the log, so this window shows JanOS's messages in the chosen language.
         Write-Log ('  ' + (Get-Text 'desktop_installing'))
+        # what this PC had set in the desktop (widgets, Dock...): put back after its installer, which may reset it
+        $script:DesktopSettingsKept = Read-DesktopSettings
         $out = Join-Path $work 'desktop-out.txt'; $err = Join-Path $work 'desktop-err.txt'
         $p = Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $setup.FullName), '-Silencioso') -WorkingDirectory $setup.DirectoryName -Wait -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
         $said = @(foreach ($f in $out, $err) { if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllLines($f, [Console]::OutputEncoding) } }) | Where-Object { $_.Trim() }
@@ -209,14 +213,23 @@ if ($plan.InstallDesktop) {
 if ($plan.Desktop) {
     Invoke-Step (Get-Text 'step_taskbar') {
         $want = @{ barra_bateria_estilo = 'separado'; ocultar_windows = '1' }
+        foreach ($k in $DesktopUpdateOff.Keys) { $want[$k] = $DesktopUpdateOff[$k] }
         if ($plan.Look -ne 'Keep') { foreach ($k in $Looks[$plan.Look].Keys) { $want[$k] = $Looks[$plan.Look][$k] } }
+        $janosKeys = @($want.Keys)
+        if ($script:DesktopSettingsKept) {
+            $now = Read-DesktopSettings
+            foreach ($k in $script:DesktopSettingsKept.Keys) {
+                if (-not $want.ContainsKey($k) -and $now[$k] -ne $script:DesktopSettingsKept[$k]) { $want[$k] = $script:DesktopSettingsKept[$k] }
+            }
+            if ($want.Count -gt $janosKeys.Count) { Write-Log "  $($want.Count - $janosKeys.Count) of this PC's desktop settings put back after the desktop's installer" }
+        }
         # While the desktop runs it turns auto-hide off and keeps the real choice in barra_windows_ocultar_antes.
         $autoHide = Get-TaskbarAutoHide
         $desktopChoice = Get-DesktopSetting 'barra_windows_ocultar_antes'
         if ((Test-MacDesktopRunning) -and $null -ne $desktopChoice) { $autoHide = ($desktopChoice -eq '1') }
         $hideIcons = (Get-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -ErrorAction SilentlyContinue).HideIcons
         Invoke-Change (Get-Text 'do_taskbar') {
-            Save-DesktopBefore $state @($want.Keys)
+            Save-DesktopBefore $state $janosKeys
             Save-Before $state 'TaskbarAutoHideBefore' $autoHide
             Save-Before $state 'HideIconsBefore' $hideIcons
             Save-State $state $UserStateFile
@@ -225,10 +238,13 @@ if ($plan.Desktop) {
             # The desktop shows the Windows taskbar again when it closes; with auto-hide on, nothing of Windows shows at
             # sign-in. It notes this (barra_windows_ocultar_antes=1) and puts auto-hide back each time it closes.
             Set-TaskbarAutoHide $true
-            Set-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -Value 1 -Type DWord
-            Start-MacDesktop
-            if (Wait-DesktopSetting 'barra_windows_ocultar_antes' '1') { Write-Log ('  ' + (Get-Text 'taskbar_ok')) 'Green' }
-            else { Write-Log ('  ' + (Get-Text 'taskbar_later')) 'Yellow' }
+            if ((Get-DesktopChoice) -ne 'janos') { Set-ItemProperty -Path $ExplorerAdvancedKey -Name HideIcons -Value 1 -Type DWord }
+            if ((Get-DesktopChoice) -eq 'janos') { Write-Log '  the Mac desktop stays closed: JanOS Desktop is the desktop (janos desktop mac switches back)' }
+            else {
+                Start-MacDesktop
+                if (Wait-DesktopSetting 'barra_windows_ocultar_antes' '1') { Write-Log ('  ' + (Get-Text 'taskbar_ok')) 'Green' }
+                else { Write-Log ('  ' + (Get-Text 'taskbar_later')) 'Yellow' }
+            }
         }
     }
 }
@@ -304,6 +320,20 @@ Invoke-Step (Get-Text 'step_janos') {
         $state['Language'] = $script:JanOSLanguage
         $state['Skips'] = @($skip.Keys | Where-Object { $skip[$_] } | Sort-Object)
         Save-State $state $UserStateFile
+    }
+}
+
+# ---------------------------------------------------------------- JanOS Desktop, when it is the desktop: built again from
+# this JanOS (only if its source changed), and started again
+if ($janosDesk) {
+    Invoke-Step 'JanOS Desktop' {
+        if (-not (Install-JanOSDesktop)) { throw 'JanOS Desktop could not be built' }
+        if (-not $script:DryRunMode) {
+            Stop-MacDesktop
+            Disable-MacDesktopTask
+            Start-JanOSDesktop
+            if (-not (Test-JanOSDesktopRunning)) { throw 'JanOS Desktop did not start (janos doctor)' }
+        }
     }
 }
 
