@@ -39,8 +39,8 @@ on the user's own PC, from its official source.
 
 ## .NET Framework C# compiler
 
-- Part of Windows (`csc.exe` of .NET Framework 4). JanOS uses it on your PC to build `JanOSProtect.exe` from
-  `src/JanOSProtect.cs`; no compiled program is shipped.
+- Part of Windows (`csc.exe` of .NET Framework 4). JanOS uses it on your PC to build `JanOSProtect.exe` and
+  `JanOSRun.exe` (starts the JanOS tasks without a terminal window) from `src/*.cs`; no compiled program is shipped.
 
 ## Trademarks
 
