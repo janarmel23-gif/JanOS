@@ -67,11 +67,14 @@ if ($plan.Desktop) {
         $default = Get-DefaultLook
         $keepText = $default
         if ($hasDesktop) { $keepText = 'keep ' + (Get-JanOSLook) }
-        Write-Host ''
-        Write-Host 'Look:  1) Tahoe - Liquid Glass and real glass, the newest macOS look'
-        Write-Host '       2) Fast  - plain glass, lightest on the PC'
-        Write-Host "       (the glass stays frosted by itself on low-power PCs. Change it later: janos look tahoe|fast|auto)"
-        if ($script:AssumeYes) { $a = '' } else { $a = Read-Host "1, 2 or Enter = $keepText" }
+        if ($script:AssumeYes) { $a = '' }
+        else {
+            Write-Host ''
+            Write-Host 'Look:  1) Tahoe - Liquid Glass and real glass, the newest macOS look'
+            Write-Host '       2) Fast  - plain glass, lightest on the PC'
+            Write-Host "       (the glass stays frosted by itself on low-power PCs. Change it later: janos look tahoe|fast|auto)"
+            $a = Read-Host "1, 2 or Enter = $keepText"
+        }
         switch ($a.Trim()) { '1' { $plan.Look = 'Tahoe' } '2' { $plan.Look = 'Fast' } default { if ($hasDesktop) { $plan.Look = 'Keep' } else { $plan.Look = $default } } }
     }
     # the sign-in screen

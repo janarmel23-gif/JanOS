@@ -138,7 +138,7 @@ function Set-UpdateNotice {
 # ---------------------------------------------------------------- boot logo
 # janos logo <picture> | default: a new boot picture without running the whole installer again.
 function Set-JanOSBootLogo {
-    param([string]$Picture)
+    param([string]$Picture, [switch]$Inner)
     if (-not $Picture) { Write-Host 'Use: janos logo "C:\path\to\picture.png"   or   janos logo default'; return 1 }
     $win = Get-WindowsInfo
     if (-not $win.Uefi) { Write-Log 'This PC starts in Legacy BIOS mode; the boot logo needs UEFI.' 'Yellow'; return 1 }
@@ -160,7 +160,8 @@ function Set-JanOSBootLogo {
             if ($default) { Remove-Item -LiteralPath $SavedLogo -Force -ErrorAction SilentlyContinue }
             else { New-Item -ItemType Directory -Force $UserDir | Out-Null; Copy-Item -LiteralPath $bmp -Destination $SavedLogo -Force }
         }
-        if ($script:DryRunMode) { Write-Log 'Dry run finished. Nothing was changed.' 'Green' }
+        if ($Inner) { }
+        elseif ($script:DryRunMode) { Write-Log 'Dry run finished. Nothing was changed.' 'Green' }
         else { Write-Log 'Boot logo changed. Restart the PC to see it.' 'Green' }
         return 0
     } finally { Remove-Item -LiteralPath $bmp -Force -ErrorAction SilentlyContinue }
@@ -273,7 +274,12 @@ function Set-AppearanceMode {
             }
             return 0
         }
-        default { Write-Host 'Use: janos appearance light | dark | auto [07:00 19:00]'; return 1 }
+        default {
+            $st = Read-State $UserStateFile
+            $current = $(if ($st['Appearance']) { [string]$st['Appearance'] } else { 'Windows default' })
+            Write-Host "Use: janos appearance light | dark | auto [07:00 19:00] | off   (now: $current, $((Get-WindowsAppearance).ToLower()))"
+            return $(if ($Mode) { 1 } else { 0 })
+        }
     }
 }
 
@@ -371,7 +377,7 @@ function Set-Glass {
         $now = Get-DesktopSetting 'vidro_tinta'
         if (-not $now) { $now = '0.5' }
         Write-Host "Use: janos glass clear | tinted | 0-100   (now: $(Get-DesktopSetting 'liquid_estilo') $now)"
-        return 1
+        return $(if ($v) { 1 } else { 0 })
     }
     Invoke-Change "make the glass $v (the Mac desktop closes and opens again)" {
         $state = Read-State $UserStateFile
@@ -392,7 +398,12 @@ function Set-DesktopIconSize {
     if (-not (Test-MacDesktop)) { Write-Host 'The desktop icons are drawn by the Mac desktop, which is not installed.' -ForegroundColor Yellow; return 1 }
     $sizes = @{ small = '48'; smaller = '40'; default = $null }
     $v = $Value.ToLower()
-    if (-not $sizes.ContainsKey($v)) { Write-Host 'Use: janos icons small | smaller | default'; return 1 }
+    if (-not $sizes.ContainsKey($v)) {
+        $now = Get-DesktopSetting 'mesa_icone_tamanho'
+        $name = $(if ($now -eq '48') { 'small' } elseif ($now -eq '40') { 'smaller' } elseif ($now) { "$now px" } else { 'default' })
+        Write-Host "Use: janos icons small | smaller | default   (now: $name)"
+        return $(if ($v) { 1 } else { 0 })
+    }
     Invoke-Change "make the desktop icons $v (the Mac desktop closes and opens again)" {
         $state = Read-State $UserStateFile
         Save-DesktopBefore $state @('mesa_icone_tamanho')
@@ -551,7 +562,8 @@ function Set-StartupSound {
     param([string]$Source)
     $state = Read-State $UserStateFile
     if ($Source -eq 'play') {
-        if (Test-Path -LiteralPath $SoundFile) { (New-Object Media.SoundPlayer $SoundFile).PlaySync() }
+        if (-not (Test-Path -LiteralPath $SoundFile)) { Write-Host 'No startup sound is set. Set one: janos sound "C:\path\to\sound.wav"'; return 0 }
+        (New-Object Media.SoundPlayer $SoundFile).PlaySync()
         return 0
     }
     if ($Source -eq 'off') {
@@ -662,7 +674,7 @@ function Import-JanOSSettings {
         if ($s.MacKeys) { Invoke-Step 'Mac shortcuts' { if (Set-MacKeys $true) { throw 'not added' } } }
         if ($hasWav) { Invoke-Step 'Startup sound' { if (Set-StartupSound $wav) { throw 'not set' } } }
         if ($s.UpdateNotice) { Invoke-Step 'Update notice' { Set-UpdateNotice $true } }
-        if ($hasLogo) { Invoke-Step 'Boot logo' { if (Set-JanOSBootLogo $logo) { throw 'not changed' } } }
+        if ($hasLogo) { Invoke-Step 'Boot logo' { if (Set-JanOSBootLogo $logo -Inner) { throw 'not changed' } } }
         if ($script:Failures) { Write-Log 'Some settings could not be used (see above).' 'Yellow'; return 1 }
         if ($script:DryRunMode) { Write-Log 'Dry run finished. Nothing was changed.' 'Green' } else { Write-Log 'JanOS settings imported.' 'Green' }
         return 0
@@ -958,7 +970,10 @@ function Show-PrivacyReport {
     }
     foreach ($r in $rows) {
         $when = $(if ($r.Now) { 'IN USE NOW' } else { $r.Last.ToString('yyyy-MM-dd HH:mm') })
-        Write-Host ('  {0,-15}{1,-34}' -f $r.What, $r.App) -NoNewline
+        # long app names are cut so the date column stays apart
+        $app = [string]$r.App
+        if ($app.Length -gt 32) { $app = $app.Substring(0, 29) + '...' }
+        Write-Host ('  {0,-15}{1,-34}' -f $r.What, $app) -NoNewline
         Write-Host $when -ForegroundColor $(if ($r.Now) { 'Yellow' } else { 'Gray' })
     }
     $f = Get-FolderProtection

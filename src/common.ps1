@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$JanOSVersion = '1.2.1'
+$JanOSVersion = '1.2.2'
 # The GitHub repository JanOS updates itself from (owner/name). Change it if you publish JanOS under another name.
 $JanOSRepo = 'janarmel23-gif/JanOS'
 $script:Failures = 0
