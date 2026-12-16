@@ -295,6 +295,7 @@ Invoke-Step 'janos command' {
 if ($plan.Protect) { Invoke-Step 'JanOS Protect' { [void](Set-Protect $true) } }
 if ($plan.UpdateNotice) { Invoke-Step 'Update notice' { Set-UpdateNotice $true } }
 if ($plan.Sound) { Invoke-Step 'Startup sound' { if (Set-StartupSound $plan.Sound) { throw 'not set' } } }
+if (-not $script:DryRunMode) { [void](Update-JanOSTaskActions) }   # tasks of older versions: no terminal window at sign-in
 if (-not $script:DryRunMode) { $state = Read-State $UserStateFile; $state['Skips'] = @($skip.Keys | Where-Object { $skip[$_] } | Sort-Object); Save-State $state $UserStateFile }
 
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

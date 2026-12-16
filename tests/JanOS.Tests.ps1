@@ -214,3 +214,20 @@ Describe 'native shield' {
         } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     }
 }
+
+Describe 'windowless task launcher' {
+    It 'runs a script with its arguments, spaces and quotes kept, and returns its exit code' {
+        if (-not (Get-CSharpCompiler)) { Set-ItResult -Skipped -Because 'no C# compiler of .NET Framework 4'; return }
+        $exe = Join-Path $Temp 'JanOSRun.exe'
+        & (Get-CSharpCompiler) /nologo /target:winexe "/out:$exe" (Join-Path $Root 'src\JanOSRun.cs') | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $dir = Join-Path $Temp 'run test'
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $script = Join-Path $dir 'args.ps1'
+        $out = Join-Path $dir 'out.txt'
+        Set-Content -LiteralPath $script -Value ('$args -join "|" | Set-Content -LiteralPath "' + $out + '"; exit 7')
+        $p = Start-Process $exe -ArgumentList ('"{0}"' -f $script), 'update', 'check', '-Notify', '"two words"' -PassThru -Wait
+        $p.ExitCode | Should -Be 7
+        (Get-Content -LiteralPath $out) | Should -Be 'update|check|-Notify|two words'
+    }
+}

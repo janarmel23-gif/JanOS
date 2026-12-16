@@ -25,7 +25,7 @@ $RiskyExtensions = @('.exe', '.msi', '.msix', '.appx', '.dll', '.scr', '.com', '
 $ProtectMaxBytes = 300MB
 # The shield runs as a small native program built on this PC from src\JanOSProtect.cs (a few MB of memory instead of
 # a PowerShell window's ~80 MB). Without the C# compiler of .NET Framework 4 it falls back to Invoke-ProtectWatch.
-$ProtectExe = Join-Path $UserDir 'bin\JanOSProtect.exe'
+$ProtectExe = Join-Path $UserDir 'bin\JanOSProtect.exe'   # built by Build-JanOSProgram
 
 function Write-ProtectLog {
     param([string]$Message, [string]$File = $ProtectLog)
@@ -213,32 +213,9 @@ function Invoke-ProtectWatch {
 }
 
 # ---------------------------------------------------------------- the native shield
-function Get-CSharpCompiler {
-    foreach ($fw in 'Framework64', 'Framework') {
-        $c = Join-Path $env:WINDIR "Microsoft.NET\$fw\v4.0.30319\csc.exe"
-        if (Test-Path -LiteralPath $c) { return $c }
-    }
-    return $null
-}
-
-# Builds JanOSProtect.exe when it is missing or older than its source. Returns $true when it is ready.
+# Builds JanOSProtect.exe when it is missing or its source changed. Returns $true when it is ready.
 function Build-ProtectWatcher {
-    $src = Join-Path $SrcDir 'JanOSProtect.cs'
-    if (-not (Test-Path -LiteralPath $src)) { return (Test-Path -LiteralPath $ProtectExe) }
-    # rebuilt only when the source changed (a JanOS update), checked by its SHA-256 noted next to the program
-    $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
-    $note = "$ProtectExe.source"
-    if ((Test-Path -LiteralPath $ProtectExe) -and (Test-Path -LiteralPath $note) -and (Get-Content -LiteralPath $note -Raw).Trim() -eq $hash) { return $true }
-    $csc = Get-CSharpCompiler
-    if (-not $csc) { return $false }
-    New-Item -ItemType Directory -Force (Split-Path -Parent $ProtectExe) | Out-Null
-    $tmp = "$ProtectExe.new"
-    $out = & $csc /nologo /target:winexe /optimize+ /platform:anycpu "/out:$tmp" /reference:Microsoft.VisualBasic.dll $src 2>&1
-    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $tmp)) { Write-ProtectLog "could not build the native shield: $($out -join ' ')"; return $false }
-    Stop-ProtectWatch
-    Move-Item -LiteralPath $tmp -Destination $ProtectExe -Force
-    Set-Content -LiteralPath $note -Value $hash -Encoding ASCII
-    return $true
+    Build-JanOSProgram 'JanOSProtect' @('Microsoft.VisualBasic.dll') { Stop-ProtectWatch }
 }
 
 function Get-ProtectRuleFiles { @($ProtectRulesFile, (Join-Path $PackageDir 'rules\protect-rules.json'), (Join-Path $AppDir 'rules\protect-rules.json')) }

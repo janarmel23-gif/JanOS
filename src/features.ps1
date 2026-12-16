@@ -46,9 +46,51 @@ function Get-CurrentUserId { [Security.Principal.WindowsIdentity]::GetCurrent().
 function New-LogonTrigger { New-ScheduledTaskTrigger -AtLogOn -User (Get-CurrentUserId) }
 
 # Runs "janos <Arguments>" hidden, as this account, at the given triggers.
+# ---------------------------------------------------------------- small native programs, built on this PC
+# JanOS ships no compiled program: JanOSRun.exe and JanOSProtect.exe are built from src\*.cs with the C# compiler of
+# .NET Framework 4, which comes with Windows. Without it, JanOS uses PowerShell for the same work.
+$JanOSBinDir = Join-Path $UserDir 'bin'
+$RunExe = Join-Path $JanOSBinDir 'JanOSRun.exe'
+
+function Get-CSharpCompiler {
+    foreach ($fw in 'Framework64', 'Framework') {
+        $c = Join-Path $env:WINDIR "Microsoft.NET\$fw\v4.0.30319\csc.exe"
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    return $null
+}
+
+# Builds bin\<Name>.exe from src\<Name>.cs when it is missing or its source changed (checked by the SHA-256 noted next
+# to it). -BeforeReplace runs before a running copy is replaced. Returns $true when the program is ready.
+function Build-JanOSProgram {
+    param([string]$Name, [string[]]$References = @(), [scriptblock]$BeforeReplace)
+    $exe = Join-Path $JanOSBinDir "$Name.exe"
+    $src = Join-Path $SrcDir "$Name.cs"
+    if (-not (Test-Path -LiteralPath $src)) { return (Test-Path -LiteralPath $exe) }
+    $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+    $note = "$exe.source"
+    if ((Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $note) -and (Get-Content -LiteralPath $note -Raw).Trim() -eq $hash) { return $true }
+    $csc = Get-CSharpCompiler
+    if (-not $csc) { return $false }
+    New-Item -ItemType Directory -Force $JanOSBinDir | Out-Null
+    $tmp = "$exe.new"
+    $refs = @($References | ForEach-Object { "/reference:$_" })
+    $out = & $csc /nologo /target:winexe /optimize+ /platform:anycpu "/out:$tmp" @refs $src 2>&1
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $tmp)) { Write-Log "could not build $Name.exe: $($out -join ' ')" 'Yellow'; return $false }
+    if ($BeforeReplace) { & $BeforeReplace }
+    Move-Item -LiteralPath $tmp -Destination $exe -Force
+    Set-Content -LiteralPath $note -Value $hash -Encoding ASCII
+    return $true
+}
+
+# The tasks start janos through JanOSRun.exe, so no terminal window shows; PowerShell directly if it cannot be built.
 function Register-JanOSTask {
     param([string]$Name, [string]$Arguments, [object[]]$Triggers, [string]$Description, [switch]$NoTimeLimit, [switch]$WhenIdle)
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" {1}' -f (Get-JanOSScript), $Arguments)
+    if (Build-JanOSProgram 'JanOSRun') {
+        $action = New-ScheduledTaskAction -Execute $RunExe -Argument ('"{0}" {1}' -f (Get-JanOSScript), $Arguments)
+    } else {
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" {1}' -f (Get-JanOSScript), $Arguments)
+    }
     $principal = New-ScheduledTaskPrincipal -UserId (Get-CurrentUserId) -LogonType Interactive -RunLevel Limited
     $limit = New-TimeSpan -Minutes 5
     if ($NoTimeLimit) { $limit = New-TimeSpan -Seconds 0 }          # 0 = runs as long as the user is signed in
@@ -59,6 +101,28 @@ function Register-JanOSTask {
     $settings = New-ScheduledTaskSettingsSet @opt
     if ($WhenIdle) { $settings.IdleSettings.StopOnIdleEnd = $true; $settings.IdleSettings.RestartOnIdle = $false }
     Register-ScheduledTask -TaskName $Name -Action $action -Trigger $Triggers -Principal $principal -Settings $settings -Description $Description -Force | Out-Null
+}
+
+# Tasks registered by JanOS 1.2.0 and older start PowerShell directly, which shows a terminal window at sign-in.
+function Get-OldStyleJanOSTasks {
+    @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+        $_.TaskName -like 'JanOS*' -and $_.TaskName -ne $GuardTaskName -and $_.Actions.Count -eq 1 -and
+        $_.Actions[0].Execute -eq 'powershell.exe' -and $_.Actions[0].Arguments -match '\\janos\.ps1" (.+)$'
+    })
+}
+
+# Moves them to JanOSRun.exe, keeping their triggers and settings. Returns how many were moved.
+function Update-JanOSTaskActions {
+    $old = Get-OldStyleJanOSTasks
+    if (-not $old.Count -or -not (Build-JanOSProgram 'JanOSRun')) { return 0 }
+    $n = 0
+    foreach ($t in $old) {
+        if ($t.Actions[0].Arguments -notmatch '\\janos\.ps1" (.+)$') { continue }
+        $action = New-ScheduledTaskAction -Execute $RunExe -Argument ('"{0}" {1}' -f (Get-JanOSScript), $Matches[1])
+        Set-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Action $action -ErrorAction SilentlyContinue | Out-Null
+        if ($?) { $n++ }
+    }
+    return $n
 }
 
 function Test-JanOSTask { param([string]$Name) [bool](Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) }
@@ -729,6 +793,10 @@ function Invoke-Doctor {
         @{ On = @($state['Watches'] | Where-Object { $_ }).Count; Name = $TaskNames.Watch; Fix = { Register-JanOSTask $TaskNames.Watch 'watch check -Notify' @((New-LogonTrigger), (New-ScheduledTaskTrigger -Daily -At '09:00'), (New-ScheduledTaskTrigger -Daily -At '18:00')) 'JanOS: checks the web pages you watch and shows a notice when they change.' } },
         @{ On = $state['StartupSound']; Name = $TaskNames.Sound; Fix = { Register-JanOSTask $TaskNames.Sound 'sound play' @(New-LogonTrigger) 'JanOS: plays your startup sound when you sign in.' } }
     )
+    if ((Get-OldStyleJanOSTasks).Count -and (Get-CSharpCompiler)) {
+        $checked++
+        & $add 'Some JanOS tasks open a terminal window at sign-in.' { [void](Update-JanOSTaskActions) } $null
+    }
     foreach ($t in $tasks) {
         if (-not $t.On) { continue }
         $checked++
