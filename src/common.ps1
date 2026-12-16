@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$JanOSVersion = '1.1.0'
+$JanOSVersion = '1.2.0'
 # The GitHub repository JanOS updates itself from (owner/name). Change it if you publish JanOS under another name.
 $JanOSRepo = 'janarmel23-gif/JanOS'
 $script:Failures = 0
@@ -18,8 +18,6 @@ $UserStateFile = Join-Path $UserDir 'state.json'
 $MachineStateFile = Join-Path $MachineDir 'state.json'
 $GuardTaskName = 'JanOS Boot Guard'
 $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\JanOS'
-$WacOSDir = Join-Path $env:LOCALAPPDATA 'Programs\WacOS'
-$WacOSSettingsFile = Join-Path $env:APPDATA 'Shell\ajustes.txt'
 $ExplorerAdvancedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 $UserAgentHeader = @{ 'User-Agent' = 'JanOS-installer' }
 
@@ -30,13 +28,27 @@ $HackBGRT = @{
     Sha256  = '6204911D777AC03E514B90126568EF6FAA1D477779B31C536B142DBA92F4A2C0'
 }
 
-# WacOS is separate software with its own license. JanOS never ships it: it only fetches the official release, on the
-# user's own PC, when the user agrees. A package is accepted only from the same project and only with a SHA-256 digest.
-$WacOSSources = @(
-    @{ Name = 'GitHub'; Manifest = 'https://api.github.com/repos/renzyxreal/WacOS/releases/latest'; Origin = 'https://github.com/renzyxreal/WacOS/releases/download/' },
-    @{ Name = 'GitLab'; Manifest = 'https://gitlab.com/renzyx/WacOS/-/raw/main/atualizacao.json'; Origin = 'https://gitlab.com/renzyx/WacOS/' }
+# ---------------------------------------------------------------- the Mac desktop (third-party software)
+# The Mac desktop (menu bar, Dock, Finder...) is WacOS by renzyxx: separate software with its own license
+# (personal, non-commercial use; no redistribution). JanOS never ships or changes it: it only fetches the official
+# release on the user's own PC when the user agrees, and runs its own tools. Its file, process and task names are
+# its own, so they are kept here, in this one place; everything else in JanOS calls it "the Mac desktop".
+$DesktopName = 'WacOS'
+$DesktopDir = Join-Path $env:LOCALAPPDATA "Programs\$DesktopName"
+$DesktopProcess = "$($DesktopName)Shell"
+$DesktopExe = Join-Path $DesktopDir "bin\$DesktopProcess.exe"
+$DesktopTask = $DesktopName
+$DesktopSettingsFile = Join-Path $env:APPDATA 'Shell\ajustes.txt'
+# A package is accepted only from the same project and only with a SHA-256 digest.
+$DesktopSources = @(
+    @{ Name = 'GitHub'; Manifest = "https://api.github.com/repos/renzyxreal/$DesktopName/releases/latest"; Origin = "https://github.com/renzyxreal/$DesktopName/releases/download/" },
+    @{ Name = 'GitLab'; Manifest = "https://gitlab.com/renzyx/$DesktopName/-/raw/main/atualizacao.json"; Origin = "https://gitlab.com/renzyx/$DesktopName/" }
 )
-$WacOSReleasePage = 'https://github.com/renzyxreal/WacOS/releases/latest'
+$DesktopReleasePage = "https://github.com/renzyxreal/$DesktopName/releases/latest"
+$DesktopCredit = "The Mac desktop is $DesktopName by renzyxx, separate software, free for personal, non-commercial use under its own license."
+
+# Names of earlier JanOS versions in state.json, read under their new names.
+$StateRenames = @{ "$($DesktopName)SettingsBefore" = 'DesktopSettingsBefore'; "$($DesktopName)InstalledByJanOS" = 'DesktopInstalledByJanOS' }
 
 # ---------------------------------------------------------------- logging, prompts, state
 function Write-Log {
@@ -83,6 +95,10 @@ function Read-State {
         $o = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($o) { foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value } }
     }
+    foreach ($old in $StateRenames.Keys) {
+        if ($h.ContainsKey($old)) { if (-not $h.ContainsKey($StateRenames[$old])) { $h[$StateRenames[$old]] = $h[$old] }; $h.Remove($old) }
+    }
+    if ($h.ContainsKey('Skips')) { $h['Skips'] = @(@($h['Skips']) | ForEach-Object { if ($_ -eq $DesktopName) { 'Desktop' } else { $_ } }) }
     return $h
 }
 
@@ -124,7 +140,7 @@ function Get-WindowsInfo {
         Name           = $name
         Is64           = [Environment]::Is64BitOperatingSystem
         Uefi           = ($env:firmware_type -eq 'UEFI')
-        WacOSSupported = ($build -ge 22621)   # WacOS needs Windows 11 22H2 or newer
+        DesktopSupported = ($build -ge 22621)   # the Mac desktop needs Windows 11 22H2 or newer
     }
 }
 
@@ -156,43 +172,47 @@ function Test-AuthUX {
     return ([string](Get-ItemProperty $k -ErrorAction SilentlyContinue).DllPath -like '*AuthUX*')
 }
 
-# ---------------------------------------------------------------- WacOS (installed separately)
-function Test-WacOS { Test-Path -LiteralPath (Join-Path $WacOSDir 'bin\WacOSShell.exe') }
+# ---------------------------------------------------------------- the Mac desktop (installed separately)
+function Test-MacDesktop { Test-Path -LiteralPath $DesktopExe }
+function Test-MacDesktopRunning { [bool](Get-Process $DesktopProcess -ErrorAction SilentlyContinue) }
 
-function Get-WacOSSetting {
+function Get-DesktopSetting {
     param([string]$Key)
-    if (-not (Test-Path -LiteralPath $WacOSSettingsFile)) { return $null }
-    foreach ($l in [IO.File]::ReadAllLines($WacOSSettingsFile)) {
+    if (-not (Test-Path -LiteralPath $DesktopSettingsFile)) { return $null }
+    foreach ($l in [IO.File]::ReadAllLines($DesktopSettingsFile)) {
         $p = $l -split '=', 2
         if ($p.Count -eq 2 -and $p[0] -eq $Key) { return $p[1] }
     }
     return $null
 }
 
-# $Values: key -> value; a $null value removes the key. Keeps WacOS's format: sorted lines, UTF-8 with BOM.
-function Set-WacOSSettings {
+# $Values: key -> value; a $null value removes the key. Keeps the desktop's format: sorted lines, UTF-8 with BOM.
+function Set-DesktopSettings {
     param([hashtable]$Values)
     $lines = @()
-    if (Test-Path -LiteralPath $WacOSSettingsFile) { $lines = [IO.File]::ReadAllLines($WacOSSettingsFile) }
+    if (Test-Path -LiteralPath $DesktopSettingsFile) { $lines = [IO.File]::ReadAllLines($DesktopSettingsFile) }
     $keep = @($lines | Where-Object { $_ -and -not $Values.ContainsKey(($_ -split '=', 2)[0]) })
     $add = @($Values.Keys | Where-Object { $null -ne $Values[$_] } | ForEach-Object { '{0}={1}' -f $_, $Values[$_] })
     $new = @(@($keep) + @($add) | Sort-Object)
-    New-Item -ItemType Directory -Force (Split-Path -Parent $WacOSSettingsFile) | Out-Null
-    [IO.File]::WriteAllLines($WacOSSettingsFile, [string[]]$new, (New-Object Text.UTF8Encoding($true)))
+    New-Item -ItemType Directory -Force (Split-Path -Parent $DesktopSettingsFile) | Out-Null
+    [IO.File]::WriteAllLines($DesktopSettingsFile, [string[]]$new, (New-Object Text.UTF8Encoding($true)))
 }
 
-# ---------------------------------------------------------------- look presets (WacOS settings)
-# Tahoe: Liquid Glass and real glass, the newest macOS look. WacOS itself keeps the glass frosted on weak PCs
-# ("modo leve"), so Tahoe stays usable there. Fast: plain look, lightest on the PC. Both set the same keys, so
-# switching back and forth leaves nothing behind (checked in WacOS's log: "vidro: liquid=1" / "liquid=0").
+# ---------------------------------------------------------------- look presets (desktop settings)
+# Tahoe: Liquid Glass and real glass, the newest macOS look. The desktop itself keeps the glass frosted on weak PCs,
+# so Tahoe stays usable there. Fast: plain look, lightest on the PC. GoldenGate: macOS 27 - real glass, clear, a
+# smaller light-glass Dock, a see-through menu bar and smaller desktop icons. All set the same keys ($null = the desktop's own default), so
+# switching back and forth leaves nothing behind.
 $Looks = @{
-    Tahoe = @{ liquid_glass = '1'; vidro_real = '1' }
-    Fast  = @{ liquid_glass = '0'; vidro_real = '0' }
+    Tahoe      = @{ liquid_glass = '1'; vidro_real = '1'; liquid_estilo = $null; tamanho = $null; dock_cor = $null; dock_opacidade = $null; barra_translucida = $null; mesa_icone_tamanho = $null }
+    Fast       = @{ liquid_glass = '0'; vidro_real = '0'; liquid_estilo = $null; tamanho = $null; dock_cor = $null; dock_opacidade = $null; barra_translucida = $null; mesa_icone_tamanho = $null }
+    GoldenGate = @{ liquid_glass = '1'; vidro_real = '1'; liquid_estilo = 'nitido'; tamanho = '40'; dock_cor = 'clara'; dock_opacidade = '0.7'; barra_translucida = '1'; mesa_icone_tamanho = '48' }
 }
 
 function Get-JanOSLook {
-    if ((Get-WacOSSetting 'liquid_glass') -eq '1') { return 'Tahoe' }
-    return 'Fast'
+    if ((Get-DesktopSetting 'liquid_glass') -ne '1') { return 'Fast' }
+    if ((Get-DesktopSetting 'dock_cor') -eq 'clara' -and (Get-DesktopSetting 'barra_translucida') -eq '1') { return 'GoldenGate' }
+    return 'Tahoe'
 }
 
 # A PC with 4 logical cores or fewer, or under 8 GB of memory, gets Fast by default.
@@ -204,38 +224,54 @@ function Get-DefaultLook {
     return 'Tahoe'
 }
 
-# Notes the WacOS values from before JanOS (only the first time for each key), so uninstall can put them back.
-function Save-WacOSBefore {
+# Notes the desktop values from before JanOS (only the first time for each key), so uninstall can put them back.
+function Save-DesktopBefore {
     param([hashtable]$State, [string[]]$Keys)
     $before = @{}
-    if ($State.ContainsKey('WacOSSettingsBefore') -and $State['WacOSSettingsBefore']) {
-        foreach ($p in $State['WacOSSettingsBefore'].PSObject.Properties) { $before[$p.Name] = $p.Value }
+    if ($State.ContainsKey('DesktopSettingsBefore') -and $State['DesktopSettingsBefore']) {
+        foreach ($p in $State['DesktopSettingsBefore'].PSObject.Properties) { $before[$p.Name] = $p.Value }
     }
-    foreach ($k in $Keys) { if (-not $before.ContainsKey($k)) { $before[$k] = Get-WacOSSetting $k } }
-    $State['WacOSSettingsBefore'] = [pscustomobject]$before
+    foreach ($k in $Keys) { if (-not $before.ContainsKey($k)) { $before[$k] = Get-DesktopSetting $k } }
+    $State['DesktopSettingsBefore'] = [pscustomobject]$before
 }
 
-# WacOS reads its settings when it starts, so it is closed while they change and started again with its own task.
-function Stop-WacOS {
-    Stop-ScheduledTask -TaskName 'WacOS' -ErrorAction SilentlyContinue
-    for ($i = 0; $i -lt 16 -and (Get-Process WacOSShell -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
-    Get-Process WacOSShell -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# The desktop reads its settings when it starts, so it is closed while they change and started again with its own task.
+function Stop-MacDesktop {
+    Stop-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 16 -and (Test-MacDesktopRunning); $i++) { Start-Sleep -Milliseconds 500 }
+    Get-Process $DesktopProcess -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 700
 }
 
-function Start-WacOS {
-    if (Get-ScheduledTask -TaskName 'WacOS' -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName 'WacOS' }
-    else { Start-Process -FilePath (Join-Path $WacOSDir 'bin\WacOSShell.exe') -WorkingDirectory (Join-Path $WacOSDir 'bin') }
-    for ($i = 0; $i -lt 30 -and -not (Get-Process WacOSShell -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+function Start-MacDesktop {
+    if (Get-ScheduledTask -TaskName $DesktopTask -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName $DesktopTask }
+    else { Start-Process -FilePath $DesktopExe -WorkingDirectory (Split-Path -Parent $DesktopExe) }
+    for ($i = 0; $i -lt 30 -and -not (Test-MacDesktopRunning); $i++) { Start-Sleep -Milliseconds 500 }
 }
 
-function Wait-WacOSSetting {
+function Wait-DesktopSetting {
     param([string]$Key, [string]$Value, [int]$Seconds = 25)
     for ($i = 0; $i -lt ($Seconds * 2); $i++) {
-        if ((Get-WacOSSetting $Key) -eq $Value) { return $true }
+        if ((Get-DesktopSetting $Key) -eq $Value) { return $true }
         Start-Sleep -Milliseconds 500
     }
     return $false
+}
+
+# Runs install-admin.ps1 or uninstall-admin.ps1 with one Windows administrator prompt. Returns its exit code.
+function Invoke-AdminPart {
+    param([string]$Script, [string[]]$Steps, [string]$Bmp = '', [string]$Data = '')
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $SrcDir $Script)),
+        '-Steps', ($Steps -join ','), '-LogFile', ('"{0}"' -f $script:LogFile), '-UserDesktop', ('"{0}"' -f $DesktopDir))
+    if ($Bmp) { $argList += @('-Bmp', ('"{0}"' -f $Bmp)) }
+    if ($Data) { $argList += @('-Data', ('"{0}"' -f $Data)) }
+    if ($script:DryRunMode) { $argList += '-DryRun' }
+    if ((Test-Admin) -or $script:DryRunMode) { $p = Start-Process powershell -ArgumentList $argList -Wait -PassThru -NoNewWindow }
+    else {
+        Write-Log '  waiting for the Windows administrator prompt (click Yes)...' 'Yellow'
+        $p = Start-Process powershell -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    }
+    return $p.ExitCode
 }
 
 # ---------------------------------------------------------------- Windows taskbar auto-hide (live, no Explorer restart)

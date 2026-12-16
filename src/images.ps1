@@ -1,5 +1,5 @@
 # JanOS - images made on the user's PC: the boot logo (24-bit BMP for HackBGRT) and the Windows .ico files
-# that WacOS's own icon tools point Windows to. Uses System.Drawing, built into Windows 10 and 11.
+# that the Mac desktop's own icon tools point Windows to. Uses System.Drawing, built into Windows 10 and 11.
 Add-Type -AssemblyName System.Drawing
 
 # The JanOS boot logo: a white rounded square with a "J", on black. Original artwork drawn by this code.
@@ -58,6 +58,17 @@ function Convert-ToBootBmp {
     } finally { if ($img) { $img.Dispose() } }
 }
 
+# The boot picture for this screen. Kind 'builtin': the JanOS logo, drawn big and scaled to about a fifth of the
+# screen height, like the Apple logo on a Mac. Kind 'own': the user's picture, only shrunk when it is too big.
+function New-BootBmp {
+    param([string]$Source, [string]$Kind, [string]$Path, [int]$ScreenWidth = 1920, [int]$ScreenHeight = 1080)
+    if ($Kind -eq 'builtin' -and $Source -and (Test-Path -LiteralPath $Source)) {
+        Convert-ToBootBmp -Source $Source -Path $Path -ScreenWidth $ScreenWidth -ScreenHeight $ScreenHeight -TargetHeight ([int]($ScreenHeight * 0.19))
+    } elseif ($Kind -eq 'builtin') { New-JanOSBootLogo -Path $Path -ScreenHeight $ScreenHeight }
+    else { Convert-ToBootBmp -Source $Source -Path $Path -ScreenWidth $ScreenWidth -ScreenHeight $ScreenHeight }
+    if (-not (Test-BootBmp $Path)) { throw 'the picture could not be made as a 24-bit BMP' }
+}
+
 # HackBGRT wants a 24-bit BMP with a 54-byte header.
 function Test-BootBmp {
     param([string]$Path)
@@ -106,8 +117,8 @@ function Save-Ico {
     } finally { $bw.Close() }
 }
 
-# The .ico names WacOS's tools\icones-sistema.ps1 and icones-sistema-extra.ps1 point Windows to, built from the Mac
-# icon pictures that WacOS itself installed on this PC (icones\tahoe, icones\leopard). Every name must exist,
+# The .ico names the desktop's tools\icones-sistema.ps1 and icones-sistema-extra.ps1 point Windows to, built from the Mac
+# icon pictures that the Mac desktop itself installed on this PC (icones\tahoe, icones\leopard). Every name must exist,
 # otherwise Windows would show a blank icon. Returns the names that had no picture.
 function New-SystemIconSet {
     param([string]$IconRoot, [string]$OutDir)

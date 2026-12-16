@@ -1,10 +1,11 @@
 # JanOS installer (administrator part). Started by install.ps1 with one Windows prompt; not meant to be run alone.
-#   -Steps   comma list: RestorePoint, BootLogo, Spinner, FastStartup, IconsExtra, SignIn, Guard
-param([string]$Steps = '', [string]$LogFile = '', [string]$WacOS = '', [string]$Bmp = '', [switch]$DryRun)
+#   -Steps   comma list: RestorePoint, BootLogo, Spinner, FastStartup, IconsExtra, SignIn, Guard, WindowsUpdate,
+#            FoldersOn, FoldersOff, FoldersAllow (-Data: the program)
+param([string]$Steps = '', [string]$LogFile = '', [string]$UserDesktop = '', [string]$Bmp = '', [string]$Data = '', [switch]$DryRun)
 . (Join-Path $PSScriptRoot 'common.ps1')
 $script:DryRunMode = [bool]$DryRun
 $script:LogFile = $LogFile
-if ($WacOS) { $WacOSDir = $WacOS }
+if ($UserDesktop) { $DesktopDir = $UserDesktop }   # the account that ran the installer (may differ from the administrator)
 $todo = @($Steps -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if (-not $DryRun -and -not (Test-Admin)) { Write-Log 'The administrator part needs administrator rights.' 'Red'; exit 1 }
 $mstate = Read-State $MachineStateFile
@@ -61,18 +62,28 @@ if ($todo -contains 'BootLogo') {
         $existing = [bool]$mstate['BootLogo'] -or [bool]((& bcdedit.exe /enum firmware 2>$null) -match 'HackBGRT')
         $cmd = 'install enable-bcdedit'
         if ($existing) { $cmd = 'disable install enable-bcdedit' }
-        if ($script:DryRunMode) { Write-Log "  [dry run] would download HackBGRT $($HackBGRT.Version), check its SHA-256, copy the picture and run: setup.exe batch $cmd" 'DarkGray'; return }
+        # HackBGRT already here (a new picture with "janos logo"): its setup.exe is used again, without a download
         $dir = Join-Path $MachineDir 'HackBGRT'
-        $zip = Join-Path $MachineDir 'HackBGRT.zip'
-        Write-Log "  downloading HackBGRT $($HackBGRT.Version)..."
-        Invoke-WebRequest -UseBasicParsing -Headers $UserAgentHeader -Uri $HackBGRT.Url -OutFile $zip
-        if ((Get-FileSha256 $zip) -ne $HackBGRT.Sha256) { Remove-Item -LiteralPath $zip -Force; throw 'the HackBGRT download does not match its SHA-256; nothing was installed' }
-        Write-Log '  SHA-256 checked.' 'Green'
-        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
-        Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
-        Remove-Item -LiteralPath $zip -Force
-        $setup = Get-ChildItem -LiteralPath $dir -Recurse -Filter setup.exe | Select-Object -First 1
-        if (-not $setup) { throw 'HackBGRT has no setup.exe' }
+        $kept = [string]$mstate['HackBGRTSetup']
+        $reuse = $kept -and (Test-Path -LiteralPath $kept) -and $kept.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)
+        if ($script:DryRunMode) {
+            if ($reuse) { Write-Log "  [dry run] would copy the picture and run the HackBGRT already installed: setup.exe batch $cmd" 'DarkGray' }
+            else { Write-Log "  [dry run] would download HackBGRT $($HackBGRT.Version), check its SHA-256, copy the picture and run: setup.exe batch $cmd" 'DarkGray' }
+            return
+        }
+        if ($reuse) { $setup = Get-Item -LiteralPath $kept }
+        else {
+            $zip = Join-Path $MachineDir 'HackBGRT.zip'
+            Write-Log "  downloading HackBGRT $($HackBGRT.Version)..."
+            Invoke-WebRequest -UseBasicParsing -Headers $UserAgentHeader -Uri $HackBGRT.Url -OutFile $zip
+            if ((Get-FileSha256 $zip) -ne $HackBGRT.Sha256) { Remove-Item -LiteralPath $zip -Force; throw 'the HackBGRT download does not match its SHA-256; nothing was installed' }
+            Write-Log '  SHA-256 checked.' 'Green'
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+            Remove-Item -LiteralPath $zip -Force
+            $setup = Get-ChildItem -LiteralPath $dir -Recurse -Filter setup.exe | Select-Object -First 1
+            if (-not $setup) { throw 'HackBGRT has no setup.exe' }
+        }
         $splash = Join-Path $setup.DirectoryName 'splash.bmp'
         Copy-Item -LiteralPath $Bmp -Destination $splash -Force
         if (-not (Select-String -LiteralPath (Join-Path $setup.DirectoryName 'config.txt') -Pattern '^\s*image=.*path=splash\.bmp' -Quiet)) { throw 'HackBGRT config.txt does not use splash.bmp' }
@@ -124,21 +135,21 @@ if ($todo -contains 'FastStartup') {
 # ---------------------------------------------------------------- Mac icons for user folders and the system folder icon
 if ($todo -contains 'IconsExtra') {
     Invoke-Step 'Mac icons (folders, system)' {
-        $tool = Join-Path $WacOSDir 'tools\icones-sistema-extra.ps1'
-        if (-not $script:DryRunMode -and -not (Test-Path -LiteralPath $tool)) { throw "WacOS icon tool not found ($tool)" }
-        Invoke-Change 'set Mac icons on Documents, Pictures, Music, Videos and the default folder icon (WacOS tools\icones-sistema-extra.ps1)' {
+        $tool = Join-Path $DesktopDir 'tools\icones-sistema-extra.ps1'
+        if (-not $script:DryRunMode -and -not (Test-Path -LiteralPath $tool)) { throw "the desktop's icon tool was not found ($tool)" }
+        Invoke-Change 'set Mac icons on Documents, Pictures, Music, Videos and the default folder icon (the desktop''s tools\icones-sistema-extra.ps1)' {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool | Out-Null
             if ($LASTEXITCODE) { throw "icones-sistema-extra.ps1 ended with code $LASTEXITCODE" }
         }
     }
 }
 
-# ---------------------------------------------------------------- Mac-style sign-in screen (AuthUX, ships with WacOS)
+# ---------------------------------------------------------------- Mac-style sign-in screen (AuthUX, ships with the Mac desktop)
 if ($todo -contains 'SignIn') {
     Invoke-Step 'Mac-style sign-in screen' {
         if (Test-AuthUX) { Write-Log '  already in use, left as it is.' 'Green'; return }
-        $tool = Join-Path $WacOSDir 'tools\authux\instalar.ps1'
-        if (-not $script:DryRunMode -and -not (Test-Path -LiteralPath $tool)) { throw "AuthUX not found in WacOS ($tool)" }
+        $tool = Join-Path $DesktopDir 'tools\authux\instalar.ps1'
+        if (-not $script:DryRunMode -and -not (Test-Path -LiteralPath $tool)) { throw "AuthUX not found in the Mac desktop ($tool)" }
         Invoke-Change 'install AuthUX (makes a restore point first; escape: Ctrl+Alt+Shift+W twice)' {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool -Quiet
             if ($LASTEXITCODE) { throw "AuthUX installer ended with code $LASTEXITCODE (its log: C:\AuthUX-backup\install.log)" }
@@ -169,6 +180,69 @@ if ($todo -contains 'Guard') {
             $last = Get-Content -LiteralPath (Join-Path $MachineDir 'guard.log') -Tail 1 -ErrorAction SilentlyContinue
             if ($last) { Write-Log "  first check: $last" 'Green' }
         }
+    }
+}
+
+# ---------------------------------------------------------------- private folders (Defender Controlled folder access)
+if ($todo -contains 'FoldersOn' -or $todo -contains 'FoldersOff' -or $todo -contains 'FoldersAllow') {
+    Invoke-Step 'Private folders' {
+        $now = [int](Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess
+        if ($todo -contains 'FoldersOn') {
+            Invoke-Change 'turn on Controlled folder access (Windows Security > Ransomware protection)' {
+                if (-not $mstate.ContainsKey('FoldersBefore')) { $mstate['FoldersBefore'] = $now; Save-State $mstate $MachineStateFile }
+                Set-MpPreference -EnableControlledFolderAccess Enabled -ErrorAction Stop
+                $mstate['Folders'] = $true; Save-State $mstate $MachineStateFile
+            }
+        }
+        if ($todo -contains 'FoldersOff') {
+            $to = 0
+            if ($mstate.ContainsKey('FoldersBefore') -and [int]$mstate['FoldersBefore'] -ne 1) { $to = [int]$mstate['FoldersBefore'] }
+            Invoke-Change 'turn off Controlled folder access' {
+                Set-MpPreference -EnableControlledFolderAccess $to -ErrorAction Stop
+                foreach ($k in 'Folders', 'FoldersBefore') { $mstate.Remove($k) | Out-Null }
+                Save-State $mstate $MachineStateFile
+            }
+        }
+        if ($todo -contains 'FoldersAllow') {
+            if (-not $Data -or -not (Test-Path -LiteralPath $Data -PathType Leaf)) { throw "program not found: $Data" }
+            Invoke-Change "allow $Data to change the private folders" { Add-MpPreference -ControlledFolderAccessAllowedApplications $Data -ErrorAction Stop }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- Windows updates (janos windows-update)
+if ($todo -contains 'WindowsUpdate') {
+    Invoke-Step 'Windows updates' {
+        if ($script:DryRunMode) { Write-Log '  [dry run] would download and install the updates Windows Update offers' 'DarkGray'; return }
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $session.ClientApplicationID = 'JanOS'
+        $found = $session.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0").Updates
+        $todoUpdates = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $found) {
+            if ($u.InstallationBehavior.CanRequestUserInput) { Write-Log "  skipped (asks questions while installing; use Settings > Windows Update): $($u.Title)" 'Yellow'; continue }
+            if (-not $u.EulaAccepted) { $u.AcceptEula() }
+            [void]$todoUpdates.Add($u)
+        }
+        if (-not $todoUpdates.Count) { Write-Log '  Windows Update: nothing to install.' 'Green'; return }
+        Write-Log "  downloading $($todoUpdates.Count) update(s)..."
+        $dl = $session.CreateUpdateDownloader(); $dl.Updates = $todoUpdates
+        [void]$dl.Download()
+        $ready = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $todoUpdates) { if ($u.IsDownloaded) { [void]$ready.Add($u) } }
+        if (-not $ready.Count) { throw 'no update could be downloaded' }
+        Write-Log "  installing $($ready.Count) update(s)..."
+        $inst = $session.CreateUpdateInstaller(); $inst.Updates = $ready
+        $r = $inst.Install()
+        $bad = 0
+        for ($i = 0; $i -lt $ready.Count; $i++) {
+            $code = $r.GetUpdateResult($i).ResultCode   # 2 = succeeded, 3 = succeeded with errors
+            if ($code -ne 2 -and $code -ne 3) { $bad++; Write-Log "  failed (code $code): $($ready.Item($i).Title)" 'Yellow' }
+            else { Write-Log "  installed: $($ready.Item($i).Title)" }
+        }
+        $restart = ''
+        if ($r.RebootRequired) { $restart = ' Restart the PC to finish.' }
+        Write-Log ("  Windows Update: {0} installed, {1} failed.{2}" -f ($ready.Count - $bad), $bad, $restart) $(if ($bad) { 'Yellow' } else { 'Green' })
+        if ($bad) { throw "$bad update(s) failed" }
     }
 }
 

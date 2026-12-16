@@ -1,10 +1,10 @@
 # JanOS uninstaller (administrator part). Started by uninstall.ps1 with one Windows prompt; not meant to be run alone.
-#   -Steps   comma list: Guard, SignIn, Icons, BootLogo, Spinner, FastStartup
-param([string]$Steps = '', [string]$LogFile = '', [string]$WacOS = '', [switch]$DryRun)
+#   -Steps   comma list: Guard, SignIn, Icons, BootLogo, Spinner, FastStartup, Folders
+param([string]$Steps = '', [string]$LogFile = '', [string]$UserDesktop = '', [switch]$DryRun)
 . (Join-Path $PSScriptRoot 'common.ps1')
 $script:DryRunMode = [bool]$DryRun
 $script:LogFile = $LogFile
-if ($WacOS) { $WacOSDir = $WacOS }
+if ($UserDesktop) { $DesktopDir = $UserDesktop }   # the account that ran the installer (may differ from the administrator)
 $todo = @($Steps -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if (-not $DryRun -and -not (Test-Admin)) { Write-Log 'The administrator part needs administrator rights.' 'Red'; exit 1 }
 $mstate = Read-State $MachineStateFile
@@ -21,7 +21,7 @@ if ($todo -contains 'Guard') {
 
 if ($todo -contains 'SignIn') {
     Invoke-Step 'Mac-style sign-in screen' {
-        $tool = @('C:\AuthUX-backup\desinstalar.ps1', (Join-Path $WacOSDir 'tools\authux\desinstalar.ps1')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $tool = @('C:\AuthUX-backup\desinstalar.ps1', (Join-Path $DesktopDir 'tools\authux\desinstalar.ps1')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         if (-not $tool) { throw 'AuthUX uninstaller not found; use Start menu > AuthUX > "Windows default sign-in screen"' }
         Invoke-Change "put the Windows sign-in screen back ($tool -Quiet)" {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool -Quiet
@@ -33,9 +33,9 @@ if ($todo -contains 'SignIn') {
 
 if ($todo -contains 'Icons') {
     Invoke-Step 'Mac icons' {
-        $tool = Join-Path $WacOSDir 'tools\icones-sistema.ps1'
-        if (-not (Test-Path -LiteralPath $tool)) { throw "WacOS icon tool not found ($tool)" }
-        Invoke-Change 'put the Windows icons back (WacOS tools\icones-sistema.ps1 -Desfazer)' {
+        $tool = Join-Path $DesktopDir 'tools\icones-sistema.ps1'
+        if (-not (Test-Path -LiteralPath $tool)) { throw "the desktop's icon tool was not found ($tool)" }
+        Invoke-Change 'put the Windows icons back (the desktop''s tools\icones-sistema.ps1 -Desfazer)' {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool -Desfazer | Out-Null
             if ($LASTEXITCODE) { throw "icones-sistema.ps1 -Desfazer ended with code $LASTEXITCODE" }
         }
@@ -82,6 +82,18 @@ if ($todo -contains 'FastStartup') {
             else { Set-ItemProperty $bootKey -Name HiberbootEnabled -Value ([int]$hiberboot) -Type DWord }
             if ($hib -ne 1) { & powercfg.exe /hibernate off | Out-Null }
             foreach ($k in 'FastStartupSet', 'HibernateBefore', 'HiberbootBefore') { $mstate.Remove($k) | Out-Null }
+            Save-State $mstate $MachineStateFile
+        }
+    }
+}
+
+if ($todo -contains 'Folders') {
+    Invoke-Step 'Private folders' {
+        $to = 0
+        if ($mstate.ContainsKey('FoldersBefore')) { $to = [int]$mstate['FoldersBefore'] }
+        Invoke-Change "put Controlled folder access back as it was before JanOS ($to)" {
+            Set-MpPreference -EnableControlledFolderAccess $to -ErrorAction Stop
+            foreach ($k in 'Folders', 'FoldersBefore') { $mstate.Remove($k) | Out-Null }
             Save-State $mstate $MachineStateFile
         }
     }

@@ -26,7 +26,23 @@ on the user's own PC, from its official source.
 - Authors: the World Windows Federation and contributors. https://github.com/world-windows-federation/AuthUX
 - License: GNU General Public License v3.0. It comes inside the WacOS package, and JanOS runs its installer from there.
 
+## PowerToys
+
+- Author: Microsoft and contributors. https://github.com/microsoft/PowerToys
+- License: MIT. Used only by `janos keys mac`, which installs it with winget (package Microsoft.PowerToys) when the user
+  agrees, and adds shortcut remaps to its Keyboard Manager settings.
+
+## Microsoft Defender
+
+- Part of Windows. JanOS Protect reads its status and starts its quick scan and signature update with MpCmdRun.exe.
+- `janos protect folders` turns its Controlled folder access on or off and adds the apps you allow (Set-MpPreference).
+
+## .NET Framework C# compiler
+
+- Part of Windows (`csc.exe` of .NET Framework 4). JanOS uses it on your PC to build `JanOSProtect.exe` from
+  `src/JanOSProtect.cs`; no compiled program is shipped.
+
 ## Trademarks
 
-Apple, macOS, Mac and Finder are trademarks of Apple Inc. Windows is a trademark of Microsoft Corporation.
+Apple, macOS, Mac, Finder and XProtect are trademarks of Apple Inc. Windows is a trademark of Microsoft Corporation.
 JanOS is not affiliated with or endorsed by them.

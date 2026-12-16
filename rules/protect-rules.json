@@ -1,0 +1,11 @@
+{
+    "version": "2026.12.1",
+    "published": "2026-12-16",
+    "about": "JanOS Protect signatures: SHA-256 of known bad files. A file that matches is moved to the Recycle Bin. Add entries with a source you trust (for example MalwareBazaar), raise version, push to main: every PC with JanOS Protect picks it up within a day.",
+    "signatures": [
+        {
+            "name": "JanOS.Protect.TestFile",
+            "sha256": "7C0DE9C7376420DAE9111E60829D44AF7F82A63B4D6DD362AEDFC3C34277B254"
+        }
+    ]
+}

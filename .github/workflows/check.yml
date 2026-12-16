@@ -1,5 +1,5 @@
 # Checks every push and pull request: the scripts parse in Windows PowerShell 5.1 (the version in Windows 10 and 11),
-# stay plain ASCII, pass PSScriptAnalyzer, make a valid boot logo, and dry-run the installer, the janos command and the
+# stay plain ASCII, pass PSScriptAnalyzer and the Pester tests, make a valid boot logo, and dry-run the installer, the janos command and the
 # uninstaller. windows-2022 has a Windows 10 generation build (20348), so it runs the Windows 10 path of JanOS;
 # windows-2025 (build 26100) runs the Windows 11 path. Dry runs change nothing on the runner.
 name: Check
@@ -58,6 +58,13 @@ jobs:
           New-JanOSBootLogo -Path (Join-Path $env:RUNNER_TEMP 'drawn.bmp')
           if (-not (Test-BootBmp (Join-Path $env:RUNNER_TEMP 'drawn.bmp'))) { exit 1 }
 
+      - name: Pester tests
+        run: |
+          Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -MinimumVersion 5.5
+          $r = Invoke-Pester .\tests -PassThru -Output Detailed
+          if ($r.FailedCount -or -not $r.PassedCount) { exit 1 }
+
       - name: Dry run - install
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\src\install.ps1 -DryRun -Yes
@@ -74,6 +81,8 @@ jobs:
           .\janos.cmd help
           .\janos.cmd status
           .\janos.cmd version
+          .\janos.cmd doctor -DryRun
+          .\janos.cmd protect status
 
       - name: Dry run - uninstall
         run: |

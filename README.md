@@ -21,14 +21,24 @@ installing, from the official releases, and checks each download's SHA-256 befor
 | No spinning dots under the logo | yes | yes |
 | Fast Startup | yes | yes |
 | A Windows restore point before anything changes | yes | yes |
-| `janos` command: status, look, update | yes | yes |
-| Mac desktop: menu bar with battery %, Dock, Finder, Spotlight, Launchpad, Mission Control ([WacOS](https://github.com/renzyxreal/WacOS)) | 22H2 or newer | optional, experimental |
-| Look: **Tahoe** (Liquid Glass, real glass) or **Fast** | with WacOS | with WacOS |
-| Windows taskbar and desktop icons hidden at sign-in | with WacOS | with WacOS |
-| Mac icons for folders, drives, Trash and file types | with WacOS | with WacOS |
+| `janos` command: status, doctor, look, logo, update and more ([Commands](#commands)) | yes | yes |
+| **JanOS Protect**: a light malware shield in the spirit of XProtect ([below](#janos-protect)) | yes | yes |
+| A notice when a new JanOS release is out | yes | yes |
+| Private folders: only apps you allow can change Documents, Pictures, Desktop... (Defender Controlled folder access) | yes | yes |
+| Privacy report: which apps used the camera, microphone, location or screen, and when | yes | yes |
+| Watch a web page and get a notice when it changes or shows a text (like Safari's *Notify Me*) | yes | yes |
+| `janos optimize`: snappier menus and sign-in, less running in the background, undone with one command | yes | yes |
+| Light and dark mode by time of day, like the macOS *Auto* appearance | yes | yes |
+| Mac keyboard shortcuts: Alt+C, Alt+V, Alt+Q... (with PowerToys) | yes | yes |
+| Your own startup sound | yes | yes |
+| Mac desktop: menu bar with battery %, Dock, Finder, Spotlight, Launchpad, Mission Control ([credits](#credits-and-licenses)) | 22H2 or newer | optional, experimental |
+| Look: **Golden Gate** (macOS 27: a smaller light-glass Dock, see-through menu bar, smaller desktop icons), **Tahoe** (Liquid Glass), **Fast**, or **automatic** (Fast on battery) | with the Mac desktop | with the Mac desktop |
+| Liquid Glass from clear to tinted (`janos glass`), desktop icon size (`janos icons`) | with the Mac desktop | with the Mac desktop |
+| Windows taskbar and desktop icons hidden at sign-in | with the Mac desktop | with the Mac desktop |
+| Mac icons for folders, drives, Trash and file types | with the Mac desktop | with the Mac desktop |
 | Mac-style sign-in and lock screen (AuthUX) | 24H2 or newer | no |
 
-On Windows 10, JanOS always gives the Mac-like startup. WacOS is made for Windows 11, and JanOS offers it
+On Windows 10, JanOS always gives the Mac-like startup. The Mac desktop is made for Windows 11, and JanOS offers it
 on Windows 10 only as a try.
 
 The logo the PC maker shows in the very first second after power-on is part of the PC's own firmware (BIOS).
@@ -78,15 +88,17 @@ Then follow steps 4 to 7 below.
 
 | Question | What it means |
 |---|---|
-| Download and install WacOS? | The Mac desktop. Answer **y**. Its own installer then asks in Portuguese: **s** = yes, **n** = no. Type **1** for the full WacOS, and **s** to start it at every sign-in. |
+| Download and install the Mac desktop? | Answer **y**. Its own installer then asks in Portuguese: **s** = yes, **n** = no. Type **1** for everything, and **s** to start it at every sign-in. |
 | Look: 1, 2 or Enter | **1 = Tahoe**: Liquid Glass, the newest macOS look. **2 = Fast**: plain, best for low-power PCs. Enter takes the suggestion for your PC. |
 | Use the Mac-style sign-in screen? | Windows 11 24H2 or newer only. If it ever fails, press **Ctrl+Alt+Shift+W** twice to get the Windows one back. |
+| Turn on JanOS Protect? | The malware shield ([below](#janos-protect)). **y** is the default. |
+| Show a notice when a new JanOS release is out? | Checked at sign-in and once a day; it installs nothing by itself. |
 | Start? | Shows the full list of what will change. **y** to go. |
 
 **5. Click Yes** on the Windows administrator prompt. It appears once, for the restore point, boot logo,
 startup and system icons. The restore point can take a minute.
 
-**6. Wait for** *"JanOS is installed"*. It takes 2 to 10 minutes, more if WacOS is downloaded.
+**6. Wait for** *"JanOS is installed"*. It takes 2 to 10 minutes, more if the Mac desktop is downloaded.
 
 **7. Restart the PC.** You should see the maker's logo for a moment, then the JanOS logo on black with no dots,
 then the Mac-style sign-in screen and desktop.
@@ -114,7 +126,8 @@ GitHub (see `.gitignore`), so use only pictures you made or have the right to us
 .\install.cmd -DryRun                 # show what would be done, change nothing
 .\install.cmd -Yes                    # no questions, take the defaults
 .\install.cmd -Look Tahoe             # or Fast, or Keep
-.\install.cmd -SkipWacOS -SkipSignIn  # leave parts out; also -SkipBootLogo -SkipIcons -SkipFastStartup -SkipRestorePoint
+.\install.cmd -SkipDesktop -SkipSignIn  # leave parts out; also -SkipBootLogo -SkipIcons -SkipFastStartup
+                                       # -SkipRestorePoint -SkipProtect -SkipUpdateNotice
 ```
 
 ### Optional: a shorter maker logo
@@ -128,21 +141,87 @@ Leave Secure Boot and the boot order as they are unless you know you need to cha
 
 ## Commands
 
-After install, in any new PowerShell or Command Prompt window. There are also Start menu shortcuts in the **JanOS** folder.
+After install, in any new PowerShell or Command Prompt window. There are also Start menu shortcuts in the **JanOS**
+folder (status, doctor, uninstall). `janos help` lists them all.
 
 | Command | What it does |
 |---|---|
 | `janos status` | What JanOS changed and whether each part still works |
-| `janos look tahoe` | Liquid Glass and real glass, the newest macOS look |
-| `janos look fast` | Plain look, lightest on the PC |
+| `janos doctor` | Finds what broke (Mac desktop not running, boot guard, icons, tasks...) and fixes it |
+| `janos report` | A zip of the logs and settings on your Desktop, for a bug report |
+| `janos look goldengate` / `tahoe` / `fast` / `auto` | The desktop look. **goldengate** = macOS 27: a smaller light-glass Dock, a see-through menu bar and smaller desktop icons. **auto** = Fast on battery, Tahoe when plugged in |
+| `janos glass clear` / `tinted` / `0`-`100` | Liquid Glass from clear to fully tinted, like the macOS 27 slider |
+| `janos icons small` / `smaller` / `default` | Size of the desktop icons |
+| `janos appearance light` / `dark` | Light or dark mode for Windows and apps |
+| `janos appearance auto 07:00 19:00` | Light by day, dark by night (times optional) |
+| `janos logo "C:\path\picture.png"` | Change the boot logo without reinstalling; `janos logo default` for the JanOS logo |
+| `janos sound "C:\path\sound.wav"` | Play your sound when you sign in; `janos sound off`, `janos sound play` to test |
+| `janos keys mac` | Mac shortcuts (Alt is where Command is): Alt+C/V/X copy/paste/cut, Alt+Z undo, Alt+Shift+Z redo, Alt+A/S/F/W/T/N/P/R, Alt+Q quit. Uses Microsoft PowerToys (offered with winget if missing); your own remaps stay. `janos keys off` |
+| `janos protect` | JanOS Protect status; also `on`, `off`, `scan`, `update`, `test` |
+| `janos protect folders on` / `off` | Private folders: apps you have not allowed cannot change Documents, Pictures, Videos, Music, Desktop (one administrator prompt) |
+| `janos protect folders allow "C:\path\app.exe"` | Let an app you trust change the private folders |
+| `janos privacy` | Which apps used the camera, microphone, location or screen capture, and when (in use now is shown in yellow) |
+| `janos watch add <url> ["text"]` | A notice when the page changes, or when the text shows up or goes away (checked at sign-in, 9:00 and 18:00); `janos watch list`, `janos watch remove <n>` |
+| `janos optimize on` / `off` / `status` | Sign-in apps start without Windows' 10-second wait, menus open faster, Game Bar recording and Windows tips stop running in the background. `off` puts back each old value. `status` shows the memory JanOS and the Mac desktop use |
+| `janos windows-update` | Checks Windows Update and installs what it offers, without opening Settings (one administrator prompt) |
 | `janos update` | Install the newest JanOS release (SHA-256 checked), keeping your choices |
+| `janos update check` | Only say whether a new JanOS release is out |
+| `janos update notify on` / `off` | The notice when a new JanOS release is out |
+| `janos export` / `janos import <file.zip>` | Save your choices, boot picture and sound, and use them on another PC |
 | `janos uninstall` | Undo JanOS |
+
+## JanOS Protect
+
+A light malware shield in the spirit of macOS XProtect. It works with Microsoft Defender, which stays in charge.
+
+- **Signatures.** JanOS keeps a list of known bad files (their SHA-256, in [`rules/protect-rules.json`](rules/protect-rules.json)).
+  When a program arrives or changes in Downloads, on the Desktop or in the Startup folder and matches, JanOS moves it
+  to the Recycle Bin and shows a notice. Defender's own signatures keep working underneath.
+- **Behavior.** Defender's behavior monitoring and cloud protection, plus JanOS's own warnings: a program dressed up as
+  a document (`invoice.pdf.exe`), a name with a hidden reversed character, or a new program set to start at sign-in.
+  These go to `%LOCALAPPDATA%\JanOS\protect\suspicious.log` with their SHA-256, so they can become signatures.
+- **Remediator.** Once a day, when the PC is awake and nobody is using it: the signatures are updated, your folders are
+  checked against them, and Defender runs a quick scan. It stops when you come back.
+- **Background updates.** The signature list is read from this repository at every sign-in and every day, apart from
+  JanOS releases. Defender updates its own signatures as usual.
+
+**Light on the PC.** The shield is a small native program, `JanOSProtect.exe`, that JanOS builds on your PC from
+[`src/JanOSProtect.cs`](src/JanOSProtect.cs) with the C# compiler that comes with Windows (nothing prebuilt is
+downloaded). It uses about 3 MB of memory and no CPU while nothing happens, against about 80 MB for a PowerShell
+window. If the compiler is missing, JanOS uses the PowerShell version instead.
+
+**Private folders.** `janos protect folders on` turns on Defender's Controlled folder access: apps you have not allowed
+cannot change Documents, Pictures, Videos, Music, Desktop and Favorites, which also keeps ransomware and AI agents out
+of them. Windows shows a notice when it blocks an app; allow one you trust with `janos protect folders allow "C:\path\app.exe"`.
+Uninstall puts the setting back as it was.
+
+`janos protect test` puts a harmless test file in Downloads and checks that it is moved to the Recycle Bin.
+JanOS Protect does not replace an antivirus. Keep Microsoft Defender's real-time protection on (`janos protect` shows it).
+
+## Faster and lighter
+
+JanOS keeps its own footprint small: the shield is a ~3 MB native program, the other parts are scheduled tasks that
+run for a moment and exit (nothing else stays in memory), and the Remediator scan runs only when the PC is idle.
+`janos optimize on` adds the Windows settings that make the PC feel quicker, all per account and all undone by
+`janos optimize off`. The **Fast** look is the lightest for the Mac desktop, and `janos look auto` uses it on battery.
+`janos optimize status` shows how much memory the Mac desktop and JanOS Protect use.
+
+JanOS does not touch Windows services, the page file, Defender or telemetry policies: those "tweaks" often break
+updates or security for little gain.
+
+## Not in JanOS
+
+Some macOS 27 features need Apple's own apps or services and have no Windows equivalent JanOS could add: Siri and
+Apple Intelligence, Safari's own features (Edge has vertical tabs: *Settings > Appearance*; and dark pages:
+`edge://flags/#enable-force-dark`), Apple TV, Freeform, iCloud and the App Store. For parental controls use
+[Microsoft Family Safety](https://www.microsoft.com/microsoft-365/family-safety).
 
 ## Uninstall
 
 Double-click **uninstall.cmd**, run `janos uninstall`, or use Start menu > JanOS > *Uninstall JanOS*.
 It puts back what JanOS changed, using what it noted at install: the Windows boot logo and dots, Fast Startup,
-icons, sign-in screen, taskbar, the `janos` command. It asks whether to remove WacOS too.
+icons, sign-in screen, taskbar, JanOS Protect and private folders, the scheduled tasks and watched pages, light/dark
+mode, the Mac shortcuts, the `janos optimize` settings, the `janos` command. It asks whether to remove the Mac desktop too. PowerToys, if JanOS installed it, stays (Settings > Apps).
 The restore point stays in Windows, in case you want it.
 
 ## Troubleshooting
@@ -152,20 +231,31 @@ The restore point stays in Windows, in case you want it.
 | The PC does not start | At power-on, open the boot menu (often **F12**, **F11** or **Esc**) and choose **Windows Boot Manager**. Then run uninstall.cmd. |
 | The JanOS logo is gone after a Windows update | Restart once: the boot guard puts it back. `janos status` shows the last check. |
 | The sign-in screen does not work | Press **Ctrl+Alt+Shift+W** twice, or Start menu > AuthUX > *Windows default sign-in screen*. |
+| Something does not work any more | Run `janos doctor`. |
 | Something else went wrong | Start > type `rstrui` > choose the restore point **Before JanOS**. |
 | A part says "skipped" | The reason is printed next to it: Legacy BIOS, BitLocker, Secure Boot, or a Windows version too old. |
 
-Logs: `%LOCALAPPDATA%\JanOS\install.log`, and the boot guard's `C:\ProgramData\JanOS\guard.log`.
+Logs: `%LOCALAPPDATA%\JanOS\install.log`, JanOS Protect's `%LOCALAPPDATA%\JanOS\protect\protect.log`, and the boot
+guard's `C:\ProgramData\JanOS\guard.log`. `janos doctor` fixes most problems; `janos report` collects the logs.
+
+## For maintainers: monthly updates
+
+**New JanOS Protect signatures** (no release needed): add entries to `rules/protect-rules.json`, raise its `version`
+(for example `2026.12.1` to `2027.1.1`) and push to `main`. Every PC with JanOS Protect picks the list up within a day.
+Use hashes from a source you trust, such as MalwareBazaar; a wrong hash sends a good file to the Recycle Bin.
+
+**A new JanOS version**: publish a release as below. Every PC with the update notice shows a notification the same
+day, and `janos update` installs it.
 
 ## For maintainers: publishing a release
 
-1. Change `$JanOSVersion` in `src/common.ps1`, for example to `1.2.0`, and push.
-2. Tag and push: `git tag v1.2.0` then `git push origin v1.2.0`.
-3. The *Release* workflow builds `JanOS-1.2.0.zip` and publishes it. GitHub shows its SHA-256, and the one-line
+1. Change `$JanOSVersion` in `src/common.ps1`, for example to `1.3.0`, and push.
+2. Tag and push: `git tag v1.3.0` then `git push origin v1.3.0`.
+3. The *Release* workflow builds `JanOS-1.3.0.zip` and publishes it. GitHub shows its SHA-256, and the one-line
    install and `janos update` check it.
 
 Every push is checked by the *Check* workflow. It parses the scripts in Windows PowerShell 5.1, runs
-PSScriptAnalyzer, tests the boot logo, and dry-runs the installer on Windows Server 2022 (the Windows 10 path) and
+PSScriptAnalyzer and the Pester tests (`tests/`), tests the boot logo, and dry-runs the installer on Windows Server 2022 (the Windows 10 path) and
 2025 (the Windows 11 path).
 
 If you publish JanOS under another GitHub name, change `$JanOSRepo` in `src/common.ps1` and the name in
@@ -179,8 +269,10 @@ JanOS's own scripts and the JanOS logo are under the MIT License ([LICENSE](LICE
   It has its own license: free for personal, non-commercial use, and it may not be redistributed.
   That is why JanOS downloads it from its official release on your PC instead of shipping it.
   The Apple fonts, sounds and cursors WacOS offers are downloaded by WacOS's own installer from their sources.
+- **PowerToys** by Microsoft (MIT License), only for `janos keys mac`, installed with winget if you agree:
+  https://github.com/microsoft/PowerToys
 - **HackBGRT** by Lauri Kenttä (MIT License): https://github.com/Metabolix/HackBGRT
-- **AuthUX** by the World Windows Federation (GPL-3.0), shipped inside WacOS:
+- **AuthUX** by the World Windows Federation (GPL-3.0), shipped inside the Mac desktop (WacOS):
   https://github.com/world-windows-federation/AuthUX
 
 See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). JanOS is not affiliated with Apple, Microsoft or the
