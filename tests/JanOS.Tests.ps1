@@ -209,15 +209,25 @@ Describe 'native shield' {
         & (Get-CSharpCompiler) /nologo /target:winexe "/out:$exe" /reference:Microsoft.VisualBasic.dll (Join-Path $Root 'src\JanOSProtect.cs') | Out-Null
         $LASTEXITCODE | Should -Be 0
         $p = Start-Process $exe -ArgumentList ('"{0}"' -f $pd), ('"{0}"' -f (Join-Path $Root 'rules\protect-rules.json')), '-watch', ('"{0}"' -f $w) -PassThru
+        $logFile = Join-Path $pd 'protect.log'
         try {
+            # waits for the watcher instead of guessing how long it takes: a busy test machine can be several times
+            # slower than a PC (about 2-3 s there for the steps below)
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path $logFile) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
             Start-Sleep 2
             [IO.File]::WriteAllText((Join-Path $w $ProtectTestName), $ProtectTestText)
             Set-Content (Join-Path $w 'invoice.pdf.exe') 'x'
             Set-Content (Join-Path $w 'setup.exe') 'y'
-            Start-Sleep 5
+            $sw.Restart()
+            $log = ''
+            while ($sw.Elapsed.TotalSeconds -lt 30) {
+                $log = [string](Get-Content $logFile -Raw -ErrorAction SilentlyContinue)
+                if (-not (Test-Path (Join-Path $w $ProtectTestName)) -and $log -match 'BLOCKED JanOS.Protect.TestFile' -and $log -match 'SUSPICIOUS .*invoice.pdf.exe') { break }
+                Start-Sleep -Milliseconds 200
+            }
             Test-Path (Join-Path $w $ProtectTestName) | Should -BeFalse
             Test-Path (Join-Path $w 'setup.exe') | Should -BeTrue
-            $log = Get-Content (Join-Path $pd 'protect.log') -Raw
             $log | Should -Match 'BLOCKED JanOS.Protect.TestFile'
             $log | Should -Match 'SUSPICIOUS .*invoice.pdf.exe'
         } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
