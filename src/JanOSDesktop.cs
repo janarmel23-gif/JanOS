@@ -798,7 +798,9 @@ static class Glyphs
 // Puts a 32-bit picture with see-through parts on a layered window (the Dock, Search).
 static class Layered
 {
-    public static void Apply(Form form, Bitmap bmp, Point pos)
+    public static void Apply(Form form, Bitmap bmp, Point pos) { Apply(form, bmp, pos, 255); }
+
+    public static void Apply(Form form, Bitmap bmp, Point pos, byte alpha)
     {
         IntPtr screen = Native.GetDC(IntPtr.Zero), mem = Native.CreateCompatibleDC(screen), hbm = IntPtr.Zero, old = IntPtr.Zero;
         try
@@ -808,7 +810,7 @@ static class Layered
             var size = new Native.SIZE { cx = bmp.Width, cy = bmp.Height };
             var src = new Native.POINT();
             var dst = new Native.POINT { X = pos.X, Y = pos.Y };
-            var blend = new Native.BLENDFUNCTION { Op = 0, Flags = 0, Alpha = 255, Format = 1 };
+            var blend = new Native.BLENDFUNCTION { Op = 0, Flags = 0, Alpha = alpha, Format = 1 };
             Native.UpdateLayeredWindow(form.Handle, screen, ref dst, ref size, mem, ref src, 0, ref blend, 2);
             form.SetBounds(pos.X, pos.Y, bmp.Width, bmp.Height, BoundsSpecified.All);
         }
@@ -1830,34 +1832,171 @@ class Notice : Form
     }
 }
 
-// Control Center: quick switches under the menu bar's switches icon. Wi-Fi, Bluetooth, Focus and Night Shift,
-// display brightness and volume, Lock Screen, Screenshot and Low Power. Slow readings (Wi-Fi, Bluetooth, brightness)
-// come from a background thread, so it opens at once.
+// ---------------------------------------------------------------- motion
+// Mac-like animation for JanOS's own windows. One shared clock ticks only while something moves (no CPU at rest).
+// Every animation is short (120-250 ms) and eases out. With Windows' "Animation effects" off (Accessibility, Reduce
+// motion) or motion=off in desktop.txt, everything jumps to its end at once.
+static class Motion
+{
+    static readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval = 15 };
+    static readonly List<Func<bool>> frames = new List<Func<bool>>();
+    static int checkedAt = -100000;
+    static bool reduced;
+
+    static Motion() { clock.Tick += (s, e) => Tick(); }
+
+    public static bool Reduced
+    {
+        get
+        {
+            if (Program.Hidden && !Program.MotionTest) { return true; }   // pictures of hidden previews show the end state (-motion: they move, for tests)
+            if (Environment.TickCount - checkedAt > 3000)
+            {
+                checkedAt = Environment.TickCount;
+                // motion=on: JanOS moves, motion=off: it does not, motion=windows: as Windows' animation effects say
+                string m = Prefs.Get("motion", "on").ToLowerInvariant();
+                reduced = m == "off" || (m == "windows" && Access.ReduceMotion);
+            }
+            return reduced;
+        }
+    }
+
+    public static void Forget() { checkedAt = -100000; }
+
+    // step runs on every tick on the UI thread; it returns false when it has nothing more to move
+    public static void Run(Func<bool> step)
+    {
+        if (!frames.Contains(step)) { frames.Add(step); }
+        if (!clock.Enabled) { clock.Start(); }
+    }
+
+    static void Tick()
+    {
+        foreach (var f in frames.ToArray())
+        {
+            bool more = false;
+            try { more = f(); } catch (Exception ex) { Log.Write("animation: " + ex.Message); }
+            if (!more) { frames.Remove(f); }
+        }
+        if (frames.Count == 0) { clock.Stop(); }
+    }
+
+    public static double EaseOut(double t) { t = Clamp(t); return 1 - Math.Pow(1 - t, 3); }
+    // a small overshoot at the end, like a spring
+    public static double Spring(double t) { t = Clamp(t); const double c = 1.4; return 1 + (c + 1) * Math.Pow(t - 1, 3) + c * Math.Pow(t - 1, 2); }
+    public static double Clamp(double t) { return t < 0 ? 0 : (t > 1 ? 1 : t); }
+    public static float Lerp(float a, float b, double t) { return (float)(a + (b - a) * t); }
+    public static Color Blend(Color a, Color b, double t)
+    {
+        t = Clamp(t);
+        return Color.FromArgb((int)(a.A + (b.A - a.A) * t), (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
+}
+
+// One animated number: Go(target) moves it there over ms; Value is where it is now.
+class Anim
+{
+    float from, to;
+    int start, ms;
+    bool spring, set;
+    public Anim() { }
+    public Anim(float v) { Set(v); }
+    public float Target { get { return to; } }
+    public bool Moving { get { return ms > 0 && Environment.TickCount - start < ms; } }
+    public float Value
+    {
+        get
+        {
+            if (!Moving) { return to; }
+            double t = (Environment.TickCount - start) / (double)ms;
+            return Motion.Lerp(from, to, spring ? Motion.Spring(t) : Motion.EaseOut(t));
+        }
+    }
+    public void Set(float v) { from = to = v; ms = 0; set = true; }
+    // the first Go only sets it (nothing to move from); later ones move, unless motion is reduced
+    public bool Go(float target, int duration, bool springy = false)
+    {
+        if (!set) { Set(target); return false; }
+        if (target == to) { return false; }
+        if (Motion.Reduced || duration <= 0) { Set(target); return false; }
+        from = Value;
+        to = target;
+        start = Environment.TickCount;
+        ms = duration;
+        spring = springy;
+        return true;
+    }
+}
+
+// Animated values of one window by name (a switch's knob, a highlight's place), redrawn while any moves.
+class Anims
+{
+    readonly Dictionary<string, Anim> all = new Dictionary<string, Anim>();
+    readonly Action redraw;
+    readonly Func<bool> step;
+    public Anims(Action redraw)
+    {
+        this.redraw = redraw;
+        step = () => { bool any = all.Values.Any(a => a.Moving) || Extra(); redraw(); return any; };
+    }
+    public Func<bool> Extra = () => false;    // something else that needs frames (a shimmer, smooth scrolling)
+    public Anim this[string key] { get { Anim a; if (!all.TryGetValue(key, out a)) { a = new Anim(); all[key] = a; } return a; } }
+    // moves key toward target; returns its value now
+    public float To(string key, float target, int ms, bool springy = false)
+    {
+        var a = this[key];
+        if (a.Go(target, ms, springy)) { Wake(); }
+        return a.Value;
+    }
+    public void Wake() { Motion.Run(step); }
+    public void Clear() { all.Clear(); }
+}
+
+// Control Center: quick switches under the menu bar. The main view has Wi-Fi, Bluetooth, Focus, Night Shift,
+// brightness, volume, Now Playing and small buttons; Wi-Fi, Bluetooth, Focus, Display, Sound and Battery open their
+// own view inside the panel. It opens with a short fade and grow, and moves between views with a cross-fade while
+// its height follows. Slow readings (networks, devices, brightness, energy use) come from background threads.
 class ControlCenter : Form
 {
     readonly float scale;
-    readonly Font font, bold, small;
+    readonly Font font, bold, small, tiny, big;
     readonly List<KeyValuePair<Rectangle, Action>> hits = new List<KeyValuePair<Rectangle, Action>>();
     class Slide { public string Key; public Rectangle Track; public Action<int> Live; }
     readonly List<Slide> slides = new List<Slide>();
     readonly System.Windows.Forms.Timer again = new System.Windows.Forms.Timer { Interval = 2500 };
+    readonly Anims anims;
+    readonly Anim show = new Anim(0), swap = new Anim(1);
     Slide drag;
     int dragValue;
     DateTime dragLast, hidden = DateTime.MinValue;
     Point mouse = new Point(-1, -1), anchor;
-    Bitmap last;
+    Rectangle pressed;
+    Bitmap content, before, last;      // this view's content, the view before it (while they swap), the last frame
+    int contentH, beforeH;
+    string view = "main";
+    bool fromMain, closing, asking;
     int hover = -1;
     // what is shown; read in the background
     Wifi.Info wifi;
     bool? bt;
-    bool btKnown, reading;
+    bool btKnown, reading, scanning;
     int bright = -2;
+    List<Bluetooth.Device> devices;
+    List<Sound.Device> outputs;
+    List<KeyValuePair<string, double>> energy;
+    string joining;
     public Action<string> OpenSettings;
+    public Action<TimeSpan> StartTimer;
     public static ControlCenter Current;
+
+    static readonly string[] FocusModes = { "Do Not Disturb", "Sleep", "Work", "Personal", "Gaming" };
+    static readonly string[] FocusGlyphs = { "\uE708", "\uE708", "\uE821", "\uE77B", "\uE7FC" };
+    static readonly Color[] FocusTiles = { Color.FromArgb(88, 86, 214), Color.FromArgb(48, 176, 199), Color.FromArgb(0, 122, 255), Color.FromArgb(175, 82, 222), Color.FromArgb(52, 199, 89) };
 
     int S(float v) { return (int)Math.Round(v * scale); }
     int M { get { return S(24); } }     // the shadow around the panel
     int W { get { return S(340); } }
+    public string View { get { return view; } }
 
     public ControlCenter(float scale)
     {
@@ -1871,9 +2010,12 @@ class ControlCenter : Form
         KeyPreview = true;
         font = new Font("Segoe UI Semibold", S(13.5f), GraphicsUnit.Pixel);
         bold = new Font("Segoe UI Semibold", S(14), GraphicsUnit.Pixel);
+        big = new Font("Segoe UI Semibold", S(16), GraphicsUnit.Pixel);
         small = new Font("Segoe UI", S(12), GraphicsUnit.Pixel);
-        Deactivate += (s, e) => { if (!Program.Hidden) { hidden = DateTime.Now; Hide(); } };
-        again.Tick += (s, e) => { if (Visible && drag == null) { Read(); } };
+        tiny = new Font("Segoe UI", S(11), GraphicsUnit.Pixel);
+        anims = new Anims(() => { if (Visible && !closing) { Refresh(); } });
+        Deactivate += (s, e) => { if (!Program.Hidden && !asking) { Close(true); } };
+        again.Tick += (s, e) => { if (Visible && drag == null && !closing) { Read(); } };
         VisibleChanged += (s, e) => { if (Visible) { again.Start(); } else { again.Stop(); drag = null; } };
     }
 
@@ -1883,13 +2025,41 @@ class ControlCenter : Form
     // true for a moment after it closed by itself: the click on the menu bar that closed it should not open it again
     public bool JustHidden { get { return (DateTime.Now - hidden).TotalMilliseconds < 350; } }
 
-    public void Open(Point topRight)
+    public void Open(string what, Point topRight)
     {
         anchor = topRight;
-        Show();
+        view = what ?? "main";
+        fromMain = false;
+        closing = false;
+        if (before != null) { before.Dispose(); before = null; }
+        swap.Set(1);
+        show.Set(0);
         Render();
+        Show();
         if (!Program.Hidden) { Activate(); Native.SetForegroundWindow(Handle); }
+        if (show.Go(1, 220, true)) { Motion.Run(OpenStep); } else { show.Set(1); Compose(); }
         Read();
+        ReadFor(view);
+    }
+
+    bool OpenStep() { if (!Visible || closing) { return false; } Compose(); return show.Moving || swap.Moving; }
+
+    public void Close(bool animated)
+    {
+        if (!Visible || closing) { return; }
+        hidden = DateTime.Now;
+        if (!animated || Motion.Reduced) { Hide(); return; }
+        closing = true;
+        show.Go(0, 130);
+        Motion.Run(() =>
+        {
+            if (!Visible) { closing = false; return false; }
+            Compose();
+            if (show.Moving) { return true; }
+            Hide();
+            closing = false;
+            return false;
+        });
     }
 
     public static bool Picture(string file)
@@ -1902,18 +2072,20 @@ class ControlCenter : Form
 
     void Ui(Action a) { try { if (IsHandleCreated && !IsDisposed) { BeginInvoke(a); } } catch (Exception) { } }
 
+    // ---- reading
     void Read()
     {
         if (reading) { return; }
         reading = true;
+        bool scan = view == "wifi";
         ThreadPool.QueueUserWorkItem(_ =>
         {
             Wifi.Info w = null;
             bool? b = null;
             int br = -1;
-            try { w = Wifi.Read(false); } catch (Exception ex) { Log.Write("control center, Wi-Fi: " + ex.Message); }
+            try { w = Wifi.Read(scan); } catch (Exception ex) { Log.Write("control center, Wi-Fi: " + ex.Message); }
             try { b = Bluetooth.On(); } catch (Exception ex) { Log.Write("control center, Bluetooth: " + ex.Message); }
-            try { br = bright == -2 || drag == null ? Screens.Brightness() : bright; } catch (Exception ex) { Log.Write("control center, brightness: " + ex.Message); }
+            try { br = drag != null && drag.Key == "bright" ? bright : Screens.Brightness(); } catch (Exception ex) { Log.Write("control center, brightness: " + ex.Message); }
             Ui(() =>
             {
                 wifi = w;
@@ -1921,9 +2093,57 @@ class ControlCenter : Form
                 btKnown = true;
                 if (drag == null || drag.Key != "bright") { bright = br; }
                 reading = false;
-                if (Visible) { Render(); }
+                scanning = false;
+                if (Visible && !closing) { Refresh(); }
             });
         });
+    }
+
+    // what a view reads when it opens
+    void ReadFor(string v)
+    {
+        if (v == "wifi") { scanning = true; reading = false; Read(); }
+        if (v == "bluetooth") { Later(() => Bluetooth.Paired(), r => devices = r); }
+        if (v == "sound") { Later(() => Sound.Devices(true), r => outputs = r); }
+        if (v == "battery") { energy = null; Later(() => Energy(), r => energy = r); }
+    }
+
+    void Later<T>(Func<T> read, Action<T> done)
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            T r = default(T);
+            try { r = read(); } catch (Exception ex) { Log.Write("control center: " + ex.Message); }
+            Ui(() => { done(r); if (Visible && !closing) { Refresh(); } });
+        });
+    }
+
+    // apps using the most processor time over two seconds (the energy they use follows it)
+    static List<KeyValuePair<string, double>> Energy()
+    {
+        var first = new Dictionary<int, TimeSpan>();
+        foreach (var p in Process.GetProcesses()) { try { first[p.Id] = p.TotalProcessorTime; } catch (Exception) { } finally { p.Dispose(); } }
+        var t0 = DateTime.Now;
+        Thread.Sleep(2000);
+        double span = (DateTime.Now - t0).TotalMilliseconds * Environment.ProcessorCount;
+        var use = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in Process.GetProcesses())
+        {
+            try
+            {
+                TimeSpan was;
+                if (p.Id == 0 || !first.TryGetValue(p.Id, out was)) { continue; }
+                double share = (p.TotalProcessorTime - was).TotalMilliseconds / span * 100;
+                string name = p.ProcessName;
+                try { string d = p.MainModule.FileVersionInfo.FileDescription; if (!string.IsNullOrEmpty(d)) { name = d.Trim(); } } catch (Exception) { }
+                double v;
+                use.TryGetValue(name, out v);
+                use[name] = v + share;
+            }
+            catch (Exception) { }
+            finally { p.Dispose(); }
+        }
+        return use.Where(x => x.Value >= 3).OrderByDescending(x => x.Value).Take(5).ToList();
     }
 
     // runs a switch in the background, then reads everything again
@@ -1934,185 +2154,601 @@ class ControlCenter : Form
             bool ok = false;
             try { ok = job(); } catch (Exception ex) { Log.Write("control center, " + what + ": " + ex.Message); }
             if (!ok) { Log.Write("control center: " + what + " did not change"); }
-            Ui(() => { reading = false; Read(); });
+            Ui(() => { reading = false; Read(); if (view == "bluetooth") { ReadFor("bluetooth"); } });
         });
     }
 
-    void Go(string page) { Hide(); if (OpenSettings != null) { OpenSettings(page); } }
+    void Settings(string page) { Close(false); if (OpenSettings != null) { OpenSettings(page); } }
+
+    // another view inside the panel: the old one fades out, the new one in, and the height follows
+    public static void TestMotion(int step)
+    {
+        if (Current == null || Current.IsDisposed || !Current.Visible) { return; }
+        string[] views = { "wifi", "main", "display", "main", "battery", "main", "sound", "main" };
+        Current.Go(views[step % views.Length]);
+    }
+
+    void Go(string to)
+    {
+        if (to == view) { return; }
+        fromMain = to != "main";
+        if (before != null) { before.Dispose(); }
+        before = content;
+        beforeH = contentH;
+        content = null;
+        view = to;
+        ReadFor(to);
+        DrawContent();
+        swap.Set(0);
+        if (Motion.Reduced) { swap.Set(1); Compose(); return; }
+        swap.Go(1, 230);
+        Motion.Run(OpenStep);
+    }
 
     void Hot(Rectangle r, Action a) { hits.Add(new KeyValuePair<Rectangle, Action>(r, a)); }
 
-    public void Render()
+    // ---- drawing: the content of the view (no panel), then the frame
+    new void Refresh() { DrawContent(); Compose(); }
+
+    void Render() { DrawContent(); }
+
+    Color Ink { get { return Theme.Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30); } }
+    Color Dim { get { return Theme.Dark ? Color.FromArgb(160, 160, 166) : Color.FromArgb(112, 112, 118); } }
+    Color Off { get { return Theme.Dark ? Color.FromArgb(88, 88, 94) : Color.FromArgb(222, 222, 226); } }
+    Color TileColor { get { return Theme.Dark ? Color.FromArgb(255, 58, 58, 63) : Color.FromArgb(255, 252, 252, 253); } }
+
+    void DrawContent()
     {
-        if (!IsHandleCreated) { return; }
-        bool dark = Theme.Dark;
-        Color panel = dark ? Color.FromArgb(250, 38, 38, 42) : Color.FromArgb(250, 234, 234, 238);
-        Color tile = dark ? Color.FromArgb(255, 58, 58, 63) : Color.FromArgb(255, 252, 252, 253);
-        Color ink = dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30);
-        Color dim = dark ? Color.FromArgb(160, 160, 166) : Color.FromArgb(112, 112, 118);
-        Color off = dark ? Color.FromArgb(88, 88, 94) : Color.FromArgb(222, 222, 226);
+        if (!IsHandleCreated) { CreateHandle(); }
         hits.Clear();
         slides.Clear();
-        int pad = S(12), gap = S(10), inner = W - pad * 2, half = (inner - gap) / 2;
-        int vol = Sound.Volume(true);
-        bool muted = vol >= 0 && Sound.Muted(true);
-        bool hasBright = bright >= 0;
-        int h = pad + S(140) + gap + (hasBright ? S(64) + gap : 0) + (vol >= 0 ? S(64) + gap : 0) + S(78) + gap + S(34) + pad;
-        var bmp = new Bitmap(W + M * 2, h + M * 2, PixelFormat.Format32bppPArgb);
+        var bmp = new Bitmap(W + M * 2, S(900), PixelFormat.Format32bppPArgb);
+        int h;
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            int x = M + S(12), y = M + S(12), inner = W - S(24);
+            switch (view)
+            {
+                case "wifi": y = WifiView(g, x, y, inner); break;
+                case "bluetooth": y = BluetoothView(g, x, y, inner); break;
+                case "focus": y = FocusView(g, x, y, inner); break;
+                case "display": y = DisplayView(g, x, y, inner); break;
+                case "sound": y = SoundView(g, x, y, inner); break;
+                case "battery": y = BatteryView(g, x, y, inner); break;
+                default: y = MainView(g, x, y, inner); break;
+            }
+            h = y + S(12) - M;
+        }
+        if (content != null) { content.Dispose(); }
+        content = bmp;
+        contentH = h;
+    }
+
+    void Compose()
+    {
+        if (content == null) { DrawContent(); }
+        double sw = swap.Value;
+        int h = before != null && swap.Moving ? (int)Motion.Lerp(beforeH, contentH, Motion.EaseOut(sw)) : contentH;
+        if (!swap.Moving && before != null) { before.Dispose(); before = null; }
+        bool dark = Theme.Dark;
+        var frame = new Bitmap(W + M * 2, h + M * 2, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(frame))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             var box = new RectangleF(M, M, W, h);
-            for (int i = M; i > 0; i -= 2)   // the shadow
+            for (int i = M; i > 0; i -= 3)   // the shadow
             {
                 using (var sp = Theme.Round(new RectangleF(box.X - i + S(2), box.Y - i + S(8), box.Width + i * 2 - S(4), box.Height + i * 2 - S(8)), S(22) + i))
-                using (var sb = new SolidBrush(Color.FromArgb(dark ? 8 : 5, 0, 0, 0))) { g.FillPath(sb, sp); }
+                using (var sb = new SolidBrush(Color.FromArgb(dark ? 11 : 7, 0, 0, 0))) { g.FillPath(sb, sp); }
             }
             using (var path = Theme.Round(box, S(22)))
-            using (var b = new SolidBrush(panel))
-            using (var p = new Pen(dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(36, 0, 0, 0)))
             {
-                g.FillPath(b, path);
-                g.DrawPath(p, path);
-            }
-            int x = M + pad, y = M + pad;
-            Action<Rectangle> card = r =>
-            {
-                using (var path = Theme.Round(r, S(16)))
-                using (var b = new SolidBrush(tile))
-                using (var p = new Pen(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0)))
+                using (var b = new SolidBrush(dark ? Color.FromArgb(250, 38, 38, 42) : Color.FromArgb(250, 234, 234, 238))) { g.FillPath(b, path); }
+                var clip = g.Clip;
+                g.SetClip(path, CombineMode.Intersect);
+                var src = new Rectangle(0, 0, W + M * 2, h + M);
+                if (before != null && swap.Moving)
                 {
-                    g.FillPath(b, path);
-                    g.DrawPath(p, path);
+                    Faded(g, before, src, 1 - sw);
+                    Faded(g, content, src, sw);
                 }
-            };
-
-            // Wi-Fi and Bluetooth
-            var conn = new Rectangle(x, y, half, S(140));
-            card(conn);
-            bool wifiOn = wifi != null && wifi.On;
-            string wifiSub = wifi == null ? "\u2026" : !wifi.Present ? "Not available" : wifi.HardwareOff ? "Off (Wi-Fi switch)" : !wifi.On ? "Off" : (string.IsNullOrEmpty(wifi.Name) ? "Not connected" : wifi.Name);
-            Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(16), conn.Width - S(16), S(44)), "\uE701", "Wi-Fi", wifiSub, wifiOn, ink, dim, off,
-                wifi != null && wifi.Present && !wifi.HardwareOff ? (Action)(() => { bool to = !wifiOn; wifi.On = to; Render(); Flip(() => Wifi.SetOn(to), "Wi-Fi"); }) : null,
-                () => Go("wifi"));
-            bool btOn = bt == true;
-            string btSub = !btKnown ? "\u2026" : bt == null ? "Not available" : (btOn ? "On" : "Off");
-            Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(80), conn.Width - S(16), S(44)), "\uE702", "Bluetooth", btSub, btOn, ink, dim, off,
-                bt != null ? (Action)(() => { bool to = !btOn; bt = to; Render(); Flip(() => Bluetooth.SetOn(to), "Bluetooth"); }) : null,
-                () => Go("bluetooth"));
-
-            // Focus and Night Shift
-            var focus = new Rectangle(conn.Right + gap, y, half, (S(140) - gap) / 2);
-            card(focus);
-            bool focusOn = Notify.FocusOn;
-            Switch(g, new Rectangle(focus.X + S(10), focus.Y + (focus.Height - S(44)) / 2, focus.Width - S(16), S(44)), "\uE708", "Focus",
-                focusOn ? Prefs.Get("focus_mode", "Do Not Disturb") : "Off", focusOn, ink, dim, off,
-                () => { if (Notify.FocusOn) { Notify.EndFocus(); } else { Notify.StartFocus(null); } Render(); }, () => Go("focus"));
-            var night = new Rectangle(focus.X, focus.Bottom + gap, half, focus.Height);
-            card(night);
-            bool nightOn = Screens.NightShiftNow();
-            string ns = Prefs.Get("nightshift", "off").ToLowerInvariant();
-            Switch(g, new Rectangle(night.X + S(10), night.Y + (night.Height - S(44)) / 2, night.Width - S(16), S(44)), "\uE706", "Night Shift",
-                ns == "schedule" ? (nightOn ? "On until 7 AM" : "From 10 PM") : (nightOn ? "On" : "Off"), nightOn, ink, dim, off,
-                () => { Prefs.Set("nightshift", nightOn ? "off" : "on"); Screens.Follow(false); Render(); }, () => Go("displays"));
-            y = conn.Bottom + gap;
-
-            // brightness and volume
-            if (hasBright)
-            {
-                var r = new Rectangle(x, y, inner, S(64));
-                card(r);
-                Bar(g, r, "Display", "bright", drag != null && drag.Key == "bright" ? dragValue : bright, "\uE706", ink, dim, off, v => { bright = v; Screens.SetBrightnessSoon(v); }, null);
-                Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("displays"));
-                y = r.Bottom + gap;
+                else { g.DrawImage(content, src, src, GraphicsUnit.Pixel); }
+                g.Clip = clip;
+                using (var p = new Pen(dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(36, 0, 0, 0))) { g.DrawPath(p, path); }
             }
-            if (vol >= 0)
+        }
+        // opening and closing: grow from 94% at the top right, under the menu bar icon, and fade
+        double v = show.Value;
+        byte alpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(255 * Motion.Clamp(v))));
+        Bitmap shown = frame;
+        if (v < 0.999)
+        {
+            float s = (float)(0.94 + 0.06 * v);
+            shown = new Bitmap(frame.Width, frame.Height, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(shown))
             {
-                var r = new Rectangle(x, y, inner, S(64));
-                card(r);
-                Bar(g, r, "Sound", "vol", drag != null && drag.Key == "vol" ? dragValue : (muted ? 0 : vol), muted ? "\uE74F" : "\uE767", ink, dim, off,
-                    v => { Sound.SetVolume(true, v); if (v > 0 && Sound.Muted(true)) { Sound.SetMuted(true, false); } },
-                    () => { Sound.SetMuted(true, !Sound.Muted(true)); Render(); });
-                Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("sound"));
-                y = r.Bottom + gap;
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                float px = M + W - S(24), py = M;
+                g.TranslateTransform(px, py);
+                g.ScaleTransform(s, s);
+                g.TranslateTransform(-px, -py);
+                g.DrawImage(frame, 0, 0);
             }
-
-            // Lock Screen, Screenshot, Low Power
-            int third = (inner - gap * 2) / 3;
-            bool low = Power.Mode() == Power.Efficiency;
-            string[] names = { "Lock Screen", "Screenshot", "Low Power" };
-            string[] glyphs = { "\uE72E", "\uE722", "\uE83F" };
-            Action[] acts = {
-                () => { Hide(); Native.LockWorkStation(); },
-                () => { Hide(); var t = new System.Windows.Forms.Timer { Interval = 250 }; t.Tick += (s, e) => { t.Stop(); t.Dispose(); Apps.Keys(0x5B, 0x10, 0x53); }; t.Start(); },
-                () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Render(); } };
-            for (int i = 0; i < 3; i++)
-            {
-                var r = new Rectangle(x + i * (third + gap), y, third, S(78));
-                card(r);
-                bool lit = i == 2 && low;
-                var c = new Rectangle(r.X + (r.Width - S(34)) / 2, r.Y + S(10), S(34), S(34));
-                Circle(g, c, glyphs[i], lit, ink, off, r.Contains(mouse));
-                Label(g, names[i], small, ink, new Rectangle(r.X + S(2), c.Bottom + S(4), r.Width - S(4), S(22)), true);
-                Hot(r, acts[i]);
-            }
-            y += S(78) + gap;
-
-            // JanOS Settings
-            var foot = new Rectangle(x, y, inner, S(34));
-            if (foot.Contains(mouse)) { using (var path = Theme.Round(foot, S(10))) using (var b = new SolidBrush(Color.FromArgb(dark ? 22 : 14, dark ? 255 : 0, dark ? 255 : 0, dark ? 255 : 0))) { g.FillPath(b, path); } }
-            Label(g, "JanOS Settings\u2026", font, ink, new Rectangle(foot.X + S(10), foot.Y, foot.Width - S(20), foot.Height), false);
-            Hot(foot, () => Go("general"));
+            frame.Dispose();
         }
         var screen = Screen.FromPoint(anchor).WorkingArea;
         int left = anchor.X - W - M, top = anchor.Y - M;
         if (!Program.Hidden) { left = Math.Max(screen.Left - M + S(4), Math.Min(left, screen.Right - W - M - S(6))); }
-        Layered.Apply(this, bmp, new Point(left, top));
+        Layered.Apply(this, shown, new Point(left, top), alpha);
         if (last != null) { last.Dispose(); }
-        last = bmp;
+        last = shown;
     }
 
-    // a round switch, its name and what it is now: the circle turns it on or off, the name opens its settings
-    void Switch(Graphics g, Rectangle r, string glyph, string name, string sub, bool on, Color ink, Color dim, Color off, Action flip, Action open)
+    static void Faded(Graphics g, Bitmap b, Rectangle src, double alpha)
+    {
+        if (alpha <= 0.01) { return; }
+        using (var ia = new ImageAttributes())
+        {
+            ia.SetColorMatrix(new ColorMatrix { Matrix33 = (float)Motion.Clamp(alpha) });
+            g.DrawImage(b, src, src.X, src.Y, src.Width, src.Height, GraphicsUnit.Pixel, ia);
+        }
+    }
+
+    void Card(Graphics g, Rectangle r)
+    {
+        using (var path = Theme.Round(r, S(16)))
+        using (var b = new SolidBrush(TileColor))
+        using (var p = new Pen(Theme.Dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0)))
+        {
+            g.FillPath(b, path);
+            g.DrawPath(p, path);
+            if (!pressed.IsEmpty && r.Contains(pressed)) { using (var d = new SolidBrush(Color.FromArgb(Theme.Dark ? 30 : 18, Theme.Dark ? 255 : 0, Theme.Dark ? 255 : 0, Theme.Dark ? 255 : 0))) { g.FillPath(d, path); } }
+        }
+    }
+
+    // ---- the main view
+    int MainView(Graphics g, int x, int y, int inner)
+    {
+        int gap = S(10), half = (inner - gap) / 2;
+        var conn = new Rectangle(x, y, half, S(140));
+        Card(g, conn);
+        bool wifiOn = wifi != null && wifi.On;
+        string wifiSub = wifi == null ? "\u2026" : !wifi.Present ? "Not available" : wifi.HardwareOff ? "Off (Wi-Fi switch)" : !wifi.On ? "Off" : (string.IsNullOrEmpty(wifi.Name) ? "Not connected" : wifi.Name);
+        Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(16), conn.Width - S(16), S(44)), "wifi", "\uE701", "Wi-Fi", wifiSub, wifiOn,
+            wifi != null && wifi.Present && !wifi.HardwareOff ? (Action)(() => FlipWifi(!wifiOn)) : null, () => Go("wifi"));
+        bool btOn = bt == true;
+        string btSub = !btKnown ? "\u2026" : bt == null ? "Not available" : (btOn ? "On" : "Off");
+        Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(80), conn.Width - S(16), S(44)), "bt", "\uE702", "Bluetooth", btSub, btOn,
+            bt != null ? (Action)(() => FlipBluetooth(!btOn)) : null, () => Go("bluetooth"));
+
+        var focus = new Rectangle(conn.Right + gap, y, half, (S(140) - gap) / 2);
+        Card(g, focus);
+        bool focusOn = Notify.FocusOn;
+        Switch(g, new Rectangle(focus.X + S(10), focus.Y + (focus.Height - S(44)) / 2, focus.Width - S(16), S(44)), "focus", "\uE708", "Focus",
+            focusOn ? Prefs.Get("focus_mode", "Do Not Disturb") : "Off", focusOn,
+            () => { if (Notify.FocusOn) { Notify.EndFocus(); } else { Notify.StartFocus(null); } Refresh(); }, () => Go("focus"));
+        var night = new Rectangle(focus.X, focus.Bottom + gap, half, focus.Height);
+        Card(g, night);
+        bool nightOn = Screens.NightShiftNow();
+        string ns = Prefs.Get("nightshift", "off").ToLowerInvariant();
+        Switch(g, new Rectangle(night.X + S(10), night.Y + (night.Height - S(44)) / 2, night.Width - S(16), S(44)), "night", "\uE706", "Night Shift",
+            ns == "schedule" ? (nightOn ? "On until 7 AM" : "From 10 PM") : (nightOn ? "On" : "Off"), nightOn,
+            () => { Prefs.Set("nightshift", nightOn ? "off" : "on"); Screens.Follow(false); Refresh(); }, () => Go("display"));
+        y = conn.Bottom + gap;
+
+        if (bright >= 0)
+        {
+            var r = new Rectangle(x, y, inner, S(64));
+            Card(g, r);
+            Bar(g, r, "Display", "bright", Now("bright", bright), "\uE706", v => { bright = v; Screens.SetBrightnessSoon(v); }, null);
+            Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("display"));
+            y = r.Bottom + gap;
+        }
+        int vol = Sound.Volume(true);
+        if (vol >= 0)
+        {
+            bool muted = Sound.Muted(true);
+            var r = new Rectangle(x, y, inner, S(64));
+            Card(g, r);
+            Bar(g, r, "Sound", "vol", Now("vol", muted ? 0 : vol), muted ? "\uE74F" : "\uE767", SetVolume, () => { Sound.SetMuted(true, !Sound.Muted(true)); Refresh(); });
+            Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("sound"));
+            y = r.Bottom + gap;
+        }
+        if (NowPlaying.Has && Prefs.Get("nowplaying", "1") != "0")
+        {
+            var r = new Rectangle(x, y, inner, S(64));
+            Card(g, r);
+            Glyphs.Tile(g, new Rectangle(r.X + S(12), r.Y + S(12), S(40), S(40)), Color.FromArgb(255, 45, 85), "\uE8D6");
+            int bx = r.Right - S(110);
+            Label(g, NowPlaying.Title, bold, Ink, new Rectangle(r.X + S(62), r.Y + S(12), bx - r.X - S(66), S(20)), false);
+            Label(g, NowPlaying.Artist.Length > 0 ? NowPlaying.Artist : "Now Playing", small, Dim, new Rectangle(r.X + S(62), r.Y + S(32), bx - r.X - S(66), S(18)), false);
+            string[] gl = { "\uE892", NowPlaying.Playing ? "\uE769" : "\uE768", "\uE893" };
+            Action[] act = { NowPlaying.Previous, NowPlaying.Toggle, NowPlaying.Next };
+            for (int i = 0; i < 3; i++)
+            {
+                var b = new Rectangle(bx + i * S(34), r.Y + S(16), S(32), S(32));
+                if (b.Contains(mouse)) { using (var hb = new SolidBrush(Color.FromArgb(Theme.Dark ? 30 : 16, Ink))) { g.FillEllipse(hb, b); } }
+                Glyph(g, gl[i], i == 1 ? S(17) : S(14), Ink, b);
+                var a = act[i];
+                Hot(b, () => { a(); });
+            }
+            y = r.Bottom + gap;
+        }
+
+        // the small buttons, four in a row
+        bool dark = Theme.Dark, low = Power.Mode() == Power.Efficiency;
+        string[] names = { "Lock Screen", "Screenshot", "Dark Mode", "Low Power", "Cast", "Zoom", "Keyboard", "Timer" };
+        string[] glyphs = { "\uE72E", "\uE722", "\uE793", "\uE83F", "\uEC15", "\uE71E", "\uE765", "\uE916" };
+        bool[] lit = { false, false, dark, low, false, Access.Running("Magnify"), Access.Running("osk"), false };
+        Action[] acts = {
+            () => { Close(false); Native.LockWorkStation(); },
+            () => { Close(false); Soon(250, () => Apps.Keys(0x5B, 0x10, 0x53)); },
+            () => { SetDark(!Theme.Dark); },
+            () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); },
+            () => { Close(false); Soon(200, () => Apps.Keys(0x5B, 0x4B)); },
+            () => { if (Access.Running("Magnify")) { Apps.Keys(0x5B, 0x1B); } else { Apps.Open("magnify.exe"); } Soon(700, Refresh); },
+            () => { if (Access.Running("osk")) { foreach (var p in Process.GetProcessesByName("osk")) { try { p.CloseMainWindow(); } catch (Exception) { } } } else { Apps.Open("osk.exe"); } Soon(700, Refresh); },
+            null };
+        int gap2 = S(8), quarter = (inner - gap2 * 3) / 4;
+        for (int i = 0; i < names.Length; i++)
+        {
+            var r = new Rectangle(x + (i % 4) * (quarter + gap2), y + (i / 4) * (S(74) + gap2), quarter, S(74));
+            Card(g, r);
+            var c = new Rectangle(r.X + (r.Width - S(32)) / 2, r.Y + S(9), S(32), S(32));
+            Circle(g, c, glyphs[i], "small" + i, lit[i], r.Contains(mouse));
+            Label(g, names[i], tiny, Ink, new Rectangle(r.X + S(1), c.Bottom + S(3), r.Width - S(2), S(22)), true);
+            var a = acts[i];
+            var rr = r;
+            if (a != null) { Hot(r, a); } else { Hot(r, () => TimerMenu(rr)); }
+        }
+        y += (S(74) + gap2) * 2 - gap2 + gap;
+        return Footer(g, x, y, inner, "JanOS Settings\u2026", () => Settings("general"));
+    }
+
+    int Now(string key, int value) { return drag != null && drag.Key == key ? dragValue : value; }
+
+    void SetVolume(int v) { Sound.SetVolume(true, v); if (v > 0 && Sound.Muted(true)) { Sound.SetMuted(true, false); } }
+
+    void FlipWifi(bool to) { wifi.On = to; Refresh(); Flip(() => Wifi.SetOn(to), "Wi-Fi"); }
+    void FlipBluetooth(bool to) { bt = to; Refresh(); Flip(() => Bluetooth.SetOn(to), "Bluetooth"); }
+
+    // Windows' dark mode for apps and for Windows itself
+    void SetDark(bool on)
+    {
+        const string key = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        Reg.Set(key, "AppsUseLightTheme", on ? 0 : 1, RegistryValueKind.DWord);
+        Reg.Set(key, "SystemUsesLightTheme", on ? 0 : 1, RegistryValueKind.DWord);
+        ThreadPool.QueueUserWorkItem(_ => Reg.Announce("ImmersiveColorSet"));
+        Theme.Load();
+        Refresh();
+    }
+
+    void Soon(int ms, Action a)
+    {
+        var t = new System.Windows.Forms.Timer { Interval = ms };
+        t.Tick += (s, e) => { t.Stop(); t.Dispose(); try { a(); } catch (Exception ex) { Log.Write("control center: " + ex.Message); } };
+        t.Start();
+    }
+
+    void TimerMenu(Rectangle r)
+    {
+        var m = Menus.New();
+        foreach (int min in new[] { 1, 3, 5, 10, 15, 30, 60 })
+        {
+            int k = min;
+            Menus.Add(m, k == 60 ? "1 hour" : k + (k == 1 ? " minute" : " minutes"), () => { if (StartTimer != null) { StartTimer(TimeSpan.FromMinutes(k)); } Close(false); });
+        }
+        asking = true;
+        m.Closed += (s, e) => { asking = false; };
+        m.Show(this, new Point(r.X, r.Bottom));
+    }
+
+    // ---- the views opened from it
+    int Head(Graphics g, int x, int y, int inner, string name, string key, bool? on, Action<bool> set)
+    {
+        int tx = x + S(4);
+        if (fromMain)
+        {
+            var back = new Rectangle(x, y + S(2), S(28), S(28));
+            if (back.Contains(mouse)) { using (var b = new SolidBrush(Color.FromArgb(Theme.Dark ? 30 : 16, Ink))) { g.FillEllipse(b, back); } }
+            Glyphs.Chevron(g, new Rectangle(back.X + S(8), back.Y + S(7), S(10), S(14)), Ink, scale * 0.8f, true);
+            Hot(back, () => Go("main"));
+            tx = back.Right + S(6);
+        }
+        Label(g, name, big, Ink, new Rectangle(tx, y, inner - (tx - x) - S(60), S(32)), false);
+        if (on.HasValue && set != null)
+        {
+            var sw = new Rectangle(x + inner - S(46), y + S(4), S(42), S(24));
+            DrawSwitch(g, sw, key, on.Value);
+            bool to = !on.Value;
+            Hot(Rectangle.Inflate(sw, S(4), S(4)), () => set(to));
+        }
+        return y + S(42);
+    }
+
+    int Line(Graphics g, int x, int y, int inner)
+    {
+        using (var p = new Pen(Theme.Dark ? Color.FromArgb(60, 255, 255, 255) : Color.FromArgb(30, 0, 0, 0))) { g.DrawLine(p, x + S(4), y + S(4), x + inner - S(4), y + S(4)); }
+        return y + S(10);
+    }
+
+    int Section(Graphics g, int x, int y, int inner, string t)
+    {
+        Label(g, t, tiny, Dim, new Rectangle(x + S(4), y, inner, S(20)), false);
+        return y + S(22);
+    }
+
+    // a row with a circle, a name, an optional note and what it does
+    int Row(Graphics g, int x, int y, int inner, string key, string glyph, bool lit, Color litColor, string name, string note, string right, Action act)
+    {
+        var r = new Rectangle(x, y, inner, S(40));
+        if (act != null && r.Contains(mouse)) { using (var path = Theme.Round(r, S(8))) using (var b = new SolidBrush(Color.FromArgb(Theme.Dark ? 26 : 14, Ink))) { g.FillPath(b, path); } }
+        var c = new Rectangle(r.X + S(6), r.Y + S(6), S(28), S(28));
+        Circle(g, c, glyph, key, lit, false, litColor);
+        int rw = right != null ? S(80) : 0;
+        if (note == null) { Label(g, name, font, Ink, new Rectangle(c.Right + S(10), r.Y, r.Width - c.Width - S(22) - rw, r.Height), false); }
+        else
+        {
+            Label(g, name, font, Ink, new Rectangle(c.Right + S(10), r.Y + S(2), r.Width - c.Width - S(22) - rw, S(20)), false);
+            Label(g, note, tiny, Dim, new Rectangle(c.Right + S(10), r.Y + S(20), r.Width - c.Width - S(22) - rw, S(18)), false);
+        }
+        if (right != null && right.Length == 1 && right[0] >= '\uE000') { Glyph(g, right, S(12), Dim, new Rectangle(r.Right - S(30), r.Y, S(24), r.Height)); }
+        else if (right != null) { Label(g, right, small, Dim, new Rectangle(r.Right - rw - S(6), r.Y, rw, r.Height), false, true); }
+        if (act != null) { Hot(r, act); }
+        return r.Bottom + S(2);
+    }
+
+    int Footer(Graphics g, int x, int y, int inner, string text, Action act)
+    {
+        var foot = new Rectangle(x, y, inner, S(32));
+        if (foot.Contains(mouse)) { using (var path = Theme.Round(foot, S(9))) using (var b = new SolidBrush(Color.FromArgb(Theme.Dark ? 26 : 14, Ink))) { g.FillPath(b, path); } }
+        Label(g, text, font, Ink, new Rectangle(foot.X + S(8), foot.Y, foot.Width - S(16), foot.Height), false);
+        Hot(foot, act);
+        return foot.Bottom;
+    }
+
+    static string Bars(int signal) { return signal >= 75 ? "\uE701" : signal >= 50 ? "\uE874" : signal >= 25 ? "\uE873" : "\uE872"; }
+
+    int WifiView(Graphics g, int x, int y, int inner)
+    {
+        bool on = wifi != null && wifi.On;
+        y = Head(g, x, y, inner, "Wi-Fi", "wifi-head", wifi != null && wifi.Present && !wifi.HardwareOff ? (bool?)on : null, FlipWifi);
+        if (wifi == null || scanning && wifi.Networks.Count == 0) { y = Row(g, x, y, inner, "w-wait", "\uE721", false, Theme.Accent, "Looking for networks\u2026", null, null, null); }
+        else if (!wifi.Present) { y = Row(g, x, y, inner, "w-none", "\uE701", false, Theme.Accent, "This PC has no Wi-Fi", null, null, null); }
+        else if (!on) { y = Row(g, x, y, inner, "w-off", "\uE701", false, Theme.Accent, wifi.HardwareOff ? "Turned off with the PC's Wi-Fi switch" : "Wi-Fi is off", null, null, null); }
+        else
+        {
+            var joined = wifi.Networks.FirstOrDefault(n => n.Connected);
+            if (joined != null)
+            {
+                y = Section(g, x, y, inner, "Known Network");
+                y = Row(g, x, y, inner, "w-" + joined.Ssid, Bars(wifi.Signal), true, Theme.Accent, joined.Ssid, wifi.Speed > 0 ? wifi.Speed + " Mbit/s" : null, null, null);
+            }
+            var others = wifi.Networks.Where(n => !n.Connected).OrderByDescending(n => n.Saved).ThenByDescending(n => n.Signal).Take(7).ToList();
+            if (others.Count > 0)
+            {
+                y = Section(g, x, y + S(4), inner, "Other Networks");
+                foreach (var n in others)
+                {
+                    var net = n;
+                    string note = joining == n.Ssid ? "Joining\u2026" : (n.Saved ? "Saved" : null);
+                    y = Row(g, x, y, inner, "w-" + n.Ssid, Bars(n.Signal), false, Theme.Accent, n.Ssid, note, Wifi.NeedsPassword(n) ? "\uE72E" : null, () => Join(net));
+                }
+            }
+        }
+        y = Line(g, x, y + S(4), inner);
+        return Footer(g, x, y, inner, "Wi-Fi Settings\u2026", () => Settings("wifi"));
+    }
+
+    void Join(Wifi.Network n)
+    {
+        if (joining != null) { return; }
+        if (n.Enterprise) { Settings("wifi"); return; }
+        string key = null;
+        if (Wifi.NeedsPassword(n))
+        {
+            asking = true;
+            try { key = AskBox.Run(this, scale, Theme.Accent, "\uE701", "Join \"" + n.Ssid + "\"", "This Wi-Fi network needs a password.", "Join", "Cancel", 2); }
+            finally { asking = false; }
+            if (key == null) { Activate(); return; }
+            Activate();
+        }
+        joining = n.Ssid;
+        Refresh();
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string err;
+            try { err = Wifi.Join(n, key); } catch (Exception ex) { err = ex.Message; }
+            Ui(() =>
+            {
+                joining = null;
+                if (err != null)
+                {
+                    asking = true;
+                    try { AskBox.Run(this, scale, Color.FromArgb(255, 149, 0), "\uE7BA", "Not joined", err, "OK", null, 0); } finally { asking = false; }
+                }
+                reading = false;
+                Read();
+            });
+        });
+    }
+
+    int BluetoothView(Graphics g, int x, int y, int inner)
+    {
+        bool on = bt == true;
+        y = Head(g, x, y, inner, "Bluetooth", "bt-head", bt, FlipBluetooth);
+        if (!btKnown) { y = Row(g, x, y, inner, "b-wait", "\uE702", false, Theme.Accent, "\u2026", null, null, null); }
+        else if (bt == null) { y = Row(g, x, y, inner, "b-none", "\uE702", false, Theme.Accent, "This PC has no Bluetooth", null, null, null); }
+        else if (!on) { y = Row(g, x, y, inner, "b-off", "\uE702", false, Theme.Accent, "Bluetooth is off", null, null, null); }
+        else
+        {
+            y = Section(g, x, y, inner, "Devices");
+            if (devices == null) { y = Row(g, x, y, inner, "b-look", "\uE721", false, Theme.Accent, "Looking\u2026", null, null, null); }
+            else if (devices.Count == 0) { y = Row(g, x, y, inner, "b-zero", "\uE702", false, Theme.Accent, "No devices yet", "Connect one in Bluetooth Settings", null, () => Settings("bluetooth")); }
+            else
+            {
+                foreach (var d in devices.Take(7))
+                {
+                    y = Row(g, x, y, inner, "b-" + d.Name, Bluetooth.Glyph(d), d.Connected, Theme.Accent, d.Name, d.Connected ? "Connected" : "Not connected", null, () => Settings("bluetooth"));
+                }
+            }
+        }
+        y = Line(g, x, y + S(4), inner);
+        return Footer(g, x, y, inner, "Bluetooth Settings\u2026", () => Settings("bluetooth"));
+    }
+
+    int FocusView(Graphics g, int x, int y, int inner)
+    {
+        y = Head(g, x, y, inner, "Focus", null, null, null);
+        string now = Prefs.Get("focus_mode", "Do Not Disturb");
+        bool on = Notify.FocusOn;
+        for (int i = 0; i < FocusModes.Length; i++)
+        {
+            string m = FocusModes[i];
+            bool thisOn = on && now == m;
+            DateTime until = Notify.FocusUntil();
+            y = Row(g, x, y, inner, "f-" + i, FocusGlyphs[i], thisOn, FocusTiles[i], m, thisOn ? (until == DateTime.MaxValue ? "On" : "Until " + until.ToString("t", CultureInfo.CurrentCulture)) : null, null, () =>
+            {
+                if (thisOn) { Notify.EndFocus(); } else { Prefs.Set("focus_mode", m); Notify.StartFocus(null); }
+                Refresh();
+            });
+        }
+        y = Line(g, x, y + S(4), inner);
+        return Footer(g, x, y, inner, "Focus Settings\u2026", () => Settings("focus"));
+    }
+
+    int DisplayView(Graphics g, int x, int y, int inner)
+    {
+        y = Head(g, x, y, inner, "Display", null, null, null);
+        if (bright >= 0)
+        {
+            var r = new Rectangle(x - S(10), y - S(30), inner + S(20), S(64));
+            Bar(g, r, "", "bright", Now("bright", bright), "\uE706", v => { bright = v; Screens.SetBrightnessSoon(v); }, null);
+            y += S(42);
+        }
+        bool dark = Theme.Dark, night = Screens.NightShiftNow();
+        y = Row(g, x, y, inner, "d-dark", "\uE793", dark, Theme.Accent, "Dark Mode", null, null, () => SetDark(!Theme.Dark));
+        y = Row(g, x, y, inner, "d-night", "\uE706", night, Color.FromArgb(255, 149, 0), "Night Shift", Prefs.Get("nightshift", "off") == "schedule" ? "From 10 PM to 7 AM" : null, null, () =>
+        {
+            Prefs.Set("nightshift", night ? "off" : "on");
+            Screens.Follow(false);
+            Refresh();
+        });
+        y = Line(g, x, y + S(4), inner);
+        return Footer(g, x, y, inner, "Displays Settings\u2026", () => Settings("displays"));
+    }
+
+    int SoundView(Graphics g, int x, int y, int inner)
+    {
+        y = Head(g, x, y, inner, "Sound", null, null, null);
+        int vol = Sound.Volume(true);
+        if (vol >= 0)
+        {
+            bool muted = Sound.Muted(true);
+            var r = new Rectangle(x - S(10), y - S(30), inner + S(20), S(64));
+            Bar(g, r, "", "vol", Now("vol", muted ? 0 : vol), muted ? "\uE74F" : "\uE767", SetVolume, () => { Sound.SetMuted(true, !Sound.Muted(true)); Refresh(); });
+            y += S(42);
+        }
+        y = Section(g, x, y, inner, "Output");
+        if (outputs == null) { y = Row(g, x, y, inner, "s-wait", "\uE767", false, Theme.Accent, "Looking\u2026", null, null, null); }
+        else
+        {
+            foreach (var d in outputs.Take(6))
+            {
+                var dev = d;
+                y = Row(g, x, y, inner, "s-" + d.Id, "\uE767", d.Default, Theme.Accent, d.Name, null, null, () =>
+                {
+                    Later(() => Sound.SetDefault(dev.Id), ok => { ReadFor("sound"); });
+                });
+            }
+        }
+        y = Line(g, x, y + S(4), inner);
+        return Footer(g, x, y, inner, "Sound Settings\u2026", () => Settings("sound"));
+    }
+
+    int BatteryView(Graphics g, int x, int y, int inner)
+    {
+        var ps = SystemInformation.PowerStatus;
+        int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
+        bool plugged = ps.PowerLineStatus == PowerLineStatus.Online;
+        Label(g, "Battery", big, Ink, new Rectangle(x + S(4), y, inner - S(80), S(32)), false);
+        if (Power.HasBattery) { Label(g, pct + "%", big, Dim, new Rectangle(x + inner - S(84), y, S(80), S(32)), false, true); }
+        y += S(36);
+        string left = Power.TimeLeft();
+        Label(g, "Power Source: " + (plugged ? "Power Adapter" : "Battery") + (!plugged && left != null ? ", " + left + " left" : ""), small, Dim, new Rectangle(x + S(4), y, inner, S(20)), false);
+        y += S(26);
+        bool low = Power.Mode() == Power.Efficiency;
+        y = Row(g, x, y, inner, "bat-low", "\uE83F", low, Color.FromArgb(255, 204, 0), "Low Power", null, null, () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); });
+        y = Line(g, x, y + S(2), inner);
+        y = Section(g, x, y, inner, "Using Significant Energy");
+        if (energy == null) { y = Row(g, x, y, inner, "e-wait", "\uE9D9", false, Theme.Accent, "Measuring\u2026", null, null, null); }
+        else if (energy.Count == 0) { Label(g, "No Apps Using Significant Energy", small, Dim, new Rectangle(x + S(4), y, inner, S(26)), false); y += S(30); }
+        else
+        {
+            foreach (var e in energy) { y = Row(g, x, y, inner, "e-" + e.Key, "\uE9D9", false, Theme.Accent, e.Key, null, Math.Round(e.Value) + "%", null); }
+        }
+        y = Line(g, x, y + S(4), inner);
+        return Footer(g, x, y, inner, "Battery Settings\u2026", () => Settings("battery"));
+    }
+
+    // ---- pieces
+    // a round switch with its name: the circle turns it on or off, the name opens its view
+    void Switch(Graphics g, Rectangle r, string key, string glyph, string name, string sub, bool on, Action flip, Action open)
     {
         var c = new Rectangle(r.X, r.Y + (r.Height - S(34)) / 2, S(34), S(34));
-        Circle(g, c, glyph, on, ink, off, flip != null && Rectangle.Inflate(c, S(4), S(4)).Contains(mouse));
-        Label(g, name, bold, ink, new Rectangle(c.Right + S(9), r.Y + S(3), r.Right - c.Right - S(9), S(20)), false);
-        Label(g, sub, small, dim, new Rectangle(c.Right + S(9), r.Y + S(22), r.Right - c.Right - S(9), S(18)), false);
+        Circle(g, c, glyph, key, on, flip != null && Rectangle.Inflate(c, S(4), S(4)).Contains(mouse));
+        Label(g, name, bold, Ink, new Rectangle(c.Right + S(9), r.Y + S(3), r.Right - c.Right - S(9), S(20)), false);
+        Label(g, sub, small, Dim, new Rectangle(c.Right + S(9), r.Y + S(22), r.Right - c.Right - S(9), S(18)), false);
         if (flip != null) { Hot(Rectangle.Inflate(c, S(4), S(4)), flip); }
         Hot(new Rectangle(c.Right + S(4), r.Y, r.Right - c.Right - S(4), r.Height), open);
     }
 
-    void Circle(Graphics g, Rectangle c, string glyph, bool on, Color ink, Color off, bool hot)
+    void Circle(Graphics g, Rectangle c, string glyph, string key, bool on, bool hot, Color? litColor = null)
     {
-        Color fill = on ? Theme.Accent : off;
+        double v = anims.To(key, on ? 1 : 0, 160);
+        Color fill = Motion.Blend(Off, litColor ?? Theme.Accent, v);
         if (hot) { fill = Glyphs.Lighter(fill, 0.08f); }
         using (var b = new SolidBrush(fill)) { g.FillEllipse(b, c); }
-        using (var f = new Font(Glyphs.IconFont, S(15), GraphicsUnit.Pixel))
-        using (var b = new SolidBrush(on ? Color.White : ink))
+        Glyph(g, glyph, (int)(c.Height * 0.44), Motion.Blend(Ink, Color.White, v), c);
+    }
+
+    void Glyph(Graphics g, string glyph, int px, Color color, Rectangle r)
+    {
+        bool emoji = glyph.Length == 2 && char.IsSurrogate(glyph[0]);
+        using (var f = emoji ? new Font("Segoe UI Emoji", px * 0.8f, GraphicsUnit.Pixel) : new Font(Glyphs.IconFont, px, GraphicsUnit.Pixel))
+        using (var b = new SolidBrush(color))
         using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
         {
-            g.DrawString(glyph, f, b, new RectangleF(c.X, c.Y + S(1), c.Width, c.Height), fmt);
+            g.DrawString(glyph, f, b, new RectangleF(r.X, r.Y + S(1), r.Width, r.Height), fmt);
         }
     }
 
-    // a titled slider; the icon at its left may do something (mute)
-    void Bar(Graphics g, Rectangle r, string name, string key, int value, string glyph, Color ink, Color dim, Color off, Action<int> live, Action iconClick)
+    void DrawSwitch(Graphics g, Rectangle r, string key, bool on)
     {
-        Label(g, name, bold, ink, new Rectangle(r.X + S(14), r.Y + S(6), r.Width - S(28), S(22)), false);
+        double v = anims.To(key, on ? 1 : 0, 170);
+        using (var path = Theme.Round(r, r.Height / 2f))
+        using (var b = new SolidBrush(Motion.Blend(Off, Theme.Accent, v))) { g.FillPath(b, path); }
+        int k = r.Height - S(4);
+        float kx = Motion.Lerp(r.X + S(2), r.Right - k - S(2), v);
+        using (var sb = new SolidBrush(Color.FromArgb(40, 0, 0, 0))) { g.FillEllipse(sb, kx, r.Y + S(3), k, k); }
+        g.FillEllipse(Brushes.White, kx, r.Y + S(2), k, k);
+    }
+
+    // a titled slider; the icon at its left may do something (mute)
+    void Bar(Graphics g, Rectangle r, string name, string key, int value, string glyph, Action<int> live, Action iconClick)
+    {
+        if (name.Length > 0) { Label(g, name, bold, Ink, new Rectangle(r.X + S(14), r.Y + S(6), r.Width - S(28), S(22)), false); }
         var icon = new Rectangle(r.X + S(10), r.Y + S(30), S(26), S(26));
-        using (var f = new Font(Glyphs.IconFont, S(14), GraphicsUnit.Pixel))
-        using (var b = new SolidBrush(dim))
-        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-        {
-            g.DrawString(glyph, f, b, icon, fmt);
-        }
+        Glyph(g, glyph, S(14), Dim, icon);
         if (iconClick != null) { Hot(icon, iconClick); }
         var track = new Rectangle(icon.Right + S(8), icon.Y, r.Right - icon.Right - S(22), S(26));
-        float frac = Math.Max(0, Math.Min(1, value / 100f));
+        // the knob glides to a value set from elsewhere, and follows the mouse at once while dragged
+        float shown = drag != null && drag.Key == key ? value : anims.To("bar-" + key, value, 180);
+        float frac = Math.Max(0, Math.Min(1, shown / 100f));
         float cy = track.Y + track.Height / 2f;
-        using (var path = Theme.Round(new RectangleF(track.X, cy - S(4), track.Width, S(8)), S(4))) using (var b = new SolidBrush(off)) { g.FillPath(b, path); }
+        using (var path = Theme.Round(new RectangleF(track.X, cy - S(4), track.Width, S(8)), S(4))) using (var b = new SolidBrush(Off)) { g.FillPath(b, path); }
         float kx = track.X + S(9) + (track.Width - S(18)) * frac;
         using (var path = Theme.Round(new RectangleF(track.X, cy - S(4), Math.Max(S(8), kx - track.X), S(8)), S(4))) using (var b = new SolidBrush(Theme.Accent)) { g.FillPath(b, path); }
         var knob = new RectangleF(kx - S(9), cy - S(9), S(18), S(18));
@@ -2121,10 +2757,10 @@ class ControlCenter : Form
         slides.Add(new Slide { Key = key, Track = track, Live = live });
     }
 
-    void Label(Graphics g, string t, Font f, Color c, Rectangle r, bool center)
+    void Label(Graphics g, string t, Font f, Color c, Rectangle r, bool center, bool right = false)
     {
         using (var b = new SolidBrush(c))
-        using (var fmt = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center, Alignment = center ? StringAlignment.Center : StringAlignment.Near })
+        using (var fmt = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center, Alignment = center ? StringAlignment.Center : (right ? StringAlignment.Far : StringAlignment.Near) })
         {
             g.DrawString(t ?? "", f, b, r, fmt);
         }
@@ -2139,10 +2775,11 @@ class ControlCenter : Form
         try { drag.Live(dragValue); } catch (Exception ex) { Log.Write("control center slider: " + ex.Message); }
     }
 
+    // ---- input
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button != MouseButtons.Left) { return; }
+        if (e.Button != MouseButtons.Left || swap.Moving) { return; }
         foreach (var s in slides)
         {
             if (Rectangle.Inflate(s.Track, S(4), S(6)).Contains(e.Location))
@@ -2151,40 +2788,49 @@ class ControlCenter : Form
                 dragValue = ValueAt(s, e.X);
                 Capture = true;
                 Live(true);
-                Render();
+                Refresh();
                 return;
             }
         }
+        pressed = new Rectangle(e.Location, new Size(1, 1));
+        Refresh();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
         mouse = e.Location;
-        if (drag != null) { dragValue = ValueAt(drag, e.X); Live(false); Render(); return; }
+        if (drag != null) { dragValue = ValueAt(drag, e.X); Live(false); Refresh(); return; }
         int h = -1;
         for (int i = 0; i < hits.Count; i++) { if (hits[i].Key.Contains(e.Location)) { h = i; break; } }
-        if (h != hover) { hover = h; Cursor = h >= 0 || slides.Any(s => s.Track.Contains(e.Location)) ? Cursors.Hand : Cursors.Default; Render(); }
+        if (h != hover) { hover = h; Cursor = h >= 0 || slides.Any(s => s.Track.Contains(e.Location)) ? Cursors.Hand : Cursors.Default; if (!swap.Moving && !show.Moving) { Refresh(); } }
     }
 
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); mouse = new Point(-1, -1); hover = -1; if (Visible) { Render(); } }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); mouse = new Point(-1, -1); hover = -1; pressed = Rectangle.Empty; if (Visible && !closing && !swap.Moving) { Refresh(); } }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (drag != null) { Live(true); drag = null; Capture = false; Render(); return; }
-        if (e.Button != MouseButtons.Left) { return; }
+        pressed = Rectangle.Empty;
+        if (drag != null) { Live(true); drag = null; Capture = false; Refresh(); return; }
+        if (e.Button != MouseButtons.Left || swap.Moving) { return; }
         foreach (var hit in hits.ToList())
         {
             if (hit.Key.Contains(e.Location))
             {
                 try { hit.Value(); } catch (Exception ex) { Log.Write("control center: " + ex.Message); }
+                if (Visible && !closing && !swap.Moving) { Refresh(); }
                 return;
             }
         }
+        Refresh();
     }
 
-    protected override void OnKeyDown(KeyEventArgs e) { base.OnKeyDown(e); if (e.KeyCode == Keys.Escape) { Hide(); } }
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Escape) { if (view != "main" && fromMain) { Go("main"); } else { Close(true); } }
+    }
 }
 
 class MenuBar : Form
@@ -2250,6 +2896,7 @@ class MenuBar : Form
         search.OpenSettings = page => SettingsWindow.Show(page, scale);
         control = new ControlCenter(scale);
         control.OpenSettings = page => SettingsWindow.Show(page, scale);
+        control.StartTimer = StartTimer;
         second.Tick += (o, e) => TimerTick();
         NowPlaying.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Net.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
@@ -2309,11 +2956,16 @@ class MenuBar : Form
     }
 
     // Control Center opens under the switches icon, its right edge lined up with the icon's
-    public void ToggleControl()
+    public void ToggleControl() { ToggleControl("main", controlRect); }
+    public void OpenControl(string view) { ToggleControl(view, view == "wifi" ? netRect : view == "battery" ? batteryRect : controlRect); }
+
+    // Wi-Fi and the battery open their own view of it, under their icon
+    public void ToggleControl(string view, Rectangle under)
     {
-        if (control.Visible) { control.Hide(); return; }
-        if (control.JustHidden) { return; }
-        control.Open(new Point(Left + controlRect.Right + S(6), Bottom + S(6)));
+        if (control.Visible && control.View == view) { control.Close(true); return; }
+        if (control.Visible) { control.Close(false); }
+        else if (control.JustHidden) { return; }
+        control.Open(view, new Point(Left + under.Right + S(6), Bottom + S(6)));
     }
 
     public void ToggleSearch() { if (search.Visible) { search.Hide(); } else { search.Open(""); } }
@@ -2546,11 +3198,11 @@ class MenuBar : Form
         if (logoRect.Contains(e.Location)) { ShowMenu(logoMenu, logoRect); }
         else if (appRect.Contains(e.Location)) { ShowMenu(AppMenu(), appRect); }
         else if (clockRect.Contains(e.Location)) { Apps.Open("ms-actioncenter:"); }
-        else if (batteryRect.Contains(e.Location)) { SettingsWindow.Show("battery", scale); }
+        else if (batteryRect.Contains(e.Location)) { ToggleControl("battery", batteryRect); }
         else if (searchRect.Contains(e.Location)) { ToggleSearch(); }
         else if (mediaRect.Contains(e.Location)) { ShowMenu(MediaMenu(), mediaRect); }
         else if (timerRect.Contains(e.Location)) { ShowMenu(TimerMenu(), timerRect); }
-        else if (netRect.Contains(e.Location)) { Apps.Open("ms-availablenetworks:"); }
+        else if (netRect.Contains(e.Location)) { ToggleControl("wifi", netRect); }
         else if (controlRect.Contains(e.Location)) { ToggleControl(); }
         else
         {
@@ -2653,9 +3305,11 @@ class MenuBar : Form
         }
         int x = S(16);
         int d = S(16);
-        logoRect = new Rectangle(x - S(8), 0, d + S(16), barHeight);
-        DrawLogo(g, new Rectangle(x, (barHeight - d) / 2, d, d));
-        x += d + S(18);
+        LoadLogo();
+        int logoW = logoPic == null ? d : Math.Max(d, Math.Min(S(32), (d + S(2)) * logoPic.Width / Math.Max(1, logoPic.Height)));
+        logoRect = new Rectangle(x - S(8), 0, logoW + S(16), barHeight);
+        DrawLogo(g, new Rectangle(x + (logoW - d) / 2, (barHeight - d) / 2, d, d));
+        x += logoW + S(18);
 
         int maxApp = Math.Max(S(80), Math.Min(S(320), Width / 3));
         var size = TextRenderer.MeasureText(g, appName, bold, new Size(maxApp, barHeight), flags);
@@ -2743,9 +3397,51 @@ class MenuBar : Form
     }
 
     // the JanOS mark: a round badge with a J (JanOS's own; no other company's logo)
+    Bitmap logoPic;
+    bool logoClear;      // the picture has see-through parts: it can take the bar's text color
+    string logoFile;
+
+    void LoadLogo()
+    {
+        string f = Prefs.Get("logo", "");
+        // the same file chosen again with a new picture in it is read again
+        string seen = f.Length > 0 && File.Exists(f) ? f + "|" + File.GetLastWriteTimeUtc(f).Ticks : f;
+        if (seen == logoFile) { return; }
+        logoFile = seen;
+        if (logoPic != null) { logoPic.Dispose(); logoPic = null; }
+        if (f.Length == 0 || !File.Exists(f)) { return; }
+        try
+        {
+            using (var img = Image.FromStream(new MemoryStream(File.ReadAllBytes(f)), false, true)) { logoPic = new Bitmap(img); }
+            logoClear = false;
+            for (int y = 0; y < logoPic.Height && !logoClear; y += 2) { for (int x = 0; x < logoPic.Width; x += 2) { if (logoPic.GetPixel(x, y).A < 200) { logoClear = true; break; } } }
+        }
+        catch (Exception ex) { Log.Write("logo: " + ex.Message); logoPic = null; }
+    }
+
     void DrawLogo(Graphics g, Rectangle r)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        LoadLogo();
+        if (logoPic != null)
+        {
+            int h = r.Height + S(2), w = Math.Min(S(32), h * logoPic.Width / Math.Max(1, logoPic.Height));
+            var to = new Rectangle(r.X + (r.Width - w) / 2, r.Y - S(1), w, h);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            if (logoClear && Prefs.Get("logo_tint", "1") != "0")
+            {
+                // only the shape is kept; it takes the color of the bar's text, like the other icons
+                using (var ia = new ImageAttributes())
+                {
+                    ia.SetColorMatrix(new ColorMatrix(new[] {
+                        new float[] { 0, 0, 0, 0, 0 }, new float[] { 0, 0, 0, 0, 0 }, new float[] { 0, 0, 0, 0, 0 },
+                        new float[] { 0, 0, 0, ink.A / 255f, 0 }, new float[] { ink.R / 255f, ink.G / 255f, ink.B / 255f, 0, 1 } }));
+                    g.DrawImage(logoPic, to, 0, 0, logoPic.Width, logoPic.Height, GraphicsUnit.Pixel, ia);
+                }
+            }
+            else { g.DrawImage(logoPic, to); }
+            return;
+        }
         using (var b = new SolidBrush(ink)) { g.FillEllipse(b, r); }
         using (var f = new Font("Segoe UI", 8.25f, FontStyle.Bold))
         {
@@ -2874,6 +3570,16 @@ class DockBar : Form
     int S(float v) { return (int)Math.Round(v * scale); }
     public static string PictureFile;   // a preview's -dockpicture: the next drawing of the Dock is saved there
     public Rectangle BodyBounds { get { return new Rectangle(Left + body.Left, Top + body.Top, body.Width, body.Height); } }
+
+    // where a window of this program minimizes into: its icon in the Dock, or the Dock's right end (on the screen)
+    public Rectangle MinimizeTarget(string exe)
+    {
+        if (!Visible || body.IsEmpty) { return Rectangle.Empty; }
+        var it = exe == null ? null : shown.FirstOrDefault(i => i.Exe != null && !i.Bounds.IsEmpty && i.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase));
+        var slot = it != null ? it.Bounds : new Rectangle(body.Right - pad - icon, body.Top, icon, body.Height);
+        var r = new Rectangle(slot.X + (slot.Width - icon) / 2, body.Top + (body.Height - icon) / 2, icon, icon);
+        return new Rectangle(Left + r.X, Top + r.Y, r.Width, r.Height);
+    }
 
     public DockBar(bool preview, float scale)
     {
@@ -4687,6 +5393,152 @@ static class ThisPC
     public static void SetFirstDay(int d) { Reg.Set(@"Control Panel\International", "iFirstDayOfWeek", d.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String); Reg.Announce("intl"); }
 }
 
+// Minimizing a window: JanOS shows it pouring into its icon in the Dock, with a genie curve. Windows' compositor
+// (DWM) draws the window's last picture in strips, so the graphics chip does the work and the processor stays free.
+// The strips are drawn on a see-through, click-through window over the screen, for half a second. Off when
+// animations are off, and when Windows animates minimizing itself (then both would show).
+class Genie : Form
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct THUMB
+    {
+        public int Flags;
+        public Native.RECT Dest, Source;
+        public byte Opacity;
+        public int Visible, ClientOnly;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PLACEMENT
+    {
+        public int Length, Flags, ShowCmd;
+        public Native.POINT Min, Max;
+        public Native.RECT Normal;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ANIMATIONINFO { public int Size, MinAnimate; }
+    [DllImport("dwmapi.dll")] static extern int DwmRegisterThumbnail(IntPtr dest, IntPtr src, out IntPtr thumb);
+    [DllImport("dwmapi.dll")] static extern int DwmUnregisterThumbnail(IntPtr thumb);
+    [DllImport("dwmapi.dll")] static extern int DwmUpdateThumbnailProperties(IntPtr thumb, ref THUMB props);
+    [DllImport("dwmapi.dll")] static extern int DwmQueryThumbnailSourceSize(IntPtr thumb, out Native.SIZE size);
+    [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref PLACEMENT p);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref ANIMATIONINFO info, uint ini);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+
+    const int Strips = 14, Duration = 480;
+    readonly Native.WinEventProc proc;
+    readonly IntPtr hook;
+    readonly Func<string, Rectangle> target;
+    readonly List<IntPtr> thumbs = new List<IntPtr>();
+    Rectangle from, to;
+    Size source;
+    int start;
+    bool running;
+
+    public Genie(Func<string, Rectangle> target)
+    {
+        this.target = target;
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        BackColor = Color.FromArgb(1, 2, 3);
+        TransparencyKey = BackColor;
+        Bounds = SystemInformation.VirtualScreen;
+        proc = OnMinimize;
+        hook = Native.SetWinEventHook(0x16, 0x16, IntPtr.Zero, proc, 0, 0, 0);    // EVENT_SYSTEM_MINIMIZESTART
+        FormClosed += (s, e) => Native.UnhookWinEvent(hook);
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x20 | 0x80 | 0x08000000; return cp; } }   // click-through, tool window, no activation
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    static bool WindowsAnimates()
+    {
+        var a = new ANIMATIONINFO { Size = 8 };
+        return SystemParametersInfo(0x48, 8, ref a, 0) && a.MinAnimate != 0;
+    }
+
+    void OnMinimize(IntPtr h, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time)
+    {
+        if (obj != 0 || child != 0 || hwnd == IntPtr.Zero || running || Motion.Reduced || WindowsAnimates()) { return; }
+        try
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == (uint)Process.GetCurrentProcess().Id) { return; }
+            if ((GetWindowLong(hwnd, -20) & 0x80) != 0) { return; }          // tool windows have no Dock icon
+            var p = new PLACEMENT { Length = Marshal.SizeOf(typeof(PLACEMENT)) };
+            if (!GetWindowPlacement(hwnd, ref p)) { return; }
+            var normal = Rectangle.FromLTRB(p.Normal.Left, p.Normal.Top, p.Normal.Right, p.Normal.Bottom);
+            var screen = Screen.FromRectangle(normal);
+            // where it was: the screen's work area when it was maximized, else its own place (given in work-area coordinates)
+            Rectangle was = (p.Flags & 2) != 0 ? screen.WorkingArea
+                : new Rectangle(normal.X + screen.WorkingArea.X - screen.Bounds.X, normal.Y + screen.WorkingArea.Y - screen.Bounds.Y, normal.Width, normal.Height);
+            var into = target(Apps.ExeOfPid(pid));
+            if (into.IsEmpty || was.Width < 40 || was.Height < 40) { return; }
+            Play(hwnd, was, into);
+        }
+        catch (Exception ex) { Log.Write("minimize animation: " + ex.Message); Stop(); }
+    }
+
+    void Play(IntPtr hwnd, Rectangle was, Rectangle into)
+    {
+        Bounds = SystemInformation.VirtualScreen;
+        if (!Visible) { Show(); }
+        for (int i = 0; i < Strips; i++)
+        {
+            IntPtr t;
+            if (DwmRegisterThumbnail(Handle, hwnd, out t) != 0) { Stop(); return; }
+            thumbs.Add(t);
+        }
+        Native.SIZE size;
+        if (DwmQueryThumbnailSourceSize(thumbs[0], out size) != 0 || size.cx <= 0 || size.cy <= 0) { Stop(); return; }
+        source = new Size(size.cx, size.cy);
+        from = new Rectangle(was.X - Left, was.Y - Top, was.Width, was.Height);
+        to = new Rectangle(into.X - Left, into.Y - Top, into.Width, into.Height);
+        start = Environment.TickCount;
+        running = true;
+        Frame();
+        Motion.Run(Frame);
+    }
+
+    // each strip runs its own way: the bottom ones reach the icon first, which bends the window like a genie's smoke
+    bool Frame()
+    {
+        if (!running) { return false; }
+        double t = Math.Min(1, (Environment.TickCount - start) / (double)Duration);
+        byte alpha = (byte)(255 * (t < 0.75 ? 1 : 1 - (t - 0.75) / 0.25));
+        for (int i = 0; i < thumbs.Count; i++)
+        {
+            double u0 = i / (double)Strips, u1 = (i + 1) / (double)Strips, um = (u0 + u1) / 2;
+            double p = Motion.EaseOut(Motion.Clamp(t * 1.55 - (1 - um) * 0.55));
+            double w = Motion.Lerp(from.Width, to.Width, p);
+            double cx = Motion.Lerp(from.X + from.Width / 2f, to.X + to.Width / 2f, p);
+            double top = Motion.Lerp((float)(from.Y + from.Height * u0), (float)(to.Y + to.Height * u0), p);
+            double bottom = Motion.Lerp((float)(from.Y + from.Height * u1), (float)(to.Y + to.Height * u1), p);
+            var props = new THUMB
+            {
+                Flags = 1 | 2 | 4 | 8,
+                Dest = new Native.RECT { Left = (int)(cx - w / 2), Top = (int)Math.Round(top), Right = (int)(cx + w / 2), Bottom = Math.Max((int)Math.Round(top) + 1, (int)Math.Round(bottom) + 1) },
+                Source = new Native.RECT { Left = 0, Top = (int)(source.Height * u0), Right = source.Width, Bottom = (int)Math.Ceiling(source.Height * u1) },
+                Opacity = alpha,
+                Visible = 1
+            };
+            DwmUpdateThumbnailProperties(thumbs[i], ref props);
+        }
+        if (t >= 1) { Stop(); return false; }
+        return true;
+    }
+
+    void Stop()
+    {
+        foreach (var t in thumbs) { DwmUnregisterThumbnail(t); }
+        thumbs.Clear();
+        running = false;
+        if (Visible) { Hide(); }
+    }
+}
+
 class SettingsWindow : Form
 {
     static SettingsWindow current;
@@ -4700,6 +5552,17 @@ class SettingsWindow : Form
 
     // a hidden preview's window is off the screen, where Windows never paints it: this paints it (pages start
     // reading their data when they are drawn)
+    // for tests (-motion): pages change, the list scrolls and Search finds settings, while frames are drawn
+    public static void TestMotion(int step)
+    {
+        if (current == null || current.IsDisposed) { return; }
+        string[] pages = { "displays", "sound", "appearance", "battery", "about", "accessibility" };
+        if (step % 3 == 0) { current.Go(pages[(step / 3) % pages.Length]); }
+        else if (step % 3 == 1) { current.ScrollTo(current.pageGoal + current.S(400), current.sideGoal + current.S(200)); }
+        else if (step == 5) { current.find.Set("bright"); }
+        else if (step == 8) { var f = current.Found().FirstOrDefault(); if (f != null) { current.OpenFound(f); } }
+    }
+
     public static void PaintHidden()
     {
         if (current == null || current.IsDisposed || !current.Visible) { return; }
@@ -4831,7 +5694,7 @@ class SettingsWindow : Form
         Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
         if (Program.Hidden) { Location = new Point(-32000, -32000); ShowInTaskbar = false; }
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
-        find.Changed += () => { sideScroll = 0; Invalidate(); };
+        find.Changed += () => { sideScroll = 0; sideGoal = 0; Invalidate(); };
         glass = Prefs.GetInt("glass", 45, 0, 100);
         Prefs.Changed += OnPrefs;
         FormClosed += (s, e) => { Prefs.Changed -= OnPrefs; refresh.Stop(); };
@@ -4884,7 +5747,7 @@ class SettingsWindow : Form
         back.Push(page);
         ahead.Clear();
         page = to;
-        pageScroll = 0;
+        Arrive(1);
         // a page shown again reads its data again
         lock (cache) { foreach (string k in cache.Keys.Where(k => k != "pics" && k != "gpu" && k != "serial").ToList()) { cache.Remove(k); } }
         Invalidate();
@@ -4904,7 +5767,9 @@ class SettingsWindow : Form
         if (code == Keys.Enter)
         {
             var first = ShownItems().FirstOrDefault();
+            var found = Found().FirstOrDefault();
             if (first != null && find.Text.Length > 0) { Open(first); }
+            else if (found != null) { OpenFound(found); }
             return true;
         }
         if (find.Key(keyData)) { Invalidate(); return true; }
@@ -4984,10 +5849,9 @@ class SettingsWindow : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
-        int step = S(60) * Math.Sign(e.Delta);
-        if (e.X < SideW + S(10)) { sideScroll = Math.Max(0, Math.Min(Math.Max(0, sideHeight), sideScroll - step)); }
-        else { pageScroll = Math.Max(0, Math.Min(Math.Max(0, pageHeight - Content.Height), pageScroll - step)); }
-        Invalidate();
+        int step = S(90) * Math.Sign(e.Delta);
+        if (e.X < SideW + S(10)) { ScrollTo(pageGoal, sideGoal - step); }
+        else { ScrollTo(pageGoal - step, sideGoal); }
     }
 
     int GlassAt(int x) { return Math.Max(0, Math.Min(100, (int)Math.Round((x - glassTrack.X) * 100.0 / Math.Max(1, glassTrack.Width)))); }
@@ -5011,7 +5875,28 @@ class SettingsWindow : Form
         clicks.Clear();
         slides.Clear();
         glassTrack = Rectangle.Empty;
-        DrawPage(g);
+        shimmer = false;
+        var arriving = Motions["page"];
+        if (arriving.Moving)
+        {
+            if (pageBmp == null || pageBmp.Size != ClientSize) { if (pageBmp != null) { pageBmp.Dispose(); } pageBmp = new Bitmap(ClientSize.Width, ClientSize.Height, PixelFormat.Format32bppPArgb); }
+            using (var pg = Graphics.FromImage(pageBmp))
+            {
+                pg.Clear(Bg);
+                pg.SmoothingMode = SmoothingMode.AntiAlias;
+                pg.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                DrawPage(pg);
+            }
+            double v = arriving.Value;
+            var area = new Rectangle(SideW, S(58), ClientSize.Width - SideW, ClientSize.Height - S(58));
+            int dx = (int)Math.Round((1 - v) * S(28) * pageDir);
+            using (var ia = new ImageAttributes())
+            {
+                ia.SetColorMatrix(new ColorMatrix { Matrix33 = (float)Motion.Clamp(v) });
+                g.DrawImage(pageBmp, new Rectangle(area.X + dx, area.Y, area.Width, area.Height), area.X, area.Y, area.Width, area.Height, GraphicsUnit.Pixel, ia);
+            }
+        }
+        else { DrawPage(g); }
         DrawSidebar(g);
         DrawToolbar(g);
         using (var p = new Pen(Theme.Dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0))) { g.DrawRectangle(p, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1); }
@@ -5069,20 +5954,58 @@ class SettingsWindow : Form
         if (page == "users" && find.Text.Length == 0) { using (var path = Theme.Round(accountRow, S(9))) using (var b = new SolidBrush(Color.FromArgb(40, Theme.Accent))) { g.FillPath(b, path); } }
         if (clip.Contains(accountRow.Location)) { Hot(accountRow, () => Go("users")); }
         y += S(70);
+        // where each row goes, then the highlight, which glides from the row chosen before
         int group = -1;
+        var rows = new List<KeyValuePair<Item, Rectangle>>();
+        int selY = int.MinValue;
         foreach (var it in ShownItems())
         {
             if (group >= 0 && it.Group != group) { y += S(14); }
             group = it.Group;
             var row = new Rectangle(S(20), y, SideW - S(30), S(36));
-            bool sel = (it.Target == "page:" + page || (it.Target == "page:general" && SubPages.Any(p => p[0] == page))) && find.Text.Length == 0;
-            if (sel) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Accent)) { g.FillPath(b, path); } }
-            else if (Over(row)) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0))) { g.FillPath(b, path); } }
+            rows.Add(new KeyValuePair<Item, Rectangle>(it, row));
+            if ((it.Target == "page:" + page || (it.Target == "page:general" && SubPages.Any(p => p[0] == page))) && find.Text.Length == 0) { selY = row.Y + sideScroll; }
+            y += S(38);
+        }
+        float hy = float.NaN;
+        if (selY != int.MinValue)
+        {
+            hy = Motions.To("side", selY, 220) - sideScroll;
+            using (var path = Theme.Round(new RectangleF(S(20), hy, SideW - S(30), S(36)), S(9))) using (var b = new SolidBrush(Theme.Accent)) { g.FillPath(b, path); }
+        }
+        foreach (var kv in rows)
+        {
+            var it = kv.Key;
+            var row = kv.Value;
+            bool sel = !float.IsNaN(hy) && Math.Abs(row.Y - hy) < row.Height / 2f;
+            if (!sel && Over(row)) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0))) { g.FillPath(b, path); } }
             Glyphs.Tile(g, new Rectangle(row.X + S(8), row.Y + S(5), S(26), S(26)), it.Tile, it.Glyph);
             DrawText(g, it.Title, side, sel ? Color.White : Ink, new Rectangle(row.X + S(44), row.Y, row.Width - S(50), row.Height));
             var target = it;
             if (row.Bottom > clip.Top && row.Top < clip.Bottom) { Hot(Rectangle.Intersect(row, clip), () => Open(target)); }
-            y += S(38);
+        }
+        // settings inside the pages that match the search
+        var found = Found().ToList();
+        if (found.Count > 0)
+        {
+            y += S(10);
+            DrawText(g, "In Pages", small, Dim, new Rectangle(S(28), y, SideW - S(50), S(22)));
+            y += S(26);
+            foreach (var f in found)
+            {
+                var row = new Rectangle(S(20), y, SideW - S(30), S(44));
+                if (Over(row)) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0))) { g.FillPath(b, path); } }
+                var owner = Items.FirstOrDefault(i => i.Target == "page:" + f[1]);
+                var sub = SubPages.FirstOrDefault(p => p[0] == f[1]);
+                string where = owner != null ? owner.Title : (sub != null ? "General \u203A " + sub[1] : "");
+                if (owner != null) { Glyphs.Tile(g, new Rectangle(row.X + S(8), row.Y + S(9), S(26), S(26)), owner.Tile, owner.Glyph); }
+                else { Glyphs.Tile(g, new Rectangle(row.X + S(8), row.Y + S(9), S(26), S(26)), Gray, "\uE713"); }
+                DrawText(g, f[0], side, Ink, new Rectangle(row.X + S(44), row.Y + S(3), row.Width - S(50), S(22)));
+                DrawText(g, where, small, Dim, new Rectangle(row.X + S(44), row.Y + S(23), row.Width - S(50), S(18)));
+                var target = f;
+                if (row.Bottom > clip.Top && row.Top < clip.Bottom) { Hot(Rectangle.Intersect(row, clip), () => OpenFound(target)); }
+                y += S(46);
+            }
         }
         sideHeight = y + sideScroll - clip.Bottom + S(12);
         g.Clip = old;
@@ -5104,8 +6027,8 @@ class SettingsWindow : Form
         Glyphs.Chevron(g, new Rectangle(l.X + S(10), l.Y + S(10), l.Width - S(16), l.Height - S(20)), back.Count > 0 ? Ink : Color.FromArgb(90, Dim), scale, true);
         Glyphs.Chevron(g, new Rectangle(r.X + S(6), r.Y + S(10), r.Width - S(16), r.Height - S(20)), ahead.Count > 0 ? Ink : Color.FromArgb(90, Dim), scale, false);
         using (var p = new Pen(Sep)) { g.DrawLine(p, pill.X + pill.Width / 2, pill.Y + S(9), pill.X + pill.Width / 2, pill.Bottom - S(9)); }
-        Hot(l, () => { if (back.Count > 0) { ahead.Push(page); page = back.Pop(); pageScroll = 0; } });
-        Hot(r, () => { if (ahead.Count > 0) { back.Push(page); page = ahead.Pop(); pageScroll = 0; } });
+        Hot(l, () => { if (back.Count > 0) { ahead.Push(page); page = back.Pop(); Arrive(-1); } });
+        Hot(r, () => { if (ahead.Count > 0) { back.Push(page); page = ahead.Pop(); Arrive(1); } });
         if (page != "general") { DrawText(g, PageTitle(), title, Ink, new Rectangle(pill.Right + S(18), pill.Y, S(400), pill.Height)); }
         if (working != null)
         {
@@ -5264,7 +6187,12 @@ class SettingsWindow : Form
         DrawGlassPreview(g, pv, glass);
         glassTrack = new Rectangle(pv.X + S(34), pv.Bottom + S(24), pv.Width - S(68), S(22));
         DrawSlider(g, glassTrack, glass);
-        y = gc.Bottom + S(26);
+        y = gc.Bottom + S(16);
+        string[] motions = { "on", "windows", "off" };
+        int mi = Math.Max(0, Array.IndexOf(motions, Prefs.Get("motion", "on").ToLowerInvariant()));
+        y = Group(g, a, y, new[] { Choice("Animations", "Pages, switches, Control Center and windows going to the Dock",
+            new[] { "On", Access.ReduceMotion ? "Like Windows (off now)" : "Like Windows (on now)", "Off" }, mi, k => { Prefs.Set("motion", motions[k]); Motion.Forget(); }) });
+        y += S(10);
         // the accent color
         DrawText(g, "Theme", title, Ink, new Rectangle(a.X + S(4), y, S(200), S(26)));
         y += S(36);
@@ -5317,7 +6245,50 @@ class SettingsWindow : Form
             Toggle("See-through menu bar", "The wallpaper shows through; the text turns dark or light to match it", !Prefs.Get("menubar", "clear").Equals("solid", StringComparison.OrdinalIgnoreCase), on => Prefs.Set("menubar", on ? "clear" : "solid")),
             Toggle("App menus", "File, Edit, View, Window and Help, for the app in front", Prefs.Get("appmenus", "1") != "0", on => Prefs.Set("appmenus", on ? "1" : "0")),
             Toggle("Now Playing", "The song or video playing, with Play/Pause, Next and Previous", Prefs.Get("nowplaying", "1") != "0", on => Prefs.Set("nowplaying", on ? "1" : "0")) });
+        // the logo at the left of the bar: JanOS's J, or a picture chosen on this PC (it stays on this PC)
+        string logo = Prefs.Get("logo", "");
+        bool mine = logo.Length > 0 && File.Exists(logo);
+        var rows = new List<Row> { Choice("Logo", "At the left of the menu bar; it opens the JanOS menu", new[] { "JanOS J", "My picture\u2026" }, mine ? 1 : 0, k =>
+        {
+            if (k == 0) { Prefs.Set("logo", ""); } else { PickLogo(); }
+        }) };
+        if (mine)
+        {
+            rows.Add(Action("Picture", Path.GetFileName(Prefs.Get("logo_from", logo)), "Change\u2026", PickLogo));
+            rows.Add(Toggle("Match the menu bar's color", "Best for a one-color picture with a see-through background", Prefs.Get("logo_tint", "1") != "0", on => Prefs.Set("logo_tint", on ? "1" : "0")));
+        }
+        y = Group(g, a, y, rows.ToArray());
         return y;
+    }
+
+    // a picture becomes the logo: made 64 pixels high (see-through parts kept) and kept in JanOS's own folder
+    void PickLogo()
+    {
+        using (var d = new OpenFileDialog { Title = "Choose a logo picture", Filter = "Pictures|*.png;*.ico;*.bmp;*.gif;*.jpg;*.jpeg|All files|*.*", InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures) })
+        {
+            if (d.ShowDialog(this) != DialogResult.OK) { return; }
+            try
+            {
+                string to = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\logo.png");
+                using (var img = Image.FromStream(new MemoryStream(File.ReadAllBytes(d.FileName)), false, true))
+                {
+                    int h = 64, w = Math.Max(1, Math.Min(128, (int)Math.Round(img.Width * 64.0 / Math.Max(1, img.Height))));
+                    using (var b = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+                    {
+                        using (var g = Graphics.FromImage(b))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            g.DrawImage(img, 0, 0, w, h);
+                        }
+                        b.Save(to, ImageFormat.Png);
+                    }
+                }
+                Prefs.Set("logo_from", d.FileName);
+                Prefs.Set("logo", to);
+            }
+            catch (Exception ex) { Say("JanOS could not use this picture: " + ex.Message); }
+        }
     }
 
     int SearchPage(Graphics g, Rectangle a, int y)
@@ -5410,6 +6381,13 @@ class SettingsWindow : Form
             var row = rows[i];
             var r = new Rectangle(card.X, card.Y + i * rh, card.Width, rh);
             LastRow = r;
+            if (flashText != null && row.Title != null && row.Title.IndexOf(flashText, StringComparison.CurrentCultureIgnoreCase) >= 0)
+            {
+                if (flashScroll) { flashScroll = false; ScrollTo(pageScroll + (r.Y - Content.Y) - Content.Height / 3, sideGoal); }
+                double fv = Motions["flash"].Value;
+                if (fv > 0.01) { using (var path = Theme.Round(Rectangle.Inflate(r, -S(4), -S(3)), S(9))) using (var b = new SolidBrush(Color.FromArgb((int)(90 * fv), Theme.Accent))) { g.FillPath(b, path); } }
+                else { flashText = null; }
+            }
             if (i > 0) { using (var p = new Pen(Sep)) { g.DrawLine(p, r.X + (row.Glyph != null ? S(60) : S(18)), r.Y, r.Right - S(18), r.Y); } }
             bool clickable = row.Kind != 3 && row.Kind != 6 && !(row.Kind == 7 && row.Act == null);
             if (clickable && Over(r) && row.Kind != 2)
@@ -5435,7 +6413,7 @@ class SettingsWindow : Form
             else if (row.Kind == 1)
             {
                 var sw = new Rectangle(right - S(44), r.Y + (rh - S(26)) / 2, S(44), S(26));
-                DrawSwitch(g, sw, row.On);
+                DrawSwitch(g, sw, row.On, row.Title);
                 right = sw.X - S(12);
                 var set = row.Set;
                 bool on = row.On;
@@ -5525,6 +6503,100 @@ class SettingsWindow : Form
 
     // ---- data that takes time to read (Wi-Fi networks, devices, WMI): read in the background, then drawn
     readonly Dictionary<string, object> cache = new Dictionary<string, object>();
+
+    // ---- motion: pages slide in, the sidebar's highlight glides, switches slide, scrolling glides, loading rows shimmer
+    Anims motion;
+    Anims Motions { get { if (motion == null) { motion = new Anims(Invalidate); motion.Extra = MoreFrames; } return motion; } }
+    float pageGoal, sideGoal;
+    int pageDir = 1;
+    bool shimmer;
+    Bitmap pageBmp;
+    string flashText;
+    bool flashScroll;
+
+    bool MoreFrames()
+    {
+        bool more = shimmer && !Motion.Reduced;
+        if (Math.Abs(pageGoal - pageScroll) >= 1) { pageScroll += (int)Math.Round((pageGoal - pageScroll) * 0.3f); if (Math.Abs(pageGoal - pageScroll) < 2) { pageScroll = (int)pageGoal; } more = true; }
+        if (Math.Abs(sideGoal - sideScroll) >= 1) { sideScroll += (int)Math.Round((sideGoal - sideScroll) * 0.3f); if (Math.Abs(sideGoal - sideScroll) < 2) { sideScroll = (int)sideGoal; } more = true; }
+        return more;
+    }
+
+    void ScrollTo(float page, float sideTo)
+    {
+        pageGoal = Math.Max(0, Math.Min(Math.Max(0, pageHeight - Content.Height), page));
+        sideGoal = Math.Max(0, Math.Min(Math.Max(0, sideHeight), sideTo));
+        if (Motion.Reduced) { pageScroll = (int)pageGoal; sideScroll = (int)sideGoal; Invalidate(); return; }
+        Motions.Wake();
+    }
+
+    // a page shown: it slides in from the side it comes from, and fades in
+    void Arrive(int dir)
+    {
+        pageScroll = 0;
+        pageGoal = 0;
+        pageDir = dir;
+        Motions["page"].Set(0);
+        if (Motions.To("page", 1, 210) < 1 && !Motions["page"].Moving) { Motions["page"].Set(1); }
+        Invalidate();
+    }
+
+    // settings found by Search that live inside a page: words people look for, and the page
+    static readonly string[][] Index = {
+        new[] { "Brightness", "displays" }, new[] { "Night Shift", "displays" }, new[] { "Color temperature", "displays" }, new[] { "Resolution", "displays" },
+        new[] { "Refresh rate", "displays" }, new[] { "Scale", "displays" }, new[] { "Output volume", "sound" }, new[] { "Input volume", "sound" },
+        new[] { "Mute microphone", "sound" }, new[] { "Play sound for notifications", "sound" }, new[] { "Known Networks", "wifi" }, new[] { "Forget This Network", "wifi" },
+        new[] { "Power Mode", "battery" }, new[] { "Energy Saver", "battery" }, new[] { "Sleep", "battery" }, new[] { "Turn display off", "battery" },
+        new[] { "Zoom", "accessibility" }, new[] { "Screen reader (Narrator)", "accessibility" }, new[] { "Increase contrast", "accessibility" },
+        new[] { "Reduce motion", "accessibility" }, new[] { "Sticky Keys", "accessibility" }, new[] { "On-screen keyboard", "accessibility" },
+        new[] { "Show pointer location with Ctrl", "accessibility" }, new[] { "Key repeat rate", "keyboard" }, new[] { "Delay until repeat", "keyboard" },
+        new[] { "Keyboard Shortcuts", "keyboard" }, new[] { "Tracking speed", "mouse" }, new[] { "Double-click speed", "mouse" }, new[] { "Scrolling speed", "mouse" },
+        new[] { "Use the right button as the main button", "mouse" }, new[] { "Location Services", "privacy" }, new[] { "Camera", "privacy" },
+        new[] { "Microphone", "privacy" }, new[] { "Firewall", "privacy" }, new[] { "Microsoft Defender", "privacy" }, new[] { "Start Screen Saver when inactive", "lockscreen" },
+        new[] { "Require password", "lockscreen" }, new[] { "Lock Screen", "lockscreen" }, new[] { "Trash", "storage" }, new[] { "Temporary files", "storage" },
+        new[] { "Downloads", "storage" }, new[] { "Time zone", "datetime" }, new[] { "24-hour time", "datetime" }, new[] { "First day of week", "datetime" },
+        new[] { "Formats", "language" }, new[] { "Region", "language" }, new[] { "Input Sources", "language" }, new[] { "Open at Login", "loginitems" },
+        new[] { "Do Not Disturb", "focus" }, new[] { "Allow notifications", "notifications" }, new[] { "Show on the lock screen", "notifications" },
+        new[] { "Fill Screen", "wallpaper" }, new[] { "Colors", "wallpaper" }, new[] { "Pictures", "wallpaper" }, new[] { "Proxy", "network" },
+        new[] { "Processor", "about" }, new[] { "Memory", "about" }, new[] { "Serial number", "about" }, new[] { "Animations", "appearance" },
+        new[] { "Logo", "menubar" }, new[] { "Other Users on This PC", "users" } };
+
+    IEnumerable<string[]> Found()
+    {
+        string q = find.Text.Trim();
+        if (q.Length < 2) { return Enumerable.Empty<string[]>(); }
+        return Index.Where(i => i[0].IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0).Take(8);
+    }
+
+    void OpenFound(string[] f)
+    {
+        find.Set("");
+        flashText = f[0];
+        flashScroll = true;
+        Motions["flash"].Set(1);
+        if (page == f[1]) { Invalidate(); } else { Go(f[1]); }
+        Motions.To("flash", 0, 1800);
+    }
+
+    // the shimmer of rows still loading
+    void Shimmer(Graphics g, Rectangle r)
+    {
+        shimmer = true;
+        if (Motion.Reduced) { return; }
+        Motions.Wake();
+        int band = Math.Max(S(120), r.Width / 3);
+        int x = r.X - band + (int)((Environment.TickCount / 2) % (r.Width + band * 2));
+        var br = new Rectangle(x, r.Y, band, r.Height);
+        var clip = g.Clip;
+        using (var path = Theme.Round(r, S(12))) { g.SetClip(path, CombineMode.Intersect); }
+        using (var b = new LinearGradientBrush(new Rectangle(br.X - 1, br.Y, br.Width + 2, br.Height), Color.Transparent, Color.Transparent, LinearGradientMode.Horizontal))
+        {
+            var blend = new ColorBlend { Positions = new[] { 0f, 0.5f, 1f }, Colors = new[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(Theme.Dark ? 30 : 120, 255, 255, 255), Color.FromArgb(0, 255, 255, 255) } };
+            b.InterpolationColors = blend;
+            g.FillRectangle(b, br);
+        }
+        g.Clip = clip;
+    }
     readonly HashSet<string> loading = new HashSet<string>();
     readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer { Interval = 5000 };
     string working;              // what runs now ("Joining ..."), shown in the toolbar
@@ -5577,6 +6649,12 @@ class SettingsWindow : Form
     {
         var card = new Rectangle(a.X, y, a.Width, S(56));
         Fill(g, card);
+        // placeholder lines under the text, with a light passing over them
+        using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(12, 0, 0, 0)))
+        {
+            using (var path = Theme.Round(new Rectangle(card.Right - S(160), card.Y + S(22), S(130), S(12)), S(6))) { g.FillPath(b, path); }
+        }
+        Shimmer(g, card);
         DrawText(g, text, font, Dim, new Rectangle(card.X + S(18), card.Y, card.Width - S(36), card.Height));
         return card.Bottom + S(16);
     }
@@ -6494,14 +7572,16 @@ class SettingsWindow : Form
         return r;
     }
 
-    void DrawSwitch(Graphics g, Rectangle r, bool on)
+    void DrawSwitch(Graphics g, Rectangle r, bool on, string key = null)
     {
+        double v = key == null ? (on ? 1 : 0) : Motions.To("sw:" + page + ":" + key, on ? 1 : 0, 170);
+        Color offC = Theme.Dark ? Color.FromArgb(80, 80, 86) : Color.FromArgb(214, 214, 218);
         using (var path = Theme.Round(r, r.Height / 2f))
-        using (var b = new SolidBrush(on ? Color.FromArgb(52, 199, 89) : (Theme.Dark ? Color.FromArgb(80, 80, 86) : Color.FromArgb(214, 214, 218)))) { g.FillPath(b, path); }
+        using (var b = new SolidBrush(Motion.Blend(offC, Color.FromArgb(52, 199, 89), v))) { g.FillPath(b, path); }
         int k = r.Height - S(4);
-        var knob = new Rectangle(on ? r.Right - k - S(2) : r.X + S(2), r.Y + S(2), k, k);
-        using (var sb = new SolidBrush(Color.FromArgb(40, 0, 0, 0))) { g.FillEllipse(sb, knob.X, knob.Y + S(1), k, k); }
-        g.FillEllipse(Brushes.White, knob);
+        float kx = Motion.Lerp(r.X + S(2), r.Right - k - S(2), v);
+        using (var sb = new SolidBrush(Color.FromArgb(40, 0, 0, 0))) { g.FillEllipse(sb, kx, r.Y + S(3), k, k); }
+        g.FillEllipse(Brushes.White, kx, r.Y + S(2), k, k);
     }
 
     void DrawSlider(Graphics g, Rectangle r, int value)
@@ -6698,7 +7778,21 @@ class AskBox : Form
         Native.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
     }
 
-    protected override void OnShown(EventArgs e) { base.OnShown(e); if (box != null) { box.Focus(); } Native.SetForegroundWindow(Handle); }
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (box != null) { box.Focus(); }
+        Native.SetForegroundWindow(Handle);
+        // like a sheet: it drops in from a little higher
+        if (Owner is SettingsWindow && !Motion.Reduced)
+        {
+            var end = Location;
+            var drop = new Anim(end.Y - S(26));
+            drop.Go(end.Y, 200);
+            Location = new Point(end.X, end.Y - S(26));
+            Motion.Run(() => { if (IsDisposed) { return false; } Location = new Point(end.X, (int)drop.Value); return drop.Moving; });
+        }
+    }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
@@ -6785,8 +7879,10 @@ static class Program
 {
     static MenuBar bar;
     static string settingsPage;
+    static string controlView = "main";
     // -hidden (with -preview): nothing on the screen and no focus taken; for pictures of JanOS Settings while someone uses the PC
-    public static bool Hidden;
+    public static bool Hidden, MotionTest;
+    static Genie minimizer;
     static Point previewClick = new Point(-1, -1);   // a preview's -click x,y: a click in JanOS Settings, then the picture 12 s later
 
     [STAThread]
@@ -6794,7 +7890,7 @@ static class Program
     {
         int preview = 0, after = 0;
         string shot = null;
-        bool menu = false, controls = false;
+        bool menu = false, controls = false, genie = false;
         string searchText = null;
         int timerSecs = 0;
         for (int i = 0; i < args.Length; i++)
@@ -6814,8 +7910,10 @@ static class Program
             else if (args[i] == "-after" && i + 1 < args.Length) { int.TryParse(args[++i], out after); }
             else if (args[i] == "-shot" && i + 1 < args.Length) { shot = args[++i]; }
             else if (args[i] == "-menu") { menu = true; }
-            else if (args[i] == "-control") { controls = true; }
+            else if (args[i] == "-control") { controls = true; if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) { controlView = args[++i]; } }
             else if (args[i] == "-hidden") { Hidden = true; }
+            else if (args[i] == "-genie") { genie = true; }
+            else if (args[i] == "-motion") { MotionTest = true; }
             else if (args[i] == "-restore") { ShowTaskbar(true); return 0; }
             else if (args[i] == "-icons" && i + 1 < args.Length) { return DesktopIcons(args[i + 1] == "show"); }
         }
@@ -6870,6 +7968,8 @@ static class Program
             };
             if (bar.IsHandleCreated) { watch(); } else { bar.HandleCreated += (s, e) => watch(); }
             if (!Hidden) { dock.Show(); }
+            // windows pour into the Dock as they minimize (a preview only with -genie, for tests)
+            if (!Hidden && (preview == 0 || genie)) { minimizer = new Genie(exe => dock.MinimizeTarget(exe)); }
             Application.Run(bar);
             GC.KeepAlive(one);
         }
@@ -6880,15 +7980,20 @@ static class Program
     {
         var t = new System.Windows.Forms.Timer { Interval = 900 };
         int step = 0;
+        // hidden windows are not painted by Windows: with -motion they are painted as often as frames come
+        var frames = new System.Windows.Forms.Timer { Interval = 16 };
+        frames.Tick += (s, e) => SettingsWindow.PaintHidden();
+        if (Hidden && MotionTest) { frames.Start(); }
         t.Tick += (s, e) =>
         {
             step++;
             if (step == 1 && searchText != null) { bar.OpenSearch(searchText); }
             else if (step == 1 && menu) { bar.OpenLogoMenu(); }
-            else if (step == 1 && controls) { bar.ToggleControl(); }
+            else if (step == 1 && controls) { bar.OpenControl(controlView); }
             if (step == 1 && settingsPage != null) { SettingsWindow.Show(settingsPage, bar.UiScale); }
             if (step == 2 && previewClick.X >= 0) { SettingsWindow.ClickAt(previewClick); }
             if (Hidden && step >= 2) { SettingsWindow.PaintHidden(); }
+            if (MotionTest && step >= 3 && step < 14) { SettingsWindow.TestMotion(step); ControlCenter.TestMotion(step); }
             if (step == (previewClick.X >= 0 ? 16 : 3) && shot != null) { Shot(shot, dock); }
             if (step * 900 >= seconds * 1000) { t.Stop(); Application.Exit(); }
         };

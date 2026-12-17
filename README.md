@@ -234,7 +234,20 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   the update notice), **Appearance** (Light, Dark or Auto; the Dock's glass with a live preview and a slider; the
   accent color), **Desktop & Dock**, **Menu Bar**, **Search or Ask** (Alt+Space on or off, and where Ask sends
   questions: Bing, Google, DuckDuckGo, ChatGPT, Perplexity or Copilot) and **JanOS Protect**. Wi-Fi, Bluetooth,
-  Displays, Sound and the other Windows items open the right page of Windows Settings.
+  Network, Battery, Accessibility, Displays (with Night Shift), Wallpaper, Notifications, Sound, Focus, Privacy &
+  Security, Lock Screen, Users, Keyboard, Mouse, About, Storage, Date & Time, Language & Region and Login Items are
+  JanOS's own pages too. Pages slide in, the sidebar's highlight glides and switches slide. Search in the sidebar also
+  finds settings inside pages (type `bright`, `night`, `firewall`...): click one and its page opens with it highlighted.
+- **Control Center** (the switches icon in the menu bar): Wi-Fi, Bluetooth, Focus, Night Shift, brightness, volume,
+  Now Playing and buttons for Lock Screen, Screenshot, Dark Mode, Low Power, Cast, Zoom, Keyboard and Timer. Click
+  Wi-Fi, Bluetooth, Focus, Display, Sound or Battery for more: networks to join, devices, outputs, and the apps using
+  a lot of energy. The Wi-Fi and battery icons in the menu bar open their part of it directly.
+- **Animations**: menus, Control Center and Settings open and move smoothly, and a window you minimize pours into its
+  icon in the Dock. Settings > Appearance > Animations: **On**, **Like Windows** (follows Windows' animation effects)
+  or **Off**. The minimize animation stays off while Windows' own minimize animation is on, so there are never two.
+- **Your own logo**: Settings > Menu Bar > Logo > My picture puts a picture of your choice at the left of the menu bar
+  instead of JanOS's J. It is copied to `%LOCALAPPDATA%\JanOS\logo.png` and stays on your PC. A one-color picture with
+  a see-through background takes the menu bar's text color.
 - **Light**: no measurable CPU while idle and about 30 MB of memory. Nothing redraws on a timer that ticks every
   second (the clock redraws once a minute; a timer you start redraws its few digits each second while it runs), so it
   does not slow a weak PC. Now Playing changes only when Windows reports a change, so it does not poll. Light or dark follows Windows, and the
@@ -252,6 +265,8 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   | `menubar=solid` | A plain menu bar instead of the see-through one |
   | `appmenus=0` | No File, Edit, View, Window and Help in the menu bar |
   | `dock_ends=0` | No Downloads and Trash at the end of the Dock |
+  | `motion=on`, `windows` or `off` | Animations always, as Windows' animation effects say, or never |
+  | `logo=` | Empty: JanOS's J. A path to a PNG: that picture (Settings > Menu Bar sets it) |
 
   JanOS Settings changes these for you.
 

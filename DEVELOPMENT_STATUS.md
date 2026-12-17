@@ -37,6 +37,12 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | Menu bar: JanOS menu, front app name, app menus (File, Edit, View, Window, Help), Wi-Fi, battery, clock | Done |
 | Menu bar: Now Playing and timers | Done |
 | Menu bar: Control Center (Wi-Fi, Bluetooth, Focus, Night Shift, brightness, volume, Lock Screen, Screenshot, Low Power) | Done |
+| Control Center: animated (opens with a fade and grow, views cross-fade, switches and sliders glide); views for Wi-Fi (join networks), Bluetooth, Focus, Display, Sound (outputs) and Battery (apps using significant energy); Dark Mode, Cast, Zoom, Keyboard and Timer buttons | Done |
+| Menu bar: Wi-Fi and battery icons open their own Control Center view | Done |
+| Menu bar: logo can be a picture the user chooses (kept on the PC only) | Done |
+| Menu bar: choosing which icons show, Sound icon | Next |
+| Animations: own engine (ease-out and spring), Settings > Appearance > Animations: On, Like Windows, Off | Done |
+| Minimizing a window: it pours into its Dock icon with a genie curve, drawn by Windows' compositor | Done. Off while Windows' own minimize animation is on; restoring is instant |
 | Dock: pinned and running apps, Downloads, Trash, glass | Done |
 | Dock: size, position left/right, magnify, auto-hide, drag to reorder | Next |
 | Notification Center | Next. Limit: Windows lets only Store-packaged apps read other apps' notifications; JanOS can show its own notices and the calendar, and open Windows' list |
@@ -54,6 +60,8 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | Adding a Windows display language, Windows account name and picture, other users | Limit: done in Windows' own screens (JanOS links to them) |
 | Power Mode on a PC that is not on Windows' Balanced plan | Limit: Windows applies it only with that plan; the page says so |
 | Password, PIN and Windows Hello | Limit: kept in Windows' own secure screens (JanOS never handles passwords) |
+| Animated: pages slide and fade in (direction follows back/forward), the sidebar highlight glides, switches slide, scrolling glides, loading rows shimmer, dialogs drop in like sheets | Done |
+| Search finds settings inside pages (about 60), opens the page and highlights the setting | Done |
 | Trackpad, Apps | Next |
 | Windows updates inside Software Update | Next (Windows Update Agent; installing needs administrator rights) |
 
@@ -82,4 +90,7 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | 2026-12-17 | Windows calls used by the new Settings pages (as a normal user) | Wi-Fi radio and network list: work; power settings write: works; screen warmth (gamma): works; brightness read: works; battery health (WMI): not available on this PC; Defender status: readable |
 | 2026-12-17 | Every new Settings page and Control Center drawn in preview (off-screen) on a real PC | all 21 pages and Control Center show this PC's real Wi-Fi, Bluetooth, network, battery, screens, sound, privacy, users, storage and login items |
 | 2026-12-17 | Quit sent during start-up, 20 times, with the Settings pages and Control Center added | 0/20 failed |
+| 2026-12-17 | Control Center views (main, Wi-Fi, Bluetooth, Focus, Display, Sound, Battery) drawn off-screen on a real PC | all 7 show real data |
+| 2026-12-17 | Animations running in hidden previews (pages, scrolling, Search, Control Center views) | no errors logged; frames stop when nothing moves |
+| 2026-12-17 | Not yet tested by hand (1.3.3) | the minimize animation on screen, choosing a logo picture |
 | 2026-12-17 | Not yet tested by hand | joining a Wi-Fi network with a password, pairing a Bluetooth device, changing resolution (keep/revert), Night Shift through a night |
