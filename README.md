@@ -227,8 +227,10 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
 - **Dock**: glass with a bright edge. File Explorer, the apps pinned to your Windows taskbar and System Settings at
   first, a dot under the open apps, open apps that are not kept in it after a line, and **Downloads** and the
   **Trash** (the Recycle Bin) at the end. Click to open or bring to the front; right-click for Keep in Dock, Remove
-  from Dock and Quit, or Empty Trash (Windows asks first). The list is a plain text file you can edit:
-  `%LOCALAPPDATA%\JanOS\dock.txt`.
+  from Dock and Quit, or Empty Trash (Windows asks first). Drag an icon along the Dock to move it, or away from it to
+  remove it. **Settings > Desktop & Dock**: size, magnification, position (bottom, left or right), automatic hiding,
+  bouncing icons while apps open, dots under open apps, and up to three apps you closed lately. The list is a plain
+  text file you can edit: `%LOCALAPPDATA%\JanOS\dock.txt`.
 - **JanOS Settings** (JanOS menu > JanOS Settings, or search for it): one window with a sidebar of colored icons and
   rounded pages. **General**, **Software Update** (your JanOS version, Check for Updates against JanOS's GitHub,
   the update notice), **Appearance** (Light, Dark or Auto; the Dock's glass with a live preview and a slider; the
@@ -265,6 +267,9 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   | `menubar=solid` | A plain menu bar instead of the see-through one |
   | `appmenus=0` | No File, Edit, View, Window and Help in the menu bar |
   | `dock_ends=0` | No Downloads and Trash at the end of the Dock |
+  | `dock_size=28`-`96`, `dock_magnify=0` or a size | Dock icons in pixels (48), and their size under the pointer (0: no magnification) |
+  | `dock_position=bottom`, `left` or `right`; `dock_autohide=1` | Where the Dock sits; it hides until the pointer touches the edge |
+  | `dock_bounce=0`, `dock_dots=0`, `dock_recents=0` | No bouncing icons, no dots under open apps, no recent apps |
   | `motion=on`, `windows` or `off` | Animations always, as Windows' animation effects say, or never |
   | `logo=` | Empty: JanOS's J. A path to a PNG: that picture (Settings > Menu Bar sets it) |
 

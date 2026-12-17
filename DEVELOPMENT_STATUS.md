@@ -44,7 +44,7 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | Animations: own engine (ease-out and spring), Settings > Appearance > Animations: On, Like Windows, Off | Done |
 | Minimizing a window: it pours into its Dock icon with a genie curve, drawn by Windows' compositor | Done. Off while Windows' own minimize animation is on; restoring is instant |
 | Dock: pinned and running apps, Downloads, Trash, glass | Done |
-| Dock: size, position left/right, magnify, auto-hide, drag to reorder | Next |
+| Dock: size, magnification, position (bottom, left, right), auto-hide, drag to reorder or remove, bouncing icons while apps open, open-app dots on/off, up to three recent apps | Done (Settings > Desktop & Dock; right-click the Dock) |
 | Notification Center | Next. Limit: Windows lets only Store-packaged apps read other apps' notifications; JanOS can show its own notices and the calendar, and open Windows' list |
 | Search or Ask: apps, files, settings, sums, timers, web questions | Done |
 | Apps grid (all apps, search, recently installed) | Next (Search's Alt+1 grid is the start) |
@@ -92,5 +92,7 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | 2026-12-17 | Quit sent during start-up, 20 times, with the Settings pages and Control Center added | 0/20 failed |
 | 2026-12-17 | Control Center views (main, Wi-Fi, Bluetooth, Focus, Display, Sound, Battery) drawn off-screen on a real PC | all 7 show real data |
 | 2026-12-17 | Animations running in hidden previews (pages, scrolling, Search, Control Center views) | no errors logged; frames stop when nothing moves |
+| 2026-12-17 | Dock drawn off-screen at the bottom, left and right, small, and magnified under a test pointer | all correct; 5 ms a frame while magnifying on an Intel N150 |
+| 2026-12-17 | Not yet tested by hand (Dock) | magnification and hiding with a real pointer, dragging icons |
 | 2026-12-17 | Not yet tested by hand (1.3.3) | the minimize animation on screen, choosing a logo picture |
 | 2026-12-17 | Not yet tested by hand | joining a Wi-Fi network with a password, pairing a Bluetooth device, changing resolution (keep/revert), Night Shift through a night |
