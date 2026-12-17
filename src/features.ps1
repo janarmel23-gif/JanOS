@@ -900,7 +900,7 @@ function Get-JanOSDesktopReferenceList {
     if (-not $csc) { return @() }
     $fw = Split-Path $csc
     $wm = Join-Path $env:WINDIR 'System32\WinMetadata'
-    $refs = @((Join-Path $fw 'System.Runtime.dll'), (Join-Path $fw 'System.Runtime.InteropServices.WindowsRuntime.dll'), (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'))
+    $refs = @((Join-Path $fw 'System.Runtime.dll'), (Join-Path $fw 'System.Runtime.InteropServices.WindowsRuntime.dll'), (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Devices.winmd'))
     if (@($refs | Where-Object { -not (Test-Path -LiteralPath $_) }).Count) { return @() }
     return $refs
 }

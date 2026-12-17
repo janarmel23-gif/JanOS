@@ -91,6 +91,7 @@ static class Native
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")] public static extern int SHQueryRecycleBin64(string root, ref RBINFO64 info);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")] public static extern int SHQueryRecycleBin32(string root, ref RBINFO32 info);
     [DllImport("user32.dll")] public static extern bool LockWorkStation();
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
     [DllImport("user32.dll")] public static extern bool ExitWindowsEx(uint flags, uint reason);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -1200,20 +1201,20 @@ class SearchBox : Form
     public const string AskDefault = "https://www.bing.com/search?q={q}";
     static readonly string[] Modes = { "All", "Apps", "Files", "Settings" };
     static readonly string[] Pages = {
-        "Wi-Fi|ms-settings:network-wifi", "Bluetooth & devices|ms-settings:bluetooth", "Network & internet|ms-settings:network",
-        "VPN|ms-settings:network-vpn", "Display and brightness|ms-settings:display", "Night light|ms-settings:nightlight",
-        "Sound and volume|ms-settings:sound", "Notifications|ms-settings:notifications", "Focus (do not disturb)|ms-settings:focus",
-        "Battery & power|ms-settings:powersleep", "Battery saver|ms-settings:batterysaver", "Storage|ms-settings:storagesense",
-        "Apps (installed apps)|ms-settings:appsfeatures", "Default apps|ms-settings:defaultapps", "Startup apps|ms-settings:startupapps",
-        "Personalization|ms-settings:personalization", "Wallpaper (background)|ms-settings:personalization-background",
+        "Wi-Fi|settings:wifi", "Bluetooth & devices|settings:bluetooth", "Network & internet|settings:network",
+        "VPN|ms-settings:network-vpn", "Display and brightness|settings:displays", "Night Shift (warmer colors at night)|settings:displays",
+        "Sound and volume|settings:sound", "Notifications|settings:notifications", "Focus (do not disturb)|settings:focus",
+        "Battery & power|settings:battery", "Energy saver|settings:battery", "Storage|settings:storage",
+        "Apps (installed apps)|ms-settings:appsfeatures", "Default apps|ms-settings:defaultapps", "Login items (startup apps)|settings:loginitems",
+        "Personalization|ms-settings:personalization", "Wallpaper (background)|settings:wallpaper",
         "Colors, accent color and dark mode|ms-settings:personalization-colors", "Themes|ms-settings:themes",
-        "Lock screen|ms-settings:lockscreen", "Fonts|ms-settings:fonts", "Mouse|ms-settings:mousetouchpad",
-        "Touchpad|ms-settings:devices-touchpad", "Keyboard and typing|ms-settings:typing", "Printers & scanners|ms-settings:printers",
-        "Accounts|ms-settings:accounts", "Sign-in options and password|ms-settings:signinoptions", "Date & time|ms-settings:dateandtime",
-        "Language & region|ms-settings:regionlanguage", "Privacy & security|ms-settings:privacy", "Camera privacy|ms-settings:privacy-webcam",
-        "Microphone privacy|ms-settings:privacy-microphone", "Location|ms-settings:privacy-location", "Windows Update|ms-settings:windowsupdate",
-        "Windows Security (antivirus)|windowsdefender:", "Accessibility|ms-settings:easeofaccess", "Text size|ms-settings:easeofaccess-display",
-        "About this PC|ms-settings:about", "Family and parental controls|ms-settings:family-group", "Clipboard history|ms-settings:clipboard",
+        "Lock screen and screen saver|settings:lockscreen", "Fonts|ms-settings:fonts", "Mouse|settings:mouse",
+        "Touchpad|ms-settings:devices-touchpad", "Keyboard|settings:keyboard", "Printers & scanners|ms-settings:printers",
+        "Users & accounts|settings:users", "Sign-in options and password|ms-settings:signinoptions", "Date & time|settings:datetime",
+        "Language & region|settings:language", "Privacy & security|settings:privacy", "Camera privacy|settings:privacy",
+        "Microphone privacy|settings:privacy", "Location|settings:privacy", "Windows Update|ms-settings:windowsupdate",
+        "Windows Security (antivirus)|windowsdefender:", "Accessibility|settings:accessibility", "Text size|ms-settings:easeofaccess-display",
+        "About this PC|settings:about", "Family and parental controls|ms-settings:family-group", "Clipboard history|ms-settings:clipboard",
         "Multitasking and snap|ms-settings:multitasking", "Backup|ms-settings:backup", "Recovery and reset|ms-settings:recovery",
         "Task Manager|taskmgr.exe", "Control Panel|control.exe",
         "JanOS Settings|settings:general", "JanOS Software Update|settings:update", "Appearance, glass and accent color|settings:appearance",
@@ -1829,6 +1830,363 @@ class Notice : Form
     }
 }
 
+// Control Center: quick switches under the menu bar's switches icon. Wi-Fi, Bluetooth, Focus and Night Shift,
+// display brightness and volume, Lock Screen, Screenshot and Low Power. Slow readings (Wi-Fi, Bluetooth, brightness)
+// come from a background thread, so it opens at once.
+class ControlCenter : Form
+{
+    readonly float scale;
+    readonly Font font, bold, small;
+    readonly List<KeyValuePair<Rectangle, Action>> hits = new List<KeyValuePair<Rectangle, Action>>();
+    class Slide { public string Key; public Rectangle Track; public Action<int> Live; }
+    readonly List<Slide> slides = new List<Slide>();
+    readonly System.Windows.Forms.Timer again = new System.Windows.Forms.Timer { Interval = 2500 };
+    Slide drag;
+    int dragValue;
+    DateTime dragLast, hidden = DateTime.MinValue;
+    Point mouse = new Point(-1, -1), anchor;
+    Bitmap last;
+    int hover = -1;
+    // what is shown; read in the background
+    Wifi.Info wifi;
+    bool? bt;
+    bool btKnown, reading;
+    int bright = -2;
+    public Action<string> OpenSettings;
+    public static ControlCenter Current;
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+    int M { get { return S(24); } }     // the shadow around the panel
+    int W { get { return S(340); } }
+
+    public ControlCenter(float scale)
+    {
+        this.scale = scale;
+        Current = this;
+        Text = "JanOS Control Center";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        KeyPreview = true;
+        font = new Font("Segoe UI Semibold", S(13.5f), GraphicsUnit.Pixel);
+        bold = new Font("Segoe UI Semibold", S(14), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI", S(12), GraphicsUnit.Pixel);
+        Deactivate += (s, e) => { if (!Program.Hidden) { hidden = DateTime.Now; Hide(); } };
+        again.Tick += (s, e) => { if (Visible && drag == null) { Read(); } };
+        VisibleChanged += (s, e) => { if (Visible) { again.Start(); } else { again.Stop(); drag = null; } };
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80; return cp; } }   // layered, tool window
+    protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
+
+    // true for a moment after it closed by itself: the click on the menu bar that closed it should not open it again
+    public bool JustHidden { get { return (DateTime.Now - hidden).TotalMilliseconds < 350; } }
+
+    public void Open(Point topRight)
+    {
+        anchor = topRight;
+        Show();
+        Render();
+        if (!Program.Hidden) { Activate(); Native.SetForegroundWindow(Handle); }
+        Read();
+    }
+
+    public static bool Picture(string file)
+    {
+        var c = Current;
+        if (c == null || !c.Visible || c.last == null) { return false; }
+        c.last.Save(file, ImageFormat.Png);
+        return true;
+    }
+
+    void Ui(Action a) { try { if (IsHandleCreated && !IsDisposed) { BeginInvoke(a); } } catch (Exception) { } }
+
+    void Read()
+    {
+        if (reading) { return; }
+        reading = true;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Wifi.Info w = null;
+            bool? b = null;
+            int br = -1;
+            try { w = Wifi.Read(false); } catch (Exception ex) { Log.Write("control center, Wi-Fi: " + ex.Message); }
+            try { b = Bluetooth.On(); } catch (Exception ex) { Log.Write("control center, Bluetooth: " + ex.Message); }
+            try { br = bright == -2 || drag == null ? Screens.Brightness() : bright; } catch (Exception ex) { Log.Write("control center, brightness: " + ex.Message); }
+            Ui(() =>
+            {
+                wifi = w;
+                bt = b;
+                btKnown = true;
+                if (drag == null || drag.Key != "bright") { bright = br; }
+                reading = false;
+                if (Visible) { Render(); }
+            });
+        });
+    }
+
+    // runs a switch in the background, then reads everything again
+    void Flip(Func<bool> job, string what)
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            bool ok = false;
+            try { ok = job(); } catch (Exception ex) { Log.Write("control center, " + what + ": " + ex.Message); }
+            if (!ok) { Log.Write("control center: " + what + " did not change"); }
+            Ui(() => { reading = false; Read(); });
+        });
+    }
+
+    void Go(string page) { Hide(); if (OpenSettings != null) { OpenSettings(page); } }
+
+    void Hot(Rectangle r, Action a) { hits.Add(new KeyValuePair<Rectangle, Action>(r, a)); }
+
+    public void Render()
+    {
+        if (!IsHandleCreated) { return; }
+        bool dark = Theme.Dark;
+        Color panel = dark ? Color.FromArgb(250, 38, 38, 42) : Color.FromArgb(250, 234, 234, 238);
+        Color tile = dark ? Color.FromArgb(255, 58, 58, 63) : Color.FromArgb(255, 252, 252, 253);
+        Color ink = dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30);
+        Color dim = dark ? Color.FromArgb(160, 160, 166) : Color.FromArgb(112, 112, 118);
+        Color off = dark ? Color.FromArgb(88, 88, 94) : Color.FromArgb(222, 222, 226);
+        hits.Clear();
+        slides.Clear();
+        int pad = S(12), gap = S(10), inner = W - pad * 2, half = (inner - gap) / 2;
+        int vol = Sound.Volume(true);
+        bool muted = vol >= 0 && Sound.Muted(true);
+        bool hasBright = bright >= 0;
+        int h = pad + S(140) + gap + (hasBright ? S(64) + gap : 0) + (vol >= 0 ? S(64) + gap : 0) + S(78) + gap + S(34) + pad;
+        var bmp = new Bitmap(W + M * 2, h + M * 2, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            var box = new RectangleF(M, M, W, h);
+            for (int i = M; i > 0; i -= 2)   // the shadow
+            {
+                using (var sp = Theme.Round(new RectangleF(box.X - i + S(2), box.Y - i + S(8), box.Width + i * 2 - S(4), box.Height + i * 2 - S(8)), S(22) + i))
+                using (var sb = new SolidBrush(Color.FromArgb(dark ? 8 : 5, 0, 0, 0))) { g.FillPath(sb, sp); }
+            }
+            using (var path = Theme.Round(box, S(22)))
+            using (var b = new SolidBrush(panel))
+            using (var p = new Pen(dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(36, 0, 0, 0)))
+            {
+                g.FillPath(b, path);
+                g.DrawPath(p, path);
+            }
+            int x = M + pad, y = M + pad;
+            Action<Rectangle> card = r =>
+            {
+                using (var path = Theme.Round(r, S(16)))
+                using (var b = new SolidBrush(tile))
+                using (var p = new Pen(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0)))
+                {
+                    g.FillPath(b, path);
+                    g.DrawPath(p, path);
+                }
+            };
+
+            // Wi-Fi and Bluetooth
+            var conn = new Rectangle(x, y, half, S(140));
+            card(conn);
+            bool wifiOn = wifi != null && wifi.On;
+            string wifiSub = wifi == null ? "\u2026" : !wifi.Present ? "Not available" : wifi.HardwareOff ? "Off (Wi-Fi switch)" : !wifi.On ? "Off" : (string.IsNullOrEmpty(wifi.Name) ? "Not connected" : wifi.Name);
+            Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(16), conn.Width - S(16), S(44)), "\uE701", "Wi-Fi", wifiSub, wifiOn, ink, dim, off,
+                wifi != null && wifi.Present && !wifi.HardwareOff ? (Action)(() => { bool to = !wifiOn; wifi.On = to; Render(); Flip(() => Wifi.SetOn(to), "Wi-Fi"); }) : null,
+                () => Go("wifi"));
+            bool btOn = bt == true;
+            string btSub = !btKnown ? "\u2026" : bt == null ? "Not available" : (btOn ? "On" : "Off");
+            Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(80), conn.Width - S(16), S(44)), "\uE702", "Bluetooth", btSub, btOn, ink, dim, off,
+                bt != null ? (Action)(() => { bool to = !btOn; bt = to; Render(); Flip(() => Bluetooth.SetOn(to), "Bluetooth"); }) : null,
+                () => Go("bluetooth"));
+
+            // Focus and Night Shift
+            var focus = new Rectangle(conn.Right + gap, y, half, (S(140) - gap) / 2);
+            card(focus);
+            bool focusOn = Notify.FocusOn;
+            Switch(g, new Rectangle(focus.X + S(10), focus.Y + (focus.Height - S(44)) / 2, focus.Width - S(16), S(44)), "\uE708", "Focus",
+                focusOn ? Prefs.Get("focus_mode", "Do Not Disturb") : "Off", focusOn, ink, dim, off,
+                () => { if (Notify.FocusOn) { Notify.EndFocus(); } else { Notify.StartFocus(null); } Render(); }, () => Go("focus"));
+            var night = new Rectangle(focus.X, focus.Bottom + gap, half, focus.Height);
+            card(night);
+            bool nightOn = Screens.NightShiftNow();
+            string ns = Prefs.Get("nightshift", "off").ToLowerInvariant();
+            Switch(g, new Rectangle(night.X + S(10), night.Y + (night.Height - S(44)) / 2, night.Width - S(16), S(44)), "\uE706", "Night Shift",
+                ns == "schedule" ? (nightOn ? "On until 7 AM" : "From 10 PM") : (nightOn ? "On" : "Off"), nightOn, ink, dim, off,
+                () => { Prefs.Set("nightshift", nightOn ? "off" : "on"); Screens.Follow(false); Render(); }, () => Go("displays"));
+            y = conn.Bottom + gap;
+
+            // brightness and volume
+            if (hasBright)
+            {
+                var r = new Rectangle(x, y, inner, S(64));
+                card(r);
+                Bar(g, r, "Display", "bright", drag != null && drag.Key == "bright" ? dragValue : bright, "\uE706", ink, dim, off, v => { bright = v; Screens.SetBrightnessSoon(v); }, null);
+                Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("displays"));
+                y = r.Bottom + gap;
+            }
+            if (vol >= 0)
+            {
+                var r = new Rectangle(x, y, inner, S(64));
+                card(r);
+                Bar(g, r, "Sound", "vol", drag != null && drag.Key == "vol" ? dragValue : (muted ? 0 : vol), muted ? "\uE74F" : "\uE767", ink, dim, off,
+                    v => { Sound.SetVolume(true, v); if (v > 0 && Sound.Muted(true)) { Sound.SetMuted(true, false); } },
+                    () => { Sound.SetMuted(true, !Sound.Muted(true)); Render(); });
+                Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("sound"));
+                y = r.Bottom + gap;
+            }
+
+            // Lock Screen, Screenshot, Low Power
+            int third = (inner - gap * 2) / 3;
+            bool low = Power.Mode() == Power.Efficiency;
+            string[] names = { "Lock Screen", "Screenshot", "Low Power" };
+            string[] glyphs = { "\uE72E", "\uE722", "\uE83F" };
+            Action[] acts = {
+                () => { Hide(); Native.LockWorkStation(); },
+                () => { Hide(); var t = new System.Windows.Forms.Timer { Interval = 250 }; t.Tick += (s, e) => { t.Stop(); t.Dispose(); Apps.Keys(0x5B, 0x10, 0x53); }; t.Start(); },
+                () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Render(); } };
+            for (int i = 0; i < 3; i++)
+            {
+                var r = new Rectangle(x + i * (third + gap), y, third, S(78));
+                card(r);
+                bool lit = i == 2 && low;
+                var c = new Rectangle(r.X + (r.Width - S(34)) / 2, r.Y + S(10), S(34), S(34));
+                Circle(g, c, glyphs[i], lit, ink, off, r.Contains(mouse));
+                Label(g, names[i], small, ink, new Rectangle(r.X + S(2), c.Bottom + S(4), r.Width - S(4), S(22)), true);
+                Hot(r, acts[i]);
+            }
+            y += S(78) + gap;
+
+            // JanOS Settings
+            var foot = new Rectangle(x, y, inner, S(34));
+            if (foot.Contains(mouse)) { using (var path = Theme.Round(foot, S(10))) using (var b = new SolidBrush(Color.FromArgb(dark ? 22 : 14, dark ? 255 : 0, dark ? 255 : 0, dark ? 255 : 0))) { g.FillPath(b, path); } }
+            Label(g, "JanOS Settings\u2026", font, ink, new Rectangle(foot.X + S(10), foot.Y, foot.Width - S(20), foot.Height), false);
+            Hot(foot, () => Go("general"));
+        }
+        var screen = Screen.FromPoint(anchor).WorkingArea;
+        int left = anchor.X - W - M, top = anchor.Y - M;
+        if (!Program.Hidden) { left = Math.Max(screen.Left - M + S(4), Math.Min(left, screen.Right - W - M - S(6))); }
+        Layered.Apply(this, bmp, new Point(left, top));
+        if (last != null) { last.Dispose(); }
+        last = bmp;
+    }
+
+    // a round switch, its name and what it is now: the circle turns it on or off, the name opens its settings
+    void Switch(Graphics g, Rectangle r, string glyph, string name, string sub, bool on, Color ink, Color dim, Color off, Action flip, Action open)
+    {
+        var c = new Rectangle(r.X, r.Y + (r.Height - S(34)) / 2, S(34), S(34));
+        Circle(g, c, glyph, on, ink, off, flip != null && Rectangle.Inflate(c, S(4), S(4)).Contains(mouse));
+        Label(g, name, bold, ink, new Rectangle(c.Right + S(9), r.Y + S(3), r.Right - c.Right - S(9), S(20)), false);
+        Label(g, sub, small, dim, new Rectangle(c.Right + S(9), r.Y + S(22), r.Right - c.Right - S(9), S(18)), false);
+        if (flip != null) { Hot(Rectangle.Inflate(c, S(4), S(4)), flip); }
+        Hot(new Rectangle(c.Right + S(4), r.Y, r.Right - c.Right - S(4), r.Height), open);
+    }
+
+    void Circle(Graphics g, Rectangle c, string glyph, bool on, Color ink, Color off, bool hot)
+    {
+        Color fill = on ? Theme.Accent : off;
+        if (hot) { fill = Glyphs.Lighter(fill, 0.08f); }
+        using (var b = new SolidBrush(fill)) { g.FillEllipse(b, c); }
+        using (var f = new Font(Glyphs.IconFont, S(15), GraphicsUnit.Pixel))
+        using (var b = new SolidBrush(on ? Color.White : ink))
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            g.DrawString(glyph, f, b, new RectangleF(c.X, c.Y + S(1), c.Width, c.Height), fmt);
+        }
+    }
+
+    // a titled slider; the icon at its left may do something (mute)
+    void Bar(Graphics g, Rectangle r, string name, string key, int value, string glyph, Color ink, Color dim, Color off, Action<int> live, Action iconClick)
+    {
+        Label(g, name, bold, ink, new Rectangle(r.X + S(14), r.Y + S(6), r.Width - S(28), S(22)), false);
+        var icon = new Rectangle(r.X + S(10), r.Y + S(30), S(26), S(26));
+        using (var f = new Font(Glyphs.IconFont, S(14), GraphicsUnit.Pixel))
+        using (var b = new SolidBrush(dim))
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            g.DrawString(glyph, f, b, icon, fmt);
+        }
+        if (iconClick != null) { Hot(icon, iconClick); }
+        var track = new Rectangle(icon.Right + S(8), icon.Y, r.Right - icon.Right - S(22), S(26));
+        float frac = Math.Max(0, Math.Min(1, value / 100f));
+        float cy = track.Y + track.Height / 2f;
+        using (var path = Theme.Round(new RectangleF(track.X, cy - S(4), track.Width, S(8)), S(4))) using (var b = new SolidBrush(off)) { g.FillPath(b, path); }
+        float kx = track.X + S(9) + (track.Width - S(18)) * frac;
+        using (var path = Theme.Round(new RectangleF(track.X, cy - S(4), Math.Max(S(8), kx - track.X), S(8)), S(4))) using (var b = new SolidBrush(Theme.Accent)) { g.FillPath(b, path); }
+        var knob = new RectangleF(kx - S(9), cy - S(9), S(18), S(18));
+        using (var sb = new SolidBrush(Color.FromArgb(60, 0, 0, 0))) { g.FillEllipse(sb, knob.X, knob.Y + S(1), knob.Width, knob.Height); }
+        g.FillEllipse(Brushes.White, knob);
+        slides.Add(new Slide { Key = key, Track = track, Live = live });
+    }
+
+    void Label(Graphics g, string t, Font f, Color c, Rectangle r, bool center)
+    {
+        using (var b = new SolidBrush(c))
+        using (var fmt = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center, Alignment = center ? StringAlignment.Center : StringAlignment.Near })
+        {
+            g.DrawString(t ?? "", f, b, r, fmt);
+        }
+    }
+
+    int ValueAt(Slide s, int px) { return Math.Max(0, Math.Min(100, (int)Math.Round((px - s.Track.X - S(9)) * 100.0 / Math.Max(1, s.Track.Width - S(18))))); }
+
+    void Live(bool force)
+    {
+        if (drag == null || (!force && (DateTime.Now - dragLast).TotalMilliseconds < 40)) { return; }
+        dragLast = DateTime.Now;
+        try { drag.Live(dragValue); } catch (Exception ex) { Log.Write("control center slider: " + ex.Message); }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) { return; }
+        foreach (var s in slides)
+        {
+            if (Rectangle.Inflate(s.Track, S(4), S(6)).Contains(e.Location))
+            {
+                drag = s;
+                dragValue = ValueAt(s, e.X);
+                Capture = true;
+                Live(true);
+                Render();
+                return;
+            }
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        mouse = e.Location;
+        if (drag != null) { dragValue = ValueAt(drag, e.X); Live(false); Render(); return; }
+        int h = -1;
+        for (int i = 0; i < hits.Count; i++) { if (hits[i].Key.Contains(e.Location)) { h = i; break; } }
+        if (h != hover) { hover = h; Cursor = h >= 0 || slides.Any(s => s.Track.Contains(e.Location)) ? Cursors.Hand : Cursors.Default; Render(); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); mouse = new Point(-1, -1); hover = -1; if (Visible) { Render(); } }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (drag != null) { Live(true); drag = null; Capture = false; Render(); return; }
+        if (e.Button != MouseButtons.Left) { return; }
+        foreach (var hit in hits.ToList())
+        {
+            if (hit.Key.Contains(e.Location))
+            {
+                try { hit.Value(); } catch (Exception ex) { Log.Write("control center: " + ex.Message); }
+                return;
+            }
+        }
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e) { base.OnKeyDown(e); if (e.KeyCode == Keys.Escape) { Hide(); } }
+}
+
 class MenuBar : Form
 {
     readonly bool preview;
@@ -1852,6 +2210,7 @@ class MenuBar : Form
     Color ink, paper;       // text on the bar, and the color of the J in the badge
     public DockBar DockWindow;
     readonly SearchBox search;
+    readonly ControlCenter control;
     readonly System.Windows.Forms.Timer second = new System.Windows.Forms.Timer { Interval = 1000 };
     DateTime timerEnd;
     TimeSpan timerLeft, timerLength;
@@ -1874,10 +2233,10 @@ class MenuBar : Form
         TopMost = true;
         DoubleBuffered = true;
         var s = Screen.PrimaryScreen.Bounds;
-        Bounds = new Rectangle(s.Left, preview ? s.Top + s.Height / 4 : s.Top, s.Width, barHeight);
+        Bounds = new Rectangle(Program.Hidden ? -32000 : s.Left, preview ? s.Top + s.Height / 4 : s.Top, s.Width, barHeight);
         LoadBack();
         BuildLogoMenu();
-        minute.Tick += (o, e) => { NextMinute(); Invalidate(); };
+        minute.Tick += (o, e) => { NextMinute(); if (!preview) { Screens.Follow(false); Notify.Follow(); } Invalidate(); };
         NextMinute();
         minute.Start();
         foregroundProc = OnForeground;
@@ -1889,6 +2248,8 @@ class MenuBar : Form
         search = new SearchBox(scale);
         search.StartTimer = StartTimer;
         search.OpenSettings = page => SettingsWindow.Show(page, scale);
+        control = new ControlCenter(scale);
+        control.OpenSettings = page => SettingsWindow.Show(page, scale);
         second.Tick += (o, e) => TimerTick();
         NowPlaying.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Net.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
@@ -1944,7 +2305,15 @@ class MenuBar : Form
         LoadBack();
         Invalidate();
         if (DockWindow != null) { DockWindow.LoadEnds(); DockWindow.Render(); }
-        if (!preview) { SearchKey(); }
+        if (!preview) { SearchKey(); Screens.Follow(false); Notify.Follow(); }
+    }
+
+    // Control Center opens under the switches icon, its right edge lined up with the icon's
+    public void ToggleControl()
+    {
+        if (control.Visible) { control.Hide(); return; }
+        if (control.JustHidden) { return; }
+        control.Open(new Point(Left + controlRect.Right + S(6), Bottom + S(6)));
     }
 
     public void ToggleSearch() { if (search.Visible) { search.Hide(); } else { search.Open(""); } }
@@ -1996,6 +2365,7 @@ class MenuBar : Form
 
     void OnPreferences(object s, UserPreferenceChangedEventArgs e)
     {
+        if (e.Category == UserPreferenceCategory.Locale) { Program.LocaleChanged(); return; }
         if (e.Category != UserPreferenceCategory.General && e.Category != UserPreferenceCategory.Color && e.Category != UserPreferenceCategory.VisualStyle && e.Category != UserPreferenceCategory.Desktop) { return; }
         Theme.Load();
         LoadBack();
@@ -2006,13 +2376,14 @@ class MenuBar : Form
     void OnDisplay(object s, EventArgs e)
     {
         var b = Screen.PrimaryScreen.Bounds;
-        if (appBar != null) { appBar.Place(); Bounds = appBar.Rect; } else { Bounds = new Rectangle(b.Left, b.Top + b.Height / 4, b.Width, barHeight); }
+        if (appBar != null) { appBar.Place(); Bounds = appBar.Rect; } else { Bounds = new Rectangle(Program.Hidden ? -32000 : b.Left, b.Top + b.Height / 4, b.Width, barHeight); }
         LoadBack();
         if (DockWindow != null) { DockWindow.Reserve(); DockWindow.Render(); }
+        if (!preview) { Screens.Follow(true); }   // Windows resets the screens' colors when they change
         Invalidate();
     }
 
-    void OnPower(object s, PowerModeChangedEventArgs e) { if (e.Mode == PowerModes.Resume) { NextMinute(); } Invalidate(); }
+    void OnPower(object s, PowerModeChangedEventArgs e) { if (e.Mode == PowerModes.Resume) { NextMinute(); if (!preview) { Screens.Follow(true); Notify.Follow(); } } Invalidate(); }
 
     void OnForeground(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time)
     {
@@ -2032,7 +2403,7 @@ class MenuBar : Form
     void BuildLogoMenu()
     {
         logoMenu = Menus.New();
-        Menus.Add(logoMenu, "About This PC", () => Apps.Open("ms-settings:about"));
+        Menus.Add(logoMenu, "About This PC", () => SettingsWindow.Show("about", scale));
         Menus.Line(logoMenu);
         Menus.Add(logoMenu, "JanOS Settings\u2026", () => SettingsWindow.Show("general", scale));
         Menus.Add(logoMenu, "Windows Settings\u2026", () => Apps.Open("ms-settings:"));
@@ -2175,12 +2546,12 @@ class MenuBar : Form
         if (logoRect.Contains(e.Location)) { ShowMenu(logoMenu, logoRect); }
         else if (appRect.Contains(e.Location)) { ShowMenu(AppMenu(), appRect); }
         else if (clockRect.Contains(e.Location)) { Apps.Open("ms-actioncenter:"); }
-        else if (batteryRect.Contains(e.Location)) { Apps.Open("ms-settings:batterysaver"); }
+        else if (batteryRect.Contains(e.Location)) { SettingsWindow.Show("battery", scale); }
         else if (searchRect.Contains(e.Location)) { ToggleSearch(); }
         else if (mediaRect.Contains(e.Location)) { ShowMenu(MediaMenu(), mediaRect); }
         else if (timerRect.Contains(e.Location)) { ShowMenu(TimerMenu(), timerRect); }
         else if (netRect.Contains(e.Location)) { Apps.Open("ms-availablenetworks:"); }
-        else if (controlRect.Contains(e.Location)) { Apps.Keys(0x5B, 0x41); }
+        else if (controlRect.Contains(e.Location)) { ToggleControl(); }
         else
         {
             foreach (var t in menuRects) { if (t.Value.Contains(e.Location)) { ShowMenu(TitleMenu(t.Key), t.Value); break; } }
@@ -2799,6 +3170,1523 @@ class DockBar : Form
 // JanOS Settings: one window for JanOS's own choices, laid out like a modern settings app (a sidebar of colored tiles,
 // pages of rounded cards). Items for Windows' own settings open the right page of Windows Settings.
 // It runs janos commands hidden (no console window) for the choices the janos command owns (appearance, accent color).
+// ---------------------------------------------------------------- the PC's own settings
+// For JanOS Settings and Control Center: each class reads and changes one kind of Windows setting with Windows' own
+// functions, as a normal user, and says when it could not. None of them opens Windows Settings.
+
+static class WinRT
+{
+#if !NOMEDIA
+    public static T Wait<T>(Windows.Foundation.IAsyncOperation<T> op, int ms = 8000)
+    {
+        var done = new ManualResetEvent(false);
+        op.Completed = (o, s) => done.Set();
+        if (!done.WaitOne(ms)) { throw new TimeoutException("Windows did not answer"); }
+        return op.GetResults();
+    }
+#endif
+}
+
+static class Reg
+{
+    public static object Get(string key, string name, object fallback)
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(key)) { return k == null ? fallback : k.GetValue(name, fallback); } }
+        catch (Exception) { return fallback; }
+    }
+    public static int GetInt(string key, string name, int fallback)
+    {
+        try { return Convert.ToInt32(Get(key, name, fallback), CultureInfo.InvariantCulture); } catch (Exception) { return fallback; }
+    }
+    public static void Set(string key, string name, object value, RegistryValueKind kind)
+    {
+        using (var k = Registry.CurrentUser.CreateSubKey(key)) { k.SetValue(name, value, kind); }
+    }
+    public static object Machine(string key, string name, object fallback)
+    {
+        try { using (var k = Registry.LocalMachine.OpenSubKey(key)) { return k == null ? fallback : k.GetValue(name, fallback); } }
+        catch (Exception) { return fallback; }
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, string l, uint flags, uint timeout, out IntPtr result);
+    // tells every window that a setting changed (what Windows Settings does after it writes one)
+    public static void Announce(string area)
+    {
+        IntPtr r;
+        SendMessageTimeout(new IntPtr(0xFFFF), 0x1A, IntPtr.Zero, area, 2, 1000, out r);
+    }
+}
+
+// Wi-Fi through Windows' Native Wifi functions (wlanapi.dll): the radio, the networks around, joining and forgetting.
+static class Wifi
+{
+    [DllImport("wlanapi.dll")] static extern int WlanOpenHandle(uint ver, IntPtr res, out uint negotiated, out IntPtr h);
+    [DllImport("wlanapi.dll")] static extern int WlanCloseHandle(IntPtr h, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern int WlanEnumInterfaces(IntPtr h, IntPtr res, out IntPtr list);
+    [DllImport("wlanapi.dll")] static extern int WlanGetAvailableNetworkList(IntPtr h, ref Guid iface, uint flags, IntPtr res, out IntPtr list);
+    [DllImport("wlanapi.dll")] static extern int WlanGetProfileList(IntPtr h, ref Guid iface, IntPtr res, out IntPtr list);
+    [DllImport("wlanapi.dll")] static extern int WlanScan(IntPtr h, ref Guid iface, IntPtr ssid, IntPtr ie, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern int WlanDisconnect(IntPtr h, ref Guid iface, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern int WlanConnect(IntPtr h, ref Guid iface, ref ConnParams p, IntPtr res);
+    [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)] static extern int WlanSetProfile(IntPtr h, ref Guid iface, uint flags, string xml, string security, bool overwrite, IntPtr res, out uint reason);
+    [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)] static extern int WlanDeleteProfile(IntPtr h, ref Guid iface, string name, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern int WlanQueryInterface(IntPtr h, ref Guid iface, int opcode, IntPtr res, out int size, out IntPtr data, IntPtr type);
+    [DllImport("wlanapi.dll")] static extern int WlanSetInterface(IntPtr h, ref Guid iface, int opcode, int size, IntPtr data, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr p);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ConnParams { public int Mode; [MarshalAs(UnmanagedType.LPWStr)] public string Profile; public IntPtr Ssid; public IntPtr Bssids; public int BssType; public int Flags; }
+
+    public class Network
+    {
+        public string Ssid, Profile;
+        public byte[] Raw;
+        public int Signal, Auth, Cipher;
+        public bool Secure, Connected, Saved;
+        public bool Enterprise { get { return Auth == 3 || Auth == 6 || Auth == 8 || Auth == 11; } }
+    }
+    public class Info
+    {
+        public bool Present, On, HardwareOff;
+        public string Name;
+        public int Signal, Speed;     // the joined network: signal 0-100, speed in Mbit/s
+        public List<Network> Networks = new List<Network>();
+        public List<string> Known = new List<string>();
+    }
+
+    static IntPtr Open()
+    {
+        uint n; IntPtr h;
+        try { return WlanOpenHandle(2, IntPtr.Zero, out n, out h) == 0 ? h : IntPtr.Zero; }
+        catch (Exception) { return IntPtr.Zero; }   // no Wi-Fi service (a desktop PC with a cable only)
+    }
+
+    static Guid First(IntPtr h)
+    {
+        IntPtr p;
+        if (WlanEnumInterfaces(h, IntPtr.Zero, out p) != 0) { return Guid.Empty; }
+        try
+        {
+            if (Marshal.ReadInt32(p) < 1) { return Guid.Empty; }
+            var b = new byte[16];
+            Marshal.Copy(new IntPtr(p.ToInt64() + 8), b, 0, 16);
+            return new Guid(b);
+        }
+        finally { WlanFreeMemory(p); }
+    }
+
+    static string Text(byte[] b)
+    {
+        try { return new UTF8Encoding(false, true).GetString(b); } catch (Exception) { return Encoding.GetEncoding(28591).GetString(b); }
+    }
+
+    static void Radio(IntPtr h, Guid id, out int sw, out int hw, out int phys)
+    {
+        sw = 0; hw = 0; phys = 0;
+        int size; IntPtr data;
+        if (WlanQueryInterface(h, ref id, 4, IntPtr.Zero, out size, out data, IntPtr.Zero) != 0) { return; }
+        try
+        {
+            phys = Math.Min(64, Marshal.ReadInt32(data));
+            sw = 2; hw = 2;
+            for (int i = 0; i < phys; i++)
+            {
+                if (Marshal.ReadInt32(data, 8 + i * 12) == 1) { sw = 1; }
+                if (Marshal.ReadInt32(data, 12 + i * 12) == 1) { hw = 1; }
+            }
+        }
+        finally { WlanFreeMemory(data); }
+    }
+
+    // the joined network's name, signal and speed, or null
+    static string Joined(IntPtr h, Guid id, out int signal, out int speed)
+    {
+        signal = 0; speed = 0;
+        int size; IntPtr data;
+        if (WlanQueryInterface(h, ref id, 7, IntPtr.Zero, out size, out data, IntPtr.Zero) != 0) { return null; }
+        try
+        {
+            if (Marshal.ReadInt32(data) != 1) { return null; }
+            int len = Math.Min(32, Marshal.ReadInt32(data, 520));
+            var b = new byte[Math.Max(0, len)];
+            Marshal.Copy(new IntPtr(data.ToInt64() + 524), b, 0, b.Length);
+            signal = Marshal.ReadInt32(data, 576);
+            speed = Marshal.ReadInt32(data, 580) / 1000;
+            return Text(b);
+        }
+        finally { WlanFreeMemory(data); }
+    }
+
+    public static Info Read(bool scan)
+    {
+        var info = new Info();
+        IntPtr h = Open();
+        if (h == IntPtr.Zero) { return info; }
+        try
+        {
+            Guid id = First(h);
+            if (id == Guid.Empty) { return info; }
+            info.Present = true;
+            int sw, hw, phys;
+            Radio(h, id, out sw, out hw, out phys);
+            info.On = sw == 1 && hw == 1;
+            info.HardwareOff = hw == 2;
+            IntPtr pl;
+            if (WlanGetProfileList(h, ref id, IntPtr.Zero, out pl) == 0)
+            {
+                try
+                {
+                    int n = Marshal.ReadInt32(pl);
+                    for (int i = 0; i < n; i++) { info.Known.Add(Marshal.PtrToStringUni(new IntPtr(pl.ToInt64() + 8 + i * 516L))); }
+                }
+                finally { WlanFreeMemory(pl); }
+            }
+            if (!info.On) { return info; }
+            info.Name = Joined(h, id, out info.Signal, out info.Speed);
+            if (scan) { WlanScan(h, ref id, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); Thread.Sleep(3000); }
+            IntPtr nets;
+            if (WlanGetAvailableNetworkList(h, ref id, 0, IntPtr.Zero, out nets) != 0) { return info; }
+            try
+            {
+                int n = Marshal.ReadInt32(nets);
+                var all = new Dictionary<string, Network>();
+                for (int i = 0; i < n; i++)
+                {
+                    long q = nets.ToInt64() + 8 + i * 628L;
+                    int len = Math.Min(32, Marshal.ReadInt32(new IntPtr(q + 512)));
+                    if (len <= 0) { continue; }   // a hidden network
+                    var raw = new byte[len];
+                    Marshal.Copy(new IntPtr(q + 516), raw, 0, len);
+                    int flags = Marshal.ReadInt32(new IntPtr(q + 620));
+                    var net = new Network
+                    {
+                        Ssid = Text(raw), Raw = raw, Profile = Marshal.PtrToStringUni(new IntPtr(q)),
+                        Signal = Marshal.ReadInt32(new IntPtr(q + 604)), Secure = Marshal.ReadInt32(new IntPtr(q + 608)) != 0,
+                        Auth = Marshal.ReadInt32(new IntPtr(q + 612)), Cipher = Marshal.ReadInt32(new IntPtr(q + 616)),
+                        Connected = (flags & 1) != 0, Saved = (flags & 2) != 0
+                    };
+                    Network had;
+                    // the same network can come twice: with its saved profile and without
+                    if (!all.TryGetValue(net.Ssid, out had)) { all[net.Ssid] = net; }
+                    else if (net.Connected || (net.Saved && !had.Connected)) { net.Signal = Math.Max(net.Signal, had.Signal); all[net.Ssid] = net; }
+                    else { had.Signal = Math.Max(net.Signal, had.Signal); }
+                }
+                info.Networks = all.Values.OrderByDescending(x => x.Connected).ThenByDescending(x => x.Saved).ThenByDescending(x => x.Signal).ToList();
+            }
+            finally { WlanFreeMemory(nets); }
+        }
+        catch (Exception ex) { Log.Write("wi-fi: " + ex.Message); }
+        finally { WlanCloseHandle(h, IntPtr.Zero); }
+        return info;
+    }
+
+    public static bool SetOn(bool on)
+    {
+        IntPtr h = Open();
+        if (h == IntPtr.Zero) { return false; }
+        try
+        {
+            Guid id = First(h);
+            if (id == Guid.Empty) { return false; }
+            int sw, hw, phys;
+            Radio(h, id, out sw, out hw, out phys);
+            bool ok = false;
+            IntPtr one = Marshal.AllocHGlobal(12);
+            try
+            {
+                for (int i = 0; i < Math.Max(1, phys); i++)
+                {
+                    Marshal.WriteInt32(one, 0, i);
+                    Marshal.WriteInt32(one, 4, on ? 1 : 2);
+                    Marshal.WriteInt32(one, 8, on ? 1 : 2);
+                    int r = WlanSetInterface(h, ref id, 4, 12, one, IntPtr.Zero);
+                    if (r == 0) { ok = true; } else { Log.Write("wi-fi radio " + i + ": " + r); }
+                }
+            }
+            finally { Marshal.FreeHGlobal(one); }
+            return ok;
+        }
+        finally { WlanCloseHandle(h, IntPtr.Zero); }
+    }
+
+    static string ProfileXml(Network n, string key)
+    {
+        string auth, enc;
+        switch (n.Auth)
+        {
+            case 1: if (n.Secure) { return null; } auth = "open"; enc = "none"; break;   // WEP is too old to set up
+            case 4: auth = "WPAPSK"; enc = n.Cipher == 2 ? "TKIP" : "AES"; break;
+            case 7: auth = "WPA2PSK"; enc = n.Cipher == 2 ? "TKIP" : "AES"; break;
+            case 9: auth = "WPA3SAE"; enc = "AES"; break;
+            case 10: auth = "OWE"; enc = "AES"; break;
+            default: return null;
+        }
+        string name = System.Security.SecurityElement.Escape(n.Ssid);
+        string hex = BitConverter.ToString(n.Raw ?? Encoding.UTF8.GetBytes(n.Ssid)).Replace("-", "");
+        var sb = new StringBuilder();
+        sb.Append("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>").Append(name)
+          .Append("</name><SSIDConfig><SSID><hex>").Append(hex).Append("</hex><name>").Append(name)
+          .Append("</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>")
+          .Append(auth).Append("</authentication><encryption>").Append(enc).Append("</encryption><useOneX>false</useOneX></authEncryption>");
+        if (auth != "open" && auth != "OWE")
+        {
+            sb.Append("<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>")
+              .Append(System.Security.SecurityElement.Escape(key ?? "")).Append("</keyMaterial></sharedKey>");
+        }
+        sb.Append("</security></MSM></WLANProfile>");
+        return sb.ToString();
+    }
+
+    public static bool NeedsPassword(Network n) { return !n.Saved && n.Secure && n.Auth != 10; }
+
+    // joins a network and waits until Windows says it is on it; null when it worked, else why not
+    public static string Join(Network n, string key)
+    {
+        IntPtr h = Open();
+        if (h == IntPtr.Zero) { return "Wi-Fi is not available on this PC."; }
+        try
+        {
+            Guid id = First(h);
+            if (id == Guid.Empty) { return "Wi-Fi is not available on this PC."; }
+            string profile = n.Profile;
+            bool made = false;
+            if (!n.Saved || string.IsNullOrEmpty(profile))
+            {
+                string xml = ProfileXml(n, key);
+                if (xml == null) { return "\"" + n.Ssid + "\" needs a company sign-in or uses old WEP security, which JanOS cannot set up."; }
+                uint reason;
+                int r = WlanSetProfile(h, ref id, 0, xml, null, true, IntPtr.Zero, out reason);
+                if (r != 0) { return "Windows did not accept the network (" + r + ", " + reason + "). For a password, use 8 to 63 characters."; }
+                profile = n.Ssid;
+                made = true;
+            }
+            var p = new ConnParams { Mode = 0, Profile = profile, BssType = 1 };
+            int c = WlanConnect(h, ref id, ref p, IntPtr.Zero);
+            if (c == 0)
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    Thread.Sleep(500);
+                    int s, sp;
+                    if (Joined(h, id, out s, out sp) == n.Ssid) { return null; }
+                }
+            }
+            if (made) { WlanDeleteProfile(h, ref id, profile, IntPtr.Zero); }
+            return made && n.Secure ? "Could not join \"" + n.Ssid + "\". Check the password and try again." : "Could not join \"" + n.Ssid + "\".";
+        }
+        finally { WlanCloseHandle(h, IntPtr.Zero); }
+    }
+
+    public static void Disconnect()
+    {
+        IntPtr h = Open();
+        if (h == IntPtr.Zero) { return; }
+        try { Guid id = First(h); if (id != Guid.Empty) { WlanDisconnect(h, ref id, IntPtr.Zero); } }
+        finally { WlanCloseHandle(h, IntPtr.Zero); }
+    }
+
+    public static bool Forget(string profile)
+    {
+        IntPtr h = Open();
+        if (h == IntPtr.Zero) { return false; }
+        try { Guid id = First(h); return id != Guid.Empty && WlanDeleteProfile(h, ref id, profile, IntPtr.Zero) == 0; }
+        finally { WlanCloseHandle(h, IntPtr.Zero); }
+    }
+
+    public static string Security(Network n)
+    {
+        switch (n.Auth)
+        {
+            case 1: return n.Secure ? "WEP" : "Open";
+            case 4: return "WPA Personal";
+            case 7: return "WPA2 Personal";
+            case 9: return "WPA3 Personal";
+            case 10: return "Enhanced Open";
+            case 3: case 6: return "WPA2 Enterprise";
+            case 8: case 11: return "WPA3 Enterprise";
+            default: return "Secured";
+        }
+    }
+}
+
+// The Bluetooth radio and devices, through Windows' device functions (the same ones Windows' own settings use).
+static class Bluetooth
+{
+#pragma warning disable 649   // set only where Windows' device functions are built in
+    public class Device { public string Id, Name; public int Major; public bool Connected, Le; }
+#pragma warning restore 649
+
+#if !NOMEDIA
+    static Windows.Devices.Radios.Radio Radio()
+    {
+        foreach (var r in WinRT.Wait(Windows.Devices.Radios.Radio.GetRadiosAsync()))
+        {
+            if (r.Kind == Windows.Devices.Radios.RadioKind.Bluetooth) { return r; }
+        }
+        return null;
+    }
+
+    // null: this PC has no Bluetooth
+    public static bool? On()
+    {
+        try { var r = Radio(); return r == null ? (bool?)null : r.State == Windows.Devices.Radios.RadioState.On; }
+        catch (Exception ex) { Log.Write("bluetooth: " + ex.Message); return null; }
+    }
+
+    public static bool SetOn(bool on)
+    {
+        try
+        {
+            WinRT.Wait(Windows.Devices.Radios.Radio.RequestAccessAsync());
+            var r = Radio();
+            if (r == null) { return false; }
+            var st = WinRT.Wait(r.SetStateAsync(on ? Windows.Devices.Radios.RadioState.On : Windows.Devices.Radios.RadioState.Off));
+            if (st != Windows.Devices.Radios.RadioAccessStatus.Allowed) { Log.Write("bluetooth radio: " + st); }
+            return st == Windows.Devices.Radios.RadioAccessStatus.Allowed;
+        }
+        catch (Exception ex) { Log.Write("bluetooth: " + ex.Message); return false; }
+    }
+
+    static readonly string[] Props = { "System.Devices.Aep.IsConnected", "System.Devices.Aep.Bluetooth.Cod.Major", "System.Devices.Aep.CanPair" };
+
+    static Device Make(Windows.Devices.Enumeration.DeviceInformation d, bool le)
+    {
+        object v;
+        var dev = new Device { Id = d.Id, Name = d.Name, Le = le };
+        if (d.Properties.TryGetValue("System.Devices.Aep.IsConnected", out v) && v is bool) { dev.Connected = (bool)v; }
+        if (d.Properties.TryGetValue("System.Devices.Aep.Bluetooth.Cod.Major", out v) && v != null) { try { dev.Major = Convert.ToInt32(v, CultureInfo.InvariantCulture); } catch (Exception) { } }
+        return dev;
+    }
+
+    static string[] Selectors(bool paired)
+    {
+        return new[] {
+            Windows.Devices.Bluetooth.BluetoothDevice.GetDeviceSelectorFromPairingState(paired),
+            Windows.Devices.Bluetooth.BluetoothLEDevice.GetDeviceSelectorFromPairingState(paired) };
+    }
+
+    public static List<Device> Paired()
+    {
+        var byName = new Dictionary<string, Device>(StringComparer.OrdinalIgnoreCase);
+        var sel = Selectors(true);
+        for (int i = 0; i < sel.Length; i++)
+        {
+            try
+            {
+                foreach (var d in WinRT.Wait(Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(sel[i], Props, Windows.Devices.Enumeration.DeviceInformationKind.AssociationEndpoint)))
+                {
+                    if (string.IsNullOrEmpty(d.Name)) { continue; }
+                    var dev = Make(d, i == 1);
+                    Device had;
+                    // a device that does both kinds of Bluetooth shows once, connected if either is
+                    if (!byName.TryGetValue(dev.Name, out had) || (dev.Connected && !had.Connected)) { byName[dev.Name] = dev; }
+                }
+            }
+            catch (Exception ex) { Log.Write("bluetooth devices: " + ex.Message); }
+        }
+        return byName.Values.OrderByDescending(d => d.Connected).ThenBy(d => d.Name).ToList();
+    }
+
+    // devices around that can be paired, found for a few seconds
+    public static List<Device> Nearby(int seconds)
+    {
+        var found = new Dictionary<string, Device>(StringComparer.OrdinalIgnoreCase);
+        var watchers = new List<Windows.Devices.Enumeration.DeviceWatcher>();
+        var sel = Selectors(false);
+        for (int i = 0; i < sel.Length; i++)
+        {
+            bool le = i == 1;
+            var w = Windows.Devices.Enumeration.DeviceInformation.CreateWatcher(sel[i], Props, Windows.Devices.Enumeration.DeviceInformationKind.AssociationEndpoint);
+            w.Added += (s, d) =>
+            {
+                object canPair;
+                if (string.IsNullOrEmpty(d.Name) || (d.Properties.TryGetValue("System.Devices.Aep.CanPair", out canPair) && canPair is bool && !(bool)canPair)) { return; }
+                lock (found) { if (!found.ContainsKey(d.Name)) { found[d.Name] = Make(d, le); } }
+            };
+            w.Updated += (s, u) => { };
+            w.Removed += (s, u) => { };
+            watchers.Add(w);
+            w.Start();
+        }
+        Thread.Sleep(seconds * 1000);
+        foreach (var w in watchers) { try { w.Stop(); } catch (Exception) { } }
+        lock (found) { return found.Values.OrderBy(d => d.Name).ToList(); }
+    }
+
+    // ask(kind, pin): "match" or "show" with a PIN (true to go on), "enter" (returns the PIN typed, or null)
+    public static string Pair(Device dev, Func<string, string, string> ask)
+    {
+        try
+        {
+            var d = WinRT.Wait(Windows.Devices.Enumeration.DeviceInformation.CreateFromIdAsync(dev.Id));
+            var custom = d.Pairing.Custom;
+            custom.PairingRequested += (s, a) =>
+            {
+                var k = a.PairingKind;
+                if (k == Windows.Devices.Enumeration.DevicePairingKinds.ConfirmOnly) { a.Accept(); }
+                else if (k == Windows.Devices.Enumeration.DevicePairingKinds.DisplayPin) { a.Accept(); ask("show", a.Pin); }
+                else if (k == Windows.Devices.Enumeration.DevicePairingKinds.ConfirmPinMatch) { if (ask("match", a.Pin) != null) { a.Accept(); } }
+                else if (k == Windows.Devices.Enumeration.DevicePairingKinds.ProvidePin) { string pin = ask("enter", null); if (pin != null) { a.Accept(pin); } }
+            };
+            var kinds = Windows.Devices.Enumeration.DevicePairingKinds.ConfirmOnly | Windows.Devices.Enumeration.DevicePairingKinds.DisplayPin
+                | Windows.Devices.Enumeration.DevicePairingKinds.ConfirmPinMatch | Windows.Devices.Enumeration.DevicePairingKinds.ProvidePin;
+            var r = WinRT.Wait(custom.PairAsync(kinds), 60000);
+            if (r.Status == Windows.Devices.Enumeration.DevicePairingResultStatus.Paired || r.Status == Windows.Devices.Enumeration.DevicePairingResultStatus.AlreadyPaired) { return null; }
+            return "Could not connect to " + dev.Name + " (" + r.Status + "). Put it in pairing mode and try again.";
+        }
+        catch (Exception ex) { return "Could not connect to " + dev.Name + ": " + ex.Message; }
+    }
+
+    public static string Forget(Device dev)
+    {
+        try
+        {
+            var d = WinRT.Wait(Windows.Devices.Enumeration.DeviceInformation.CreateFromIdAsync(dev.Id));
+            var r = WinRT.Wait(d.Pairing.UnpairAsync(), 20000);
+            return r.Status == Windows.Devices.Enumeration.DeviceUnpairingResultStatus.Unpaired || r.Status == Windows.Devices.Enumeration.DeviceUnpairingResultStatus.AlreadyUnpaired
+                ? null : "Could not remove " + dev.Name + " (" + r.Status + ").";
+        }
+        catch (Exception ex) { return "Could not remove " + dev.Name + ": " + ex.Message; }
+    }
+#else
+    public static bool? On() { return null; }
+    public static bool SetOn(bool on) { return false; }
+    public static List<Device> Paired() { return new List<Device>(); }
+    public static List<Device> Nearby(int seconds) { return new List<Device>(); }
+    public static string Pair(Device dev, Func<string, string, string> ask) { return "Bluetooth needs a newer Windows 10."; }
+    public static string Forget(Device dev) { return "Bluetooth needs a newer Windows 10."; }
+#endif
+
+    public static string Glyph(Device d)
+    {
+        string n = (d.Name ?? "").ToLowerInvariant();
+        if (d.Major == 4 || n.Contains("bud") || n.Contains("head") || n.Contains("speaker") || n.Contains("audio") || n.Contains("sound") || n.Contains("pods")) { return "\uE7F6"; }
+        if (n.Contains("mouse")) { return "\uE962"; }
+        if (n.Contains("keyboard")) { return "\uE765"; }
+        if (d.Major == 2 || n.Contains("phone")) { return "\uE8EA"; }
+        if (n.Contains("controller") || n.Contains("gamepad") || n.Contains("xbox")) { return "\uE7FC"; }
+        return "\uE702";
+    }
+}
+
+// Sound through Windows' Core Audio: the volume and mute of the output and input, and which device plays.
+static class Sound
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class EnumeratorClass { }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IMMDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice device);
+    }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out int n);
+        [PreserveSig] int Item(int i, out IMMDevice d);
+    }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int n);
+        [PreserveSig] int GetAt(int i, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant v);
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PropertyKey { public Guid Fmt; public int Pid; }
+    [StructLayout(LayoutKind.Sequential)] struct PropVariant { public ushort Vt; public ushort R1, R2, R3; public IntPtr P, P2; }
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr n);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr n);
+        [PreserveSig] int GetChannelCount(out int n);
+        [PreserveSig] int SetMasterVolumeLevel(float db, ref Guid ctx);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float v, ref Guid ctx);
+        [PreserveSig] int GetMasterVolumeLevel(out float db);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float v);
+        [PreserveSig] int SetChannelVolumeLevel(int ch, float db, ref Guid ctx);
+        [PreserveSig] int SetChannelVolumeLevelScalar(int ch, float v, ref Guid ctx);
+        [PreserveSig] int GetChannelVolumeLevel(int ch, out float db);
+        [PreserveSig] int GetChannelVolumeLevelScalar(int ch, out float v);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid ctx);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClass { }
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        [PreserveSig] int GetMixFormat(IntPtr id, IntPtr f);
+        [PreserveSig] int GetDeviceFormat(IntPtr id, int def, IntPtr f);
+        [PreserveSig] int ResetDeviceFormat(IntPtr id);
+        [PreserveSig] int SetDeviceFormat(IntPtr id, IntPtr a, IntPtr b);
+        [PreserveSig] int GetProcessingPeriod(IntPtr id, int def, IntPtr a, IntPtr b);
+        [PreserveSig] int SetProcessingPeriod(IntPtr id, IntPtr a);
+        [PreserveSig] int GetShareMode(IntPtr id, IntPtr m);
+        [PreserveSig] int SetShareMode(IntPtr id, IntPtr m);
+        [PreserveSig] int GetPropertyValue(IntPtr id, IntPtr k, IntPtr v);
+        [PreserveSig] int SetPropertyValue(IntPtr id, IntPtr k, IntPtr v);
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    }
+
+    public class Device { public string Id, Name; public bool Default; }
+    static readonly Guid VolumeId = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+    static Guid none = Guid.Empty;
+
+    static IMMDeviceEnumerator Enumerator() { return (IMMDeviceEnumerator)new EnumeratorClass(); }
+
+    static string Name(IMMDevice d)
+    {
+        IPropertyStore store;
+        if (d.OpenPropertyStore(0, out store) != 0) { return null; }
+        try
+        {
+            var key = new PropertyKey { Fmt = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), Pid = 14 };
+            PropVariant v;
+            if (store.GetValue(ref key, out v) != 0) { return null; }
+            try { return v.Vt == 31 ? Marshal.PtrToStringUni(v.P) : null; } finally { PropVariantClear(ref v); }
+        }
+        finally { Marshal.ReleaseComObject(store); }
+    }
+
+    public static List<Device> Devices(bool output)
+    {
+        var list = new List<Device>();
+        IMMDeviceEnumerator en = null;
+        try
+        {
+            en = Enumerator();
+            string def = null;
+            IMMDevice d;
+            if (en.GetDefaultAudioEndpoint(output ? 0 : 1, 1, out d) == 0) { d.GetId(out def); Marshal.ReleaseComObject(d); }
+            IMMDeviceCollection all;
+            if (en.EnumAudioEndpoints(output ? 0 : 1, 1, out all) != 0) { return list; }
+            int n;
+            all.GetCount(out n);
+            for (int i = 0; i < n; i++)
+            {
+                if (all.Item(i, out d) != 0) { continue; }
+                string id;
+                d.GetId(out id);
+                list.Add(new Device { Id = id, Name = Name(d) ?? "Sound device", Default = id == def });
+                Marshal.ReleaseComObject(d);
+            }
+            Marshal.ReleaseComObject(all);
+        }
+        catch (Exception ex) { Log.Write("sound devices: " + ex.Message); }
+        finally { if (en != null) { Marshal.ReleaseComObject(en); } }
+        return list;
+    }
+
+    static T WithVolume<T>(bool output, Func<IAudioEndpointVolume, T> act, T fallback)
+    {
+        IMMDeviceEnumerator en = null;
+        IMMDevice d = null;
+        object o = null;
+        try
+        {
+            en = Enumerator();
+            if (en.GetDefaultAudioEndpoint(output ? 0 : 1, 1, out d) != 0) { return fallback; }
+            Guid iid = VolumeId;
+            if (d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) { return fallback; }
+            return act((IAudioEndpointVolume)o);
+        }
+        catch (Exception ex) { Log.Write("volume: " + ex.Message); return fallback; }
+        finally
+        {
+            if (o != null) { Marshal.ReleaseComObject(o); }
+            if (d != null) { Marshal.ReleaseComObject(d); }
+            if (en != null) { Marshal.ReleaseComObject(en); }
+        }
+    }
+
+    // 0-100, or -1 when there is no such device
+    public static int Volume(bool output) { return WithVolume(output, v => { float f; v.GetMasterVolumeLevelScalar(out f); return (int)Math.Round(f * 100); }, -1); }
+    public static bool SetVolume(bool output, int value)
+    {
+        return WithVolume(output, v => v.SetMasterVolumeLevelScalar(Math.Max(0, Math.Min(100, value)) / 100f, ref none) == 0 && (value == 0 || v.SetMute(false, ref none) == 0), false);
+    }
+    public static bool Muted(bool output) { return WithVolume(output, v => { bool m; v.GetMute(out m); return m; }, false); }
+    public static bool SetMuted(bool output, bool mute) { return WithVolume(output, v => v.SetMute(mute, ref none) == 0, false); }
+
+    public static bool SetDefault(string id)
+    {
+        try
+        {
+            var pc = (IPolicyConfig)new PolicyConfigClass();
+            bool ok = true;
+            for (int role = 0; role < 3; role++) { if (pc.SetDefaultEndpoint(id, role) != 0) { ok = false; } }
+            Marshal.ReleaseComObject(pc);
+            return ok;
+        }
+        catch (Exception ex) { Log.Write("sound device: " + ex.Message); return false; }
+    }
+}
+
+// Power: the active plan's display and sleep timers, the power mode, and when energy saver starts.
+static class Power
+{
+    [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr guid);
+    [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerWriteACValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerWriteDCValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerSetActiveScheme(IntPtr root, ref Guid scheme);
+    [DllImport("powrprof.dll")] static extern uint PowerGetActualOverlayScheme(out Guid mode);
+    [DllImport("powrprof.dll")] static extern uint PowerSetActiveOverlayScheme(ref Guid mode);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+
+    public static readonly Guid Video = new Guid("7516b95f-f776-4464-8c53-06167f40cc99"), VideoIdle = new Guid("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e");
+    public static readonly Guid SleepGroup = new Guid("238c9fa8-0aad-41ed-83f4-97be242c8f20"), SleepIdle = new Guid("29f6c1db-86da-48c5-9fdb-f2b67b1f44da");
+    public static readonly Guid SaverGroup = new Guid("de830923-a562-41af-a086-e3a2c6bad2da"), SaverAt = new Guid("e69653ca-cf7f-4f05-aa73-cb833fa90ad4");
+    public static readonly Guid NoGroup = new Guid("fea3413e-7e12-4911-9a77-6f82b2dd1b46"), LockOnWake = new Guid("0e796bdb-100d-47d6-a2d5-f7d2daa51f51");
+    public static readonly Guid Efficiency = new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a"), Balanced = Guid.Empty, Performance = new Guid("ded574b5-45a0-4f42-8737-46345c09c238");
+
+    static Guid Scheme()
+    {
+        IntPtr p;
+        if (PowerGetActiveScheme(IntPtr.Zero, out p) != 0) { return Guid.Empty; }
+        try { return (Guid)Marshal.PtrToStructure(p, typeof(Guid)); } finally { LocalFree(p); }
+    }
+
+    // a setting of the active plan (seconds for timers), or -1
+    public static int Read(Guid group, Guid setting, bool battery)
+    {
+        try
+        {
+            Guid s = Scheme(), g = group, k = setting;
+            uint v;
+            uint r = battery ? PowerReadDCValueIndex(IntPtr.Zero, ref s, ref g, ref k, out v) : PowerReadACValueIndex(IntPtr.Zero, ref s, ref g, ref k, out v);
+            return r == 0 ? (int)v : -1;
+        }
+        catch (Exception) { return -1; }
+    }
+
+    public static bool Write(Guid group, Guid setting, bool battery, int value)
+    {
+        try
+        {
+            Guid s = Scheme(), g = group, k = setting;
+            uint r = battery ? PowerWriteDCValueIndex(IntPtr.Zero, ref s, ref g, ref k, (uint)value) : PowerWriteACValueIndex(IntPtr.Zero, ref s, ref g, ref k, (uint)value);
+            if (r == 0) { r = PowerSetActiveScheme(IntPtr.Zero, ref s); }   // makes it take effect now
+            if (r != 0) { Log.Write("power setting: " + r); }
+            return r == 0;
+        }
+        catch (Exception ex) { Log.Write("power setting: " + ex.Message); return false; }
+    }
+
+    // Windows' Balanced plan: the only one where the power mode does anything
+    public static readonly Guid BalancedPlan = new Guid("381b4222-f694-41f0-9685-ff5bb260df2e");
+    public static bool OnBalancedPlan { get { return Scheme() == BalancedPlan; } }
+
+    public static Guid Mode()
+    {
+        try { Guid m; return PowerGetActualOverlayScheme(out m) == 0 ? m : Balanced; } catch (Exception) { return Balanced; }
+    }
+
+    public static bool SetMode(Guid mode)
+    {
+        try { return PowerSetActiveOverlayScheme(ref mode) == 0; } catch (Exception) { return false; }
+    }
+
+    public static bool HasBattery { get { return (SystemInformation.PowerStatus.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0; } }
+
+    public static string TimeLeft()
+    {
+        int s = SystemInformation.PowerStatus.BatteryLifeRemaining;
+        if (s <= 0) { return null; }
+        var t = TimeSpan.FromSeconds(s);
+        return (int)t.TotalHours + ":" + t.Minutes.ToString("00", CultureInfo.InvariantCulture);
+    }
+}
+
+// The screens: brightness (the built-in screen through WMI, others through DDC/CI), resolutions, and Night Shift,
+// which warms the colors at night with the screens' color ramps (JanOS's own, like Windows' night light).
+static class Screens
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DEVMODE
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public short dmLogPixels;
+        public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+        public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PHYSICAL_MONITOR { public IntPtr Handle; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE dm);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr param);
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateDC(string driver, string device, string output, IntPtr init);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool SetDeviceGammaRamp(IntPtr dc, ushort[] ramp);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point p, int flags);
+    [DllImport("dxva2.dll")] static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr mon, out int n);
+    [DllImport("dxva2.dll")] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr mon, int n, [Out] PHYSICAL_MONITOR[] list);
+    [DllImport("dxva2.dll")] static extern bool DestroyPhysicalMonitors(int n, PHYSICAL_MONITOR[] list);
+    [DllImport("dxva2.dll")] static extern bool GetMonitorBrightness(IntPtr h, out int min, out int cur, out int max);
+    [DllImport("dxva2.dll")] static extern bool SetMonitorBrightness(IntPtr h, int value);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr mon, int type, out uint x, out uint y);
+
+    // ---- brightness of the main screen, 0-100, or -1 when Windows cannot change it
+    public static int Brightness()
+    {
+        try
+        {
+            using (var s = new System.Management.ManagementObjectSearcher(@"root\wmi", "SELECT CurrentBrightness FROM WmiMonitorBrightness"))
+            {
+                foreach (System.Management.ManagementObject o in s.Get()) { return Convert.ToInt32(o["CurrentBrightness"], CultureInfo.InvariantCulture); }
+            }
+        }
+        catch (Exception) { }
+        int value = -1;
+        External(h => { int min, cur, max; if (GetMonitorBrightness(h, out min, out cur, out max) && max > min) { value = (cur - min) * 100 / (max - min); } });
+        return value;
+    }
+
+    public static bool SetBrightness(int value)
+    {
+        value = Math.Max(0, Math.Min(100, value));
+        try
+        {
+            using (var s = new System.Management.ManagementObjectSearcher(@"root\wmi", "SELECT * FROM WmiMonitorBrightnessMethods"))
+            {
+                bool any = false;
+                foreach (System.Management.ManagementObject o in s.Get()) { o.InvokeMethod("WmiSetBrightness", new object[] { (uint)1, (byte)value }); any = true; }
+                if (any) { return true; }
+            }
+        }
+        catch (Exception) { }
+        bool ok = false;
+        External(h => { int min, cur, max; if (GetMonitorBrightness(h, out min, out cur, out max) && max > min) { ok = SetMonitorBrightness(h, min + (max - min) * value / 100) || ok; } });
+        return ok;
+    }
+
+    static void External(Action<IntPtr> act)
+    {
+        try
+        {
+            IntPtr mon = MonitorFromPoint(Point.Empty, 1);
+            int n;
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(mon, out n) || n < 1) { return; }
+            var list = new PHYSICAL_MONITOR[n];
+            if (!GetPhysicalMonitorsFromHMONITOR(mon, n, list)) { return; }
+            try { foreach (var m in list) { act(m.Handle); } } finally { DestroyPhysicalMonitors(n, list); }
+        }
+        catch (Exception) { }
+    }
+
+    // ---- resolutions
+    public static DEVMODE Current(string device)
+    {
+        var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) };
+        EnumDisplaySettings(device, -1, ref dm);
+        return dm;
+    }
+
+    public static List<DEVMODE> Modes(string device)
+    {
+        var list = new List<DEVMODE>();
+        var cur = Current(device);
+        for (int i = 0; ; i++)
+        {
+            var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) };
+            if (!EnumDisplaySettings(device, i, ref dm)) { break; }
+            if (dm.dmBitsPerPel != 32 || dm.dmPelsWidth < 800 || dm.dmPelsHeight < 600 || dm.dmDisplayOrientation != cur.dmDisplayOrientation) { continue; }
+            list.Add(dm);
+        }
+        return list;
+    }
+
+    // DISP_CHANGE: 0 done, 1 needs a restart, below 0 refused
+    public static int Apply(string device, DEVMODE dm)
+    {
+        dm.dmFields = 0x80000 | 0x100000 | 0x400000;   // width, height, frequency
+        return ChangeDisplaySettingsEx(device, ref dm, IntPtr.Zero, 1, IntPtr.Zero);
+    }
+
+    public static int ScalePercent(Screen s)
+    {
+        try
+        {
+            IntPtr mon = MonitorFromPoint(new Point(s.Bounds.Left + 1, s.Bounds.Top + 1), 2);
+            uint x, y;
+            if (GetDpiForMonitor(mon, 0, out x, out y) == 0) { return (int)Math.Round(x * 100 / 96.0); }
+        }
+        catch (Exception) { }
+        return 100;
+    }
+
+    // ---- Night Shift (nightshift=off|on|schedule, nightshift_warmth=0-100, nightshift_from=22:00, nightshift_to=07:00)
+    static int applied = -1;
+
+    public static bool NightShiftNow()
+    {
+        string m = Prefs.Get("nightshift", "off").ToLowerInvariant();
+        if (m == "on") { return true; }
+        if (m != "schedule") { return false; }
+        TimeSpan from = Clock(Prefs.Get("nightshift_from", "22:00"), 22), to = Clock(Prefs.Get("nightshift_to", "07:00"), 7), now = DateTime.Now.TimeOfDay;
+        return from <= to ? now >= from && now < to : now >= from || now < to;
+    }
+
+    static TimeSpan Clock(string t, int hour)
+    {
+        TimeSpan v;
+        return TimeSpan.TryParse(t, CultureInfo.InvariantCulture, out v) ? v : TimeSpan.FromHours(hour);
+    }
+
+    // sets the color ramps when they should change; force after a screen change or waking up (Windows resets them).
+    // Until Night Shift is used, the ramps are never touched (another app may set them).
+    public static void Follow(bool force)
+    {
+        int warmth = NightShiftNow() ? Prefs.GetInt("nightshift_warmth", 50, 0, 100) : 0;
+        if (warmth == 0 && applied <= 0) { applied = 0; return; }
+        if (warmth == applied && !force) { return; }
+        if (Warm(warmth)) { applied = warmth; }
+    }
+
+    // when JanOS Desktop quits: normal colors again
+    public static void Reset() { if (applied > 0) { Warm(0); applied = 0; } }
+
+    // brightness from a slider: only the newest value is sent, in the background (WMI takes a moment)
+    static int wanted = -1;
+    static bool sending;
+    static readonly object gate = new object();
+    public static void SetBrightnessSoon(int value)
+    {
+        lock (gate) { wanted = value; if (sending) { return; } sending = true; }
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            while (true)
+            {
+                int v;
+                lock (gate) { v = wanted; wanted = -1; if (v < 0) { sending = false; return; } }
+                SetBrightness(v);
+            }
+        });
+    }
+
+    public static bool Warm(int warmth)
+    {
+        double g = 1 - 0.16 * warmth / 100.0, b = 1 - 0.40 * warmth / 100.0;
+        var ramp = new ushort[768];
+        for (int i = 0; i < 256; i++)
+        {
+            ramp[i] = (ushort)(i * 257);
+            ramp[256 + i] = (ushort)(i * 257 * g);
+            ramp[512 + i] = (ushort)(i * 257 * b);
+        }
+        bool ok = true;
+        foreach (var s in Screen.AllScreens)
+        {
+            IntPtr dc = CreateDC(s.DeviceName, null, null, IntPtr.Zero);
+            if (dc == IntPtr.Zero) { ok = false; continue; }
+            try { if (!SetDeviceGammaRamp(dc, ramp)) { ok = false; } } finally { DeleteDC(dc); }
+        }
+        if (!ok) { Log.Write("night shift: a screen did not take the warmer colors"); }
+        return ok;
+    }
+}
+
+// The desktop picture and color.
+static class Backdrop
+{
+    [DllImport("user32.dll")] static extern bool SetSysColors(int n, int[] which, int[] colors);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SystemParametersInfo(uint action, uint size, string value, uint winIni);
+
+    public static string Current()
+    {
+        var sb = new StringBuilder(1024);
+        Native.SystemParametersInfo(0x73, (uint)sb.Capacity, sb, 0);
+        return sb.ToString();
+    }
+
+    // style: 10 fill, 6 fit, 2 stretch, 0 center, 22 span
+    public static bool Set(string file, string style)
+    {
+        Reg.Set(@"Control Panel\Desktop", "WallpaperStyle", style, RegistryValueKind.String);
+        Reg.Set(@"Control Panel\Desktop", "TileWallpaper", "0", RegistryValueKind.String);
+        return SystemParametersInfo(0x14, 0, file, 3);
+    }
+
+    public static bool SetColor(Color c)
+    {
+        Reg.Set(@"Control Panel\Colors", "Background", c.R + " " + c.G + " " + c.B, RegistryValueKind.String);
+        bool ok = SetSysColors(1, new[] { 1 }, new[] { c.R | (c.G << 8) | (c.B << 16) });
+        return SystemParametersInfo(0x14, 0, "", 3) && ok;
+    }
+
+    public static string Style() { return Convert.ToString(Reg.Get(@"Control Panel\Desktop", "WallpaperStyle", "10"), CultureInfo.InvariantCulture); }
+
+    // pictures to choose from: Windows' own wallpapers, then the user's Pictures folder (newest first)
+    public static List<string> Pictures()
+    {
+        var list = new List<string>();
+        string[] kinds = { ".jpg", ".jpeg", ".png", ".bmp" };
+        try
+        {
+            string web = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Web\Wallpaper");
+            if (Directory.Exists(web)) { list.AddRange(Directory.GetFiles(web, "*.*", SearchOption.AllDirectories).Where(f => kinds.Contains(Path.GetExtension(f).ToLowerInvariant())).OrderBy(f => f)); }
+        }
+        catch (Exception) { }
+        try
+        {
+            string pics = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+            var mine = new List<FileInfo>();
+            foreach (string d in new[] { pics, Path.Combine(pics, "Wallpapers") })
+            {
+                if (Directory.Exists(d)) { mine.AddRange(new DirectoryInfo(d).GetFiles().Where(f => kinds.Contains(f.Extension.ToLowerInvariant()) && f.Length > 60000)); }
+            }
+            list.AddRange(mine.OrderByDescending(f => f.LastWriteTime).Take(24).Select(f => f.FullName));
+        }
+        catch (Exception) { }
+        return list;
+    }
+
+    static readonly Dictionary<string, Bitmap> thumbs = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+
+    // a small picture of a file, made once in the background
+    [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItemImageFactory { [PreserveSig] int GetImage(Native.SIZE size, int flags, out IntPtr bitmap); }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string path, IntPtr bind, [MarshalAs(UnmanagedType.LPStruct)] Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory item);
+
+    // the picture itself, or Windows' own thumbnail of it for formats .NET cannot read (AVIF, HEIC, WebP)
+    static Image Open(string file)
+    {
+        try { return Image.FromStream(new MemoryStream(File.ReadAllBytes(file)), false, false); }
+        catch (Exception) { }
+        IntPtr h = IntPtr.Zero;
+        try
+        {
+            IShellItemImageFactory f;
+            SHCreateItemFromParsingName(file, IntPtr.Zero, typeof(IShellItemImageFactory).GUID, out f);
+            if (f.GetImage(new Native.SIZE { cx = 480, cy = 300 }, 0, out h) != 0 || h == IntPtr.Zero) { return null; }
+            return Image.FromHbitmap(h);
+        }
+        catch (Exception ex) { Log.Write("wallpaper picture: " + ex.Message); return null; }
+        finally { if (h != IntPtr.Zero) { Native.DeleteObject(h); } }
+    }
+
+    public static Bitmap Thumb(string file, Action ready)
+    {
+        lock (thumbs)
+        {
+            Bitmap b;
+            if (thumbs.TryGetValue(file, out b)) { return b; }
+            thumbs[file] = null;
+        }
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Bitmap small = null;
+            try
+            {
+                using (var img = Open(file))
+                {
+                    if (img == null) { throw new IOException("no picture"); }
+                    int w = 240, h = 150;
+                    small = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+                    using (var g = Graphics.FromImage(small))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                        float f = Math.Max(w / (float)img.Width, h / (float)img.Height);
+                        g.DrawImage(img, (w - img.Width * f) / 2, (h - img.Height * f) / 2, img.Width * f, img.Height * f);
+                    }
+                }
+            }
+            catch (Exception) { }
+            lock (thumbs) { thumbs[file] = small; }
+            if (small != null && ready != null) { ready(); }
+        });
+        return null;
+    }
+}
+
+// Notifications and Focus: Windows' own switches for banners, their sound, the lock screen, and each app.
+static class Notify
+{
+    const string Push = @"Software\Microsoft\Windows\CurrentVersion\PushNotifications";
+    public const string Apps = @"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+
+    public static bool Allowed { get { return Reg.GetInt(Push, "ToastEnabled", 1) != 0; } }
+    public static void Allow(bool on) { Reg.Set(Push, "ToastEnabled", on ? 1 : 0, RegistryValueKind.DWord); Reg.Announce("Notifications"); }
+
+    public static bool Global(string name) { return Reg.GetInt(Apps, name, 1) != 0; }
+    public static void SetGlobal(string name, bool on) { Reg.Set(Apps, name, on ? 1 : 0, RegistryValueKind.DWord); }
+
+    public class App { public string Id, Name; public bool On; }
+
+    // the apps that have shown notifications, with names from the Start menu's list
+    public static List<App> List()
+    {
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var a in AppIndex.Apps)
+        {
+            string id = a.Value.Substring(a.Value.IndexOf('\\') + 1);
+            if (!names.ContainsKey(id)) { names[id] = a.Key; }
+        }
+        var list = new List<App>();
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(Apps))
+            {
+                if (k == null) { return list; }
+                foreach (string id in k.GetSubKeyNames())
+                {
+                    string name;
+                    if (!names.TryGetValue(id, out name)) { continue; }
+                    list.Add(new App { Id = id, Name = name, On = Reg.GetInt(Apps + "\\" + id, "Enabled", 1) != 0 });
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("notifications: " + ex.Message); }
+        return list.OrderBy(a => a.Name).ToList();
+    }
+
+    public static void SetApp(string id, bool on) { Reg.Set(Apps + "\\" + id, "Enabled", on ? 1 : 0, RegistryValueKind.DWord); }
+
+    // ---- Focus: banners off until a time (focus=on, or focus=until <ISO time>); what was on before comes back
+    public static bool FocusOn { get { return Prefs.Get("focus", "off") != "off"; } }
+
+    public static DateTime FocusUntil()
+    {
+        string f = Prefs.Get("focus", "off");
+        DateTime t;
+        return f.StartsWith("until ") && DateTime.TryParse(f.Substring(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t) ? t : DateTime.MaxValue;
+    }
+
+    public static void StartFocus(TimeSpan? length)
+    {
+        if (!FocusOn) { Prefs.Set("focus_before", Allowed ? "1" : "0"); }
+        Prefs.Set("focus", length.HasValue ? "until " + (DateTime.Now + length.Value).ToString("o", CultureInfo.InvariantCulture) : "on");
+        Allow(false);
+    }
+
+    public static void EndFocus()
+    {
+        bool before = Prefs.Get("focus_before", "1") != "0";
+        Prefs.Set("focus", "off");
+        Allow(before);
+    }
+
+    // every minute: ends a Focus whose time is up, and starts or ends the Sleep schedule (10 PM to 7 AM)
+    public static void Follow()
+    {
+        if (FocusOn && DateTime.Now >= FocusUntil()) { EndFocus(); }
+        if (Prefs.Get("focus_sleep", "0") != "1") { return; }
+        var now = DateTime.Now;
+        bool night = now.Hour >= 22 || now.Hour < 7;
+        if (night && !FocusOn && Prefs.Get("focus_sleep_day", "") != now.AddHours(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
+        {
+            // once a night: turning it off by hand keeps it off until the next night
+            Prefs.Set("focus_sleep_day", now.AddHours(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            Prefs.Set("focus_mode", "Sleep");
+            var end = now.Hour >= 22 ? now.Date.AddDays(1).AddHours(7) : now.Date.AddHours(7);
+            StartFocus(end - now);
+        }
+    }
+}
+
+// Camera, microphone and location: Windows' per-account switches, and who used them last.
+static class Privacy
+{
+    const string Store = @"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\";
+
+    public static bool Allowed(string what) { return !"Deny".Equals(Convert.ToString(Reg.Get(Store + what, "Value", "Allow")), StringComparison.OrdinalIgnoreCase); }
+    public static bool DeviceOff(string what) { return "Deny".Equals(Convert.ToString(Reg.Machine(Store + what, "Value", "Allow")), StringComparison.OrdinalIgnoreCase); }
+    public static void Allow(string what, bool on) { Reg.Set(Store + what, "Value", on ? "Allow" : "Deny", RegistryValueKind.String); }
+
+    public class Use { public string Name; public DateTime When; public bool Now; }
+
+    public static List<Use> Recent(string what)
+    {
+        var list = new List<Use>();
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(Store + what))
+            {
+                if (k == null) { return list; }
+                foreach (string sub in k.GetSubKeyNames())
+                {
+                    if (sub == "NonPackaged")
+                    {
+                        using (var np = k.OpenSubKey(sub)) { if (np != null) { foreach (string exe in np.GetSubKeyNames()) { Add(list, np, exe, ExeName(exe.Replace('#', '\\'))); } } }
+                    }
+                    else { Add(list, k, sub, PackageName(sub)); }
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("privacy: " + ex.Message); }
+        return list.OrderByDescending(u => u.Now).ThenByDescending(u => u.When).Take(6).ToList();
+    }
+
+    static void Add(List<Use> list, RegistryKey parent, string sub, string name)
+    {
+        using (var k = parent.OpenSubKey(sub))
+        {
+            if (k == null) { return; }
+            long start = Convert.ToInt64(k.GetValue("LastUsedTimeStart", 0L)), stop = Convert.ToInt64(k.GetValue("LastUsedTimeStop", 0L));
+            if (start <= 0) { return; }
+            list.Add(new Use { Name = name, When = DateTime.FromFileTime(Math.Max(start, stop)), Now = stop == 0 || stop < start });
+        }
+    }
+
+    static string ExeName(string path)
+    {
+        try { if (File.Exists(path)) { string d = FileVersionInfo.GetVersionInfo(path).FileDescription; if (!string.IsNullOrEmpty(d)) { return d.Trim(); } } } catch (Exception) { }
+        return Path.GetFileNameWithoutExtension(path);
+    }
+
+    static string PackageName(string family)
+    {
+        foreach (var a in AppIndex.Apps) { if (a.Value.IndexOf("\\" + family + "!", StringComparison.OrdinalIgnoreCase) >= 0) { return a.Key; } }
+        string n = family.Split('_')[0];
+        n = n.Substring(n.LastIndexOf('.') + 1);
+        return Regex.Replace(n, "([a-z])([A-Z])", "$1 $2");
+    }
+
+    public static bool FirewallOn()
+    {
+        object v = Reg.Machine(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile", "EnableFirewall", 1);
+        object w = Reg.Machine(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile", "EnableFirewall", 1);
+        return Convert.ToInt32(v) != 0 && Convert.ToInt32(w) != 0;
+    }
+
+    // Microsoft Defender's own status (read only); null when Windows does not say
+    public static Dictionary<string, object> Defender()
+    {
+        try
+        {
+            using (var s = new System.Management.ManagementObjectSearcher(@"root\Microsoft\Windows\Defender", "SELECT * FROM MSFT_MpComputerStatus"))
+            {
+                foreach (System.Management.ManagementObject o in s.Get())
+                {
+                    var d = new Dictionary<string, object>();
+                    foreach (string p in new[] { "AntivirusEnabled", "RealTimeProtectionEnabled", "AntivirusSignatureLastUpdated", "AntivirusSignatureVersion", "QuickScanEndTime", "FullScanEndTime" })
+                    {
+                        try { d[p] = o[p]; } catch (Exception) { }
+                    }
+                    return d;
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("defender status: " + ex.Message); }
+        return null;
+    }
+}
+
+// Accessibility and the mouse, through Windows' SystemParametersInfo.
+static class Access
+{
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint size, ref int value, uint winIni);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint size, IntPtr value, uint winIni);
+    [StructLayout(LayoutKind.Sequential)] struct STICKYKEYS { public int Size, Flags; }
+    [StructLayout(LayoutKind.Sequential)] struct HIGHCONTRAST { public int Size, Flags; public IntPtr Scheme; }
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint size, ref STICKYKEYS value, uint winIni);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint size, ref HIGHCONTRAST value, uint winIni);
+
+    static bool GetBool(uint action) { int v = 0; SystemParametersInfo(action, 0, ref v, 0); return v != 0; }
+    static bool SetBool(uint action, bool on) { return SystemParametersInfo(action, 0, new IntPtr(on ? 1 : 0), 3); }
+
+    public static bool ReduceMotion { get { return !GetBool(0x1042); } }
+    public static bool SetReduceMotion(bool on) { return SetBool(0x1043, !on); }
+
+    public static bool PointerFinder { get { return GetBool(0x101C); } }
+    public static bool SetPointerFinder(bool on) { return SetBool(0x101D, on); }
+
+    public static int MouseSpeed { get { int v = 10; SystemParametersInfo(0x70, 0, ref v, 0); return v; } }   // 1-20
+    public static bool SetMouseSpeed(int v) { return SystemParametersInfo(0x71, 0, new IntPtr(Math.Max(1, Math.Min(20, v))), 3); }
+
+    public static int KeyRepeat { get { int v = 31; SystemParametersInfo(0x0A, 0, ref v, 0); return v; } }    // 0 slow - 31 fast
+    public static bool SetKeyRepeat(int v) { return SystemParametersInfo(0x0B, (uint)Math.Max(0, Math.Min(31, v)), IntPtr.Zero, 3); }
+    public static int KeyDelay { get { int v = 1; SystemParametersInfo(0x16, 0, ref v, 0); return v; } }       // 0 short - 3 long
+    public static bool SetKeyDelay(int v) { return SystemParametersInfo(0x17, (uint)Math.Max(0, Math.Min(3, v)), IntPtr.Zero, 3); }
+
+    public static bool StickyKeys
+    {
+        get { var s = new STICKYKEYS { Size = 8 }; SystemParametersInfo(0x3A, 8, ref s, 0); return (s.Flags & 1) != 0; }
+    }
+    public static bool SetStickyKeys(bool on)
+    {
+        var s = new STICKYKEYS { Size = 8 };
+        SystemParametersInfo(0x3A, 8, ref s, 0);
+        s.Flags = on ? s.Flags | 1 : s.Flags & ~1;
+        return SystemParametersInfo(0x3B, 8, ref s, 3);
+    }
+
+    public static bool HighContrast
+    {
+        get { var h = new HIGHCONTRAST { Size = Marshal.SizeOf(typeof(HIGHCONTRAST)) }; SystemParametersInfo(0x42, (uint)h.Size, ref h, 0); return (h.Flags & 1) != 0; }
+    }
+    public static bool SetHighContrast(bool on)
+    {
+        var h = new HIGHCONTRAST { Size = Marshal.SizeOf(typeof(HIGHCONTRAST)) };
+        SystemParametersInfo(0x42, (uint)h.Size, ref h, 0);
+        h.Flags = on ? h.Flags | 1 : h.Flags & ~1;
+        h.Scheme = IntPtr.Zero;
+        return SystemParametersInfo(0x43, (uint)h.Size, ref h, 3);
+    }
+
+    public static bool Running(string exe) { return Process.GetProcessesByName(exe).Length > 0; }
+
+    // ---- the screen saver (Lock Screen page)
+    public static bool ScreenSaverOn { get { return GetBool(0x10) && Convert.ToString(Reg.Get(@"Control Panel\Desktop", "SCRNSAVE.EXE", "")).Length > 0; } }
+    public static int ScreenSaverWait { get { int v = 0; SystemParametersInfo(0x0E, 0, ref v, 0); return v; } }
+    public static bool SetScreenSaver(int seconds)
+    {
+        if (seconds > 0 && Convert.ToString(Reg.Get(@"Control Panel\Desktop", "SCRNSAVE.EXE", "")).Length == 0)
+        {
+            // none chosen yet: Windows' blank one
+            Reg.Set(@"Control Panel\Desktop", "SCRNSAVE.EXE", Path.Combine(Environment.SystemDirectory, "scrnsave.scr"), RegistryValueKind.String);
+        }
+        if (seconds > 0 && !SystemParametersInfo(0x0F, (uint)seconds, IntPtr.Zero, 3)) { return false; }
+        return SystemParametersInfo(0x11, (uint)(seconds > 0 ? 1 : 0), IntPtr.Zero, 3);
+    }
+    public static bool ScreenSaverSecure { get { return GetBool(0x76); } }
+    public static bool SetScreenSaverSecure(bool on) { return SystemParametersInfo(0x77, (uint)(on ? 1 : 0), IntPtr.Zero, 3); }
+
+    // ---- the mouse
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+    [DllImport("user32.dll")] static extern bool SwapMouseButton(bool swap);
+    [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
+    [DllImport("user32.dll")] static extern bool SetDoubleClickTime(uint ms);
+    public static int ScrollLines { get { int v = 3; SystemParametersInfo(0x68, 0, ref v, 0); return v; } }
+    public static bool SetScrollLines(int n) { return SystemParametersInfo(0x69, (uint)n, IntPtr.Zero, 3); }
+    public static bool SwapButtons { get { return GetSystemMetrics(23) != 0; } }
+    public static bool SetSwapButtons(bool on)
+    {
+        SwapMouseButton(on);
+        return SystemParametersInfo(0x21, (uint)(on ? 1 : 0), IntPtr.Zero, 3);
+    }
+    public static int DoubleClick { get { return (int)GetDoubleClickTime(); } }
+    public static bool SetDoubleClick(int ms)
+    {
+        ms = Math.Max(200, Math.Min(900, ms));
+        Reg.Set(@"Control Panel\Mouse", "DoubleClickSpeed", ms.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String);
+        return SetDoubleClickTime((uint)ms);
+    }
+}
+
+// This PC, its account and what starts with it.
+static class ThisPC
+{
+    [StructLayout(LayoutKind.Sequential)] struct MEMORYSTATUSEX { public int Length, Load; public long Total, Free, PageTotal, PageFree, VirtualTotal, VirtualFree, Extended; }
+    [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
+    [DllImport("secur32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserNameEx(int format, StringBuilder name, ref int size);
+
+    const string Nt = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+    public static string WindowsName()
+    {
+        string name = Convert.ToString(Reg.Machine(Nt, "ProductName", "Windows"));
+        int build;
+        int.TryParse(Convert.ToString(Reg.Machine(Nt, "CurrentBuild", "0")), out build);
+        if (build >= 22000) { name = name.Replace("Windows 10", "Windows 11"); }   // Windows 11 still names itself 10 here
+        return name;
+    }
+
+    public static string Version()
+    {
+        string v = Convert.ToString(Reg.Machine(Nt, "DisplayVersion", Reg.Machine(Nt, "ReleaseId", "")));
+        return (v.Length > 0 ? "Version " + v + ", " : "") + "build " + Reg.Machine(Nt, "CurrentBuild", "?") + "." + Reg.Machine(Nt, "UBR", 0);
+    }
+
+    public static string Processor() { return Convert.ToString(Reg.Machine(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", "")).Trim(); }
+
+    public static string Model()
+    {
+        string maker = Convert.ToString(Reg.Machine(@"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer", "")).Trim();
+        string model = Convert.ToString(Reg.Machine(@"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName", "")).Trim();
+        return (maker.Length > 0 && !model.StartsWith(maker, StringComparison.OrdinalIgnoreCase) ? maker + " " : "") + model;
+    }
+
+    [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+    public static TimeSpan Uptime() { return TimeSpan.FromMilliseconds(GetTickCount64()); }
+
+    public static long Memory() { var m = new MEMORYSTATUSEX { Length = Marshal.SizeOf(typeof(MEMORYSTATUSEX)) }; return GlobalMemoryStatusEx(ref m) ? m.Total : 0; }
+    public static int MemoryLoad() { var m = new MEMORYSTATUSEX { Length = Marshal.SizeOf(typeof(MEMORYSTATUSEX)) }; return GlobalMemoryStatusEx(ref m) ? m.Load : 0; }
+
+    public static string Wmi(string cls, string prop)
+    {
+        try
+        {
+            using (var s = new System.Management.ManagementObjectSearcher("SELECT " + prop + " FROM " + cls))
+            {
+                var all = new List<string>();
+                foreach (System.Management.ManagementObject o in s.Get()) { string v = Convert.ToString(o[prop]).Trim(); if (v.Length > 0 && !all.Contains(v)) { all.Add(v); } }
+                return string.Join(", ", all.ToArray());
+            }
+        }
+        catch (Exception) { return ""; }
+    }
+
+    public static string Size(long bytes)
+    {
+        double v = bytes;
+        string[] u = { "bytes", "KB", "MB", "GB", "TB" };
+        int i = 0;
+        while (v >= 1000 && i < u.Length - 1) { v /= 1000; i++; }
+        return (i == 0 ? v.ToString("0", CultureInfo.CurrentCulture) : v.ToString(v < 10 ? "0.0" : "0", CultureInfo.CurrentCulture)) + " " + u[i];
+    }
+
+    // ---- the account
+    public static string FullName()
+    {
+        var sb = new StringBuilder(256);
+        int n = sb.Capacity;
+        try { if (GetUserNameEx(3, sb, ref n) && sb.Length > 0) { return sb.ToString(); } } catch (Exception) { }
+        return Environment.UserName;
+    }
+
+    public static bool IsAdmin()
+    {
+        try
+        {
+            var id = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var admins = new System.Security.Principal.SecurityIdentifier("S-1-5-32-544");
+            if (id.Groups != null && id.Groups.Contains(admins)) { return true; }
+            // with UAC the administrators group is in the token only for denying
+            return id.Claims.Any(c => c.Type == System.Security.Claims.ClaimTypes.DenyOnlySid && c.Value == "S-1-5-32-544");
+        }
+        catch (Exception) { return false; }
+    }
+
+    public static string Picture()
+    {
+        try
+        {
+            string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+            foreach (string size in new[] { "Image192", "Image240", "Image448", "Image96" })
+            {
+                string f = Convert.ToString(Reg.Machine(@"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\" + sid, size, ""));
+                if (f.Length > 0 && File.Exists(f)) { return f; }
+            }
+        }
+        catch (Exception) { }
+        return null;
+    }
+
+    static Bitmap picture;
+    static bool pictureRead;
+    public static Bitmap PictureImage()
+    {
+        if (!pictureRead)
+        {
+            pictureRead = true;
+            try { string f = Picture(); if (f != null) { using (var i = Image.FromStream(new MemoryStream(File.ReadAllBytes(f)))) { picture = new Bitmap(i); } } } catch (Exception) { }
+        }
+        return picture;
+    }
+
+    public static List<string> OtherUsers()
+    {
+        var list = new List<string>();
+        try
+        {
+            using (var s = new System.Management.ManagementObjectSearcher("SELECT Name, FullName FROM Win32_UserAccount WHERE LocalAccount=True AND Disabled=False"))
+            {
+                foreach (System.Management.ManagementObject o in s.Get())
+                {
+                    string n = Convert.ToString(o["Name"]);
+                    if (n.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase)) { continue; }
+                    string f = Convert.ToString(o["FullName"]);
+                    list.Add(f.Length > 0 ? f : n);
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("users: " + ex.Message); }
+        return list;
+    }
+
+    // ---- login items: the Run keys and the Startup folder, on or off the way Task Manager does it
+    public class Startup { public string Name, Command, Where; public bool On, Mine; }
+    const string Approved = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\";
+
+    public static List<Startup> LoginItems()
+    {
+        var list = new List<Startup>();
+        AddRun(list, Registry.CurrentUser, true);
+        AddRun(list, Registry.LocalMachine, false);
+        try
+        {
+            string folder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (Directory.Exists(folder))
+            {
+                foreach (string f in Directory.GetFiles(folder))
+                {
+                    string n = Path.GetFileName(f);
+                    if (n.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) { continue; }
+                    list.Add(new Startup { Name = Path.GetFileNameWithoutExtension(f), Command = f, Where = "StartupFolder|" + n, On = IsOn(Registry.CurrentUser, "StartupFolder", n), Mine = true });
+                }
+            }
+        }
+        catch (Exception) { }
+        return list.OrderBy(s => s.Name).ToList();
+    }
+
+    static void AddRun(List<Startup> list, RegistryKey root, bool mine)
+    {
+        try
+        {
+            using (var k = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+            {
+                if (k == null) { return; }
+                foreach (string n in k.GetValueNames())
+                {
+                    if (n.Length == 0) { continue; }
+                    list.Add(new Startup { Name = n, Command = Convert.ToString(k.GetValue(n)), Where = "Run|" + n, On = IsOn(root, "Run", n), Mine = mine });
+                }
+            }
+        }
+        catch (Exception) { }
+    }
+
+    static bool IsOn(RegistryKey root, string kind, string name)
+    {
+        try
+        {
+            using (var k = root.OpenSubKey(Approved + kind))
+            {
+                var b = k == null ? null : k.GetValue(name) as byte[];
+                return b == null || b.Length == 0 || (b[0] & 1) == 0;
+            }
+        }
+        catch (Exception) { return true; }
+    }
+
+    public static void SetLoginItem(Startup s, bool on)
+    {
+        var parts = s.Where.Split(new[] { '|' }, 2);
+        var b = new byte[12];
+        b[0] = (byte)(on ? 2 : 3);
+        if (!on) { BitConverter.GetBytes(DateTime.Now.ToFileTime()).CopyTo(b, 4); }
+        Reg.Set(Approved + parts[0], parts[1], b, RegistryValueKind.Binary);
+    }
+
+    // ---- date and time
+    public static bool Clock24 { get { return !Convert.ToString(Reg.Get(@"Control Panel\International", "sShortTime", "h:mm tt")).Contains("t"); } }
+    public static void SetClock24(bool on)
+    {
+        Reg.Set(@"Control Panel\International", "sShortTime", on ? "HH:mm" : "h:mm tt", RegistryValueKind.String);
+        Reg.Set(@"Control Panel\International", "sTimeFormat", on ? "HH:mm:ss" : "h:mm:ss tt", RegistryValueKind.String);
+        Reg.Announce("intl");
+    }
+
+    public static int FirstDay { get { return Reg.GetInt(@"Control Panel\International", "iFirstDayOfWeek", 6); } }   // 0 Monday ... 6 Sunday
+    public static void SetFirstDay(int d) { Reg.Set(@"Control Panel\International", "iFirstDayOfWeek", d.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String); Reg.Announce("intl"); }
+}
+
 class SettingsWindow : Form
 {
     static SettingsWindow current;
@@ -2808,6 +4696,14 @@ class SettingsWindow : Form
         var e = new MouseEventArgs(MouseButtons.Left, 1, p.X, p.Y, 0);
         current.OnMouseMove(e);
         current.OnMouseUp(e);
+    }
+
+    // a hidden preview's window is off the screen, where Windows never paints it: this paints it (pages start
+    // reading their data when they are drawn)
+    public static void PaintHidden()
+    {
+        if (current == null || current.IsDisposed || !current.Visible) { return; }
+        using (var img = new Bitmap(current.ClientSize.Width, current.ClientSize.Height)) { current.DrawToBitmap(img, new Rectangle(Point.Empty, img.Size)); }
     }
 
     public static bool Picture(string file)
@@ -2828,9 +4724,12 @@ class SettingsWindow : Form
         current.Go(string.IsNullOrEmpty(page) ? "general" : page);
         if (!current.Visible) { current.Show(); }
         if (current.WindowState == FormWindowState.Minimized) { current.WindowState = FormWindowState.Normal; }
+        if (Program.Hidden) { return; }
         current.Activate();
         Native.SetForegroundWindow(current.Handle);
     }
+
+    protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
 
     class Item
     {
@@ -2844,27 +4743,34 @@ class SettingsWindow : Form
         Teal = Color.FromArgb(48, 176, 199), Orange = Color.FromArgb(255, 149, 0);
 
     static readonly Item[] Items = {
-        new Item { Title = "Wi-Fi", Glyph = "\uE701", Tile = Blue, Target = "ms-settings:network-wifi", Group = 0 },
-        new Item { Title = "Bluetooth", Glyph = "\uE702", Tile = Blue, Target = "ms-settings:bluetooth", Group = 0 },
-        new Item { Title = "Network", Glyph = "\uE774", Tile = Blue, Target = "ms-settings:network", Group = 0 },
-        new Item { Title = "Battery", Glyph = "\uE83F", Tile = Green, Target = "ms-settings:batterysaver", Group = 0 },
+        new Item { Title = "Wi-Fi", Glyph = "\uE701", Tile = Blue, Target = "page:wifi", Group = 0 },
+        new Item { Title = "Bluetooth", Glyph = "\uE702", Tile = Blue, Target = "page:bluetooth", Group = 0 },
+        new Item { Title = "Network", Glyph = "\uE774", Tile = Blue, Target = "page:network", Group = 0 },
+        new Item { Title = "Battery", Glyph = "\uE83F", Tile = Green, Target = "page:battery", Group = 0 },
         new Item { Title = "General", Glyph = "\uE713", Tile = Gray, Target = "page:general", Group = 1 },
-        new Item { Title = "Accessibility", Glyph = "\uE776", Tile = Blue, Target = "ms-settings:easeofaccess", Group = 1 },
+        new Item { Title = "Accessibility", Glyph = "\uE776", Tile = Blue, Target = "page:accessibility", Group = 1 },
         new Item { Title = "Appearance", Glyph = "\uE790", Tile = Black, Target = "page:appearance", Group = 1 },
         new Item { Title = "Desktop & Dock", Glyph = "\uE7F4", Tile = Black, Target = "page:dock", Group = 1 },
-        new Item { Title = "Displays", Glyph = "\uE7F8", Tile = Blue, Target = "ms-settings:display", Group = 1 },
+        new Item { Title = "Displays", Glyph = "\uE7F8", Tile = Blue, Target = "page:displays", Group = 1 },
         new Item { Title = "Menu Bar", Glyph = "\uE737", Tile = Gray, Target = "page:menubar", Group = 1 },
         new Item { Title = "Search or Ask", Glyph = "\uE721", Tile = Blue, Target = "page:search", Group = 1 },
-        new Item { Title = "Wallpaper", Glyph = "\uE91B", Tile = Teal, Target = "ms-settings:personalization-background", Group = 1 },
-        new Item { Title = "Notifications", Glyph = "\uEA8F", Tile = Red, Target = "ms-settings:notifications", Group = 2 },
-        new Item { Title = "Sound", Glyph = "\uE767", Tile = Pink, Target = "ms-settings:sound", Group = 2 },
-        new Item { Title = "Focus", Glyph = "\uE708", Tile = Indigo, Target = "ms-settings:focus", Group = 2 },
-        new Item { Title = "Privacy & Security", Glyph = "\uE72E", Tile = Blue, Target = "ms-settings:privacy", Group = 3 },
+        new Item { Title = "Wallpaper", Glyph = "\uE91B", Tile = Teal, Target = "page:wallpaper", Group = 1 },
+        new Item { Title = "Notifications", Glyph = "\uEA8F", Tile = Red, Target = "page:notifications", Group = 2 },
+        new Item { Title = "Sound", Glyph = "\uE767", Tile = Pink, Target = "page:sound", Group = 2 },
+        new Item { Title = "Focus", Glyph = "\uE708", Tile = Indigo, Target = "page:focus", Group = 2 },
+        new Item { Title = "Lock Screen", Glyph = "\uE72E", Tile = Black, Target = "page:lockscreen", Group = 3 },
+        new Item { Title = "Privacy & Security", Glyph = "\uE72E", Tile = Blue, Target = "page:privacy", Group = 3 },
         new Item { Title = "JanOS Protect", Glyph = "\uEA18", Tile = Green, Target = "page:protect", Group = 3 },
-        new Item { Title = "Sign-in & Passwords", Glyph = "\uE8D7", Tile = Gray, Target = "ms-settings:signinoptions", Group = 3 },
-        new Item { Title = "Users & Accounts", Glyph = "\uE77B", Tile = Gray, Target = "ms-settings:accounts", Group = 3 },
-        new Item { Title = "Software Update", Glyph = "\uE895", Tile = Gray, Target = "page:update", Group = 4 },
+        new Item { Title = "Users & Accounts", Glyph = "\uE77B", Tile = Gray, Target = "page:users", Group = 3 },
+        new Item { Title = "Keyboard", Glyph = "\uE765", Tile = Gray, Target = "page:keyboard", Group = 4 },
+        new Item { Title = "Mouse", Glyph = "\uE962", Tile = Gray, Target = "page:mouse", Group = 4 },
+        new Item { Title = "Software Update", Glyph = "\uE895", Tile = Gray, Target = "page:update", Group = 5 },
     };
+
+    // pages under General, with their titles
+    static readonly string[][] SubPages = {
+        new[] { "about", "About" }, new[] { "storage", "Storage" }, new[] { "datetime", "Date & Time" },
+        new[] { "language", "Language & Region" }, new[] { "loginitems", "Login Items" } };
 
     static readonly string[][] AskPlaces = {
         new[] { "Bing", SearchBox.AskDefault }, new[] { "Google", "https://www.google.com/search?q={q}" },
@@ -2923,11 +4829,26 @@ class SettingsWindow : Form
         var area = Screen.PrimaryScreen.WorkingArea;
         Size = new Size(Math.Min(S(980), area.Width - S(40)), Math.Min(S(700), area.Height - S(40)));
         Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+        if (Program.Hidden) { Location = new Point(-32000, -32000); ShowInTaskbar = false; }
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
         find.Changed += () => { sideScroll = 0; Invalidate(); };
         glass = Prefs.GetInt("glass", 45, 0, 100);
         Prefs.Changed += OnPrefs;
-        FormClosed += (s, e) => Prefs.Changed -= OnPrefs;
+        FormClosed += (s, e) => { Prefs.Changed -= OnPrefs; refresh.Stop(); };
+        // what changes by itself (networks, devices, battery, volume) is read again every 5 s while the window shows
+        refresh.Tick += (s, e) =>
+        {
+            if (!Visible || WindowState == FormWindowState.Minimized || sliding != null || working != null) { return; }
+            switch (page)
+            {
+                case "wifi": Forget("wifi"); break;
+                case "bluetooth": Forget("bt", "bt-mine"); break;
+                case "network": Forget("net"); break;
+                case "privacy": Forget("priv-location", "priv-webcam", "priv-microphone"); break;
+                case "battery": case "sound": case "displays": case "focus": case "datetime": Invalidate(); break;
+            }
+        };
+        VisibleChanged += (s, e) => { if (Visible) { refresh.Start(); } else { refresh.Stop(); } };
     }
 
     void OnPrefs() { if (!dragGlass) { glass = Prefs.GetInt("glass", 45, 0, 100); } Invalidate(); }
@@ -2964,6 +4885,8 @@ class SettingsWindow : Form
         ahead.Clear();
         page = to;
         pageScroll = 0;
+        // a page shown again reads its data again
+        lock (cache) { foreach (string k in cache.Keys.Where(k => k != "pics" && k != "gpu" && k != "serial").ToList()) { cache.Remove(k); } }
         Invalidate();
     }
 
@@ -2999,6 +4922,7 @@ class SettingsWindow : Form
         base.OnMouseMove(e);
         mouse = e.Location;
         if (dragGlass) { glass = GlassAt(e.X); Invalidate(); return; }
+        if (sliding != null) { slideValue = SlideAt(sliding, e.X); SlideLive(false); Invalidate(); return; }
         int h = -1;
         for (int i = 0; i < clicks.Count; i++) { if (clicks[i].Key.Contains(e.Location)) { h = i; break; } }
         if (h != hover) { hover = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
@@ -3009,12 +4933,35 @@ class SettingsWindow : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button == MouseButtons.Left && glassTrack.Contains(e.Location)) { dragGlass = true; glass = GlassAt(e.X); Capture = true; Invalidate(); }
+        if (e.Button == MouseButtons.Left && glassTrack.Contains(e.Location)) { dragGlass = true; glass = GlassAt(e.X); Capture = true; Invalidate(); return; }
+        if (e.Button != MouseButtons.Left) { return; }
+        foreach (var s in slides)
+        {
+            if (Rectangle.Inflate(s.Track, S(10), S(8)).Contains(e.Location))
+            {
+                sliding = s;
+                slideValue = SlideAt(s, e.X);
+                Capture = true;
+                SlideLive(true);
+                Invalidate();
+                return;
+            }
+        }
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (sliding != null)
+        {
+            var s = sliding;
+            SlideLive(true);
+            sliding = null;
+            Capture = false;
+            try { if (s.Done != null) { s.Done(slideValue); } } catch (Exception ex) { Log.Write("settings slider: " + ex.Message); }
+            Invalidate();
+            return;
+        }
         if (dragGlass)
         {
             dragGlass = false;
@@ -3046,7 +4993,7 @@ class SettingsWindow : Form
     int GlassAt(int x) { return Math.Max(0, Math.Min(100, (int)Math.Round((x - glassTrack.X) * 100.0 / Math.Max(1, glassTrack.Width)))); }
 
     void Hot(Rectangle r, Action a) { clicks.Add(new KeyValuePair<Rectangle, Action>(r, a)); }
-    bool Over(Rectangle r) { return r.Contains(mouse) && !dragGlass; }
+    bool Over(Rectangle r) { return r.Contains(mouse) && !dragGlass && sliding == null; }
 
     IEnumerable<Item> ShownItems()
     {
@@ -3062,6 +5009,7 @@ class SettingsWindow : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         clicks.Clear();
+        slides.Clear();
         glassTrack = Rectangle.Empty;
         DrawPage(g);
         DrawSidebar(g);
@@ -3114,16 +5062,12 @@ class SettingsWindow : Form
         // the account
         string name = Environment.UserName;
         var av = new Rectangle(S(26), y, S(46), S(46));
-        using (var b = new LinearGradientBrush(av, Color.FromArgb(120, 170, 255), Color.FromArgb(40, 100, 220), LinearGradientMode.ForwardDiagonal)) { g.FillEllipse(b, av); }
-        using (var f = new Font("Segoe UI Semibold", S(20), GraphicsUnit.Pixel))
-        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-        {
-            g.DrawString(name.Length > 0 ? name.Substring(0, 1).ToUpperInvariant() : "J", f, Brushes.White, av, fmt);
-        }
+        DrawAvatar(g, av);
         DrawText(g, name, bold, Ink, new Rectangle(av.Right + S(12), y + S(4), SideW - S(110), S(22)));
         DrawText(g, "Windows account", small, Dim, new Rectangle(av.Right + S(12), y + S(25), SideW - S(110), S(20)));
         var accountRow = new Rectangle(S(18), y - S(4), SideW - S(26), S(56));
-        if (clip.Contains(accountRow.Location)) { Hot(accountRow, () => Apps.Open("ms-settings:yourinfo")); }
+        if (page == "users" && find.Text.Length == 0) { using (var path = Theme.Round(accountRow, S(9))) using (var b = new SolidBrush(Color.FromArgb(40, Theme.Accent))) { g.FillPath(b, path); } }
+        if (clip.Contains(accountRow.Location)) { Hot(accountRow, () => Go("users")); }
         y += S(70);
         int group = -1;
         foreach (var it in ShownItems())
@@ -3131,7 +5075,7 @@ class SettingsWindow : Form
             if (group >= 0 && it.Group != group) { y += S(14); }
             group = it.Group;
             var row = new Rectangle(S(20), y, SideW - S(30), S(36));
-            bool sel = it.Target == "page:" + page && find.Text.Length == 0;
+            bool sel = (it.Target == "page:" + page || (it.Target == "page:general" && SubPages.Any(p => p[0] == page))) && find.Text.Length == 0;
             if (sel) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Accent)) { g.FillPath(b, path); } }
             else if (Over(row)) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0))) { g.FillPath(b, path); } }
             Glyphs.Tile(g, new Rectangle(row.X + S(8), row.Y + S(5), S(26), S(26)), it.Tile, it.Glyph);
@@ -3163,12 +5107,27 @@ class SettingsWindow : Form
         Hot(l, () => { if (back.Count > 0) { ahead.Push(page); page = back.Pop(); pageScroll = 0; } });
         Hot(r, () => { if (ahead.Count > 0) { back.Push(page); page = ahead.Pop(); pageScroll = 0; } });
         if (page != "general") { DrawText(g, PageTitle(), title, Ink, new Rectangle(pill.Right + S(18), pill.Y, S(400), pill.Height)); }
+        if (working != null)
+        {
+            int w = Math.Min(S(420), TextRenderer.MeasureText(working, small).Width + S(44));
+            var pillW = new Rectangle(ClientSize.Width - S(24) - w, S(18), w, S(30));
+            using (var path = Theme.Round(pillW, S(15))) using (var b = new SolidBrush(Color.FromArgb(Theme.Dark ? 60 : 30, Theme.Accent))) { g.FillPath(b, path); }
+            // a ring that turns while it works (redrawn by the timer below)
+            float turn = (Environment.TickCount / 4) % 360;
+            using (var p = new Pen(Theme.Accent, S(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawArc(p, pillW.X + S(12), pillW.Y + S(8), S(14), S(14), turn, 270); }
+            DrawText(g, working, small, Ink, new Rectangle(pillW.X + S(34), pillW.Y, pillW.Width - S(42), pillW.Height));
+            if (spin == null) { spin = new System.Windows.Forms.Timer { Interval = 60 }; spin.Tick += (s, e) => { if (working == null) { spin.Stop(); } Invalidate(new Rectangle(0, 0, ClientSize.Width, S(60))); }; }
+            if (!spin.Enabled) { spin.Start(); }
+        }
     }
+    System.Windows.Forms.Timer spin;
 
     string PageTitle()
     {
         var it = Items.FirstOrDefault(i => i.Target == "page:" + page);
-        return it != null ? it.Title : "JanOS Settings";
+        if (it != null) { return it.Title; }
+        var sub = SubPages.FirstOrDefault(p => p[0] == page);
+        return sub != null ? sub[1] : "JanOS Settings";
     }
 
     void DrawPage(Graphics g)
@@ -3185,6 +5144,26 @@ class SettingsWindow : Form
             case "menubar": y = MenuBarPage(g, area, y); break;
             case "search": y = SearchPage(g, area, y); break;
             case "protect": y = ProtectPage(g, area, y); break;
+            case "wifi": y = WifiPage(g, area, y); break;
+            case "bluetooth": y = BluetoothPage(g, area, y); break;
+            case "network": y = NetworkPage(g, area, y); break;
+            case "battery": y = BatteryPage(g, area, y); break;
+            case "accessibility": y = AccessibilityPage(g, area, y); break;
+            case "displays": y = DisplaysPage(g, area, y); break;
+            case "wallpaper": y = WallpaperPage(g, area, y); break;
+            case "notifications": y = NotificationsPage(g, area, y); break;
+            case "sound": y = SoundPage(g, area, y); break;
+            case "focus": y = FocusPage(g, area, y); break;
+            case "privacy": y = PrivacyPage(g, area, y); break;
+            case "lockscreen": y = LockPage(g, area, y); break;
+            case "users": y = UsersPage(g, area, y); break;
+            case "keyboard": y = KeyboardPage(g, area, y); break;
+            case "mouse": y = MousePage(g, area, y); break;
+            case "about": y = AboutPage(g, area, y); break;
+            case "storage": y = StoragePage(g, area, y); break;
+            case "datetime": y = DateTimePage(g, area, y); break;
+            case "language": y = LanguagePage(g, area, y); break;
+            case "loginitems": y = LoginItemsPage(g, area, y); break;
             default: y = GeneralPage(g, area, y); break;
         }
         pageHeight = y + pageScroll - area.Y + S(16);
@@ -3196,13 +5175,13 @@ class SettingsWindow : Form
     {
         y = Header(g, a, y, Gray, "\uE713", "General", "Manage this PC's setup: JanOS updates, storage, language, date and time, and more.");
         y = Group(g, a, y, new[] {
-            Link(Gray, "\uE946", "About", null, () => Apps.Open("ms-settings:about")),
+            Link(Gray, "\uE946", "About", null, () => Go("about")),
             Link(Gray, "\uE895", "Software Update", null, () => Go("update")),
-            Link(Gray, "\uEDA2", "Storage", null, () => Apps.Open("ms-settings:storagesense")) });
+            Link(Gray, "\uEDA2", "Storage", null, () => Go("storage")) });
         y = Group(g, a, y, new[] {
-            Link(Blue, "\uEC92", "Date & Time", null, () => Apps.Open("ms-settings:dateandtime")),
-            Link(Blue, "\uE774", "Language & Region", null, () => Apps.Open("ms-settings:regionlanguage")),
-            Link(Gray, "\uE7E8", "Login Items", null, () => Apps.Open("ms-settings:startupapps")) });
+            Link(Blue, "\uEC92", "Date & Time", null, () => Go("datetime")),
+            Link(Blue, "\uE774", "Language & Region", null, () => Go("language")),
+            Link(Gray, "\uE7E8", "Login Items", null, () => Go("loginitems")) });
         y = Group(g, a, y, new[] {
             Link(Black, "\uE737", "Restart JanOS Desktop", null, Program.RestartSelf),
             Link(Orange, "\uE7E8", "Quit JanOS Desktop (back to the Windows taskbar)", null, Application.Exit) });
@@ -3371,22 +5350,58 @@ class SettingsWindow : Form
     // ---- rows: (kind, draw) are built here and drawn by Group
     class Row
     {
-        public int Kind;          // 0 link, 1 toggle, 2 action button, 3 info, 4 check
-        public string Glyph, Title, Sub, Value;
+        public int Kind;          // 0 link, 1 toggle, 2 action button, 3 info, 4 check, 5 choice, 6 slider, 7 item
+        public string Glyph, Title, Sub, Value, Key, Low, High;
         public Color Tile;
         public bool On;
         public Action Act;
         public Action<bool> Set;
+        public string[] Options;
+        public int Selected, Num, Min, Max;
+        public Action<int> Pick, Live, Done;
     }
 
     Row Link(Color tile, string glyph, string t, string value, Action act) { return new Row { Kind = 0, Tile = tile, Glyph = glyph, Title = t, Value = value, Act = act }; }
     Row Toggle(string t, string sub, bool on, Action<bool> set) { return new Row { Kind = 1, Title = t, Sub = sub, On = on, Set = set }; }
     Row Action(string t, string sub, string button, Action act) { return new Row { Kind = 2, Title = t, Sub = sub, Value = button, Act = act }; }
     Row Info(string t, string sub) { return new Row { Kind = 3, Title = t, Sub = sub }; }
+    Row Fact(string t, string value) { return new Row { Kind = 3, Title = t, Value = value }; }
     Row Check(string t, bool on, Action act) { return new Row { Kind = 4, Title = t, On = on, Act = act }; }
+    Row Choice(string t, string sub, string[] options, int selected, Action<int> pick)
+    {
+        return new Row { Kind = 5, Title = t, Sub = sub, Options = options, Selected = selected, Pick = pick, Value = selected >= 0 && selected < options.Length ? options[selected] : "" };
+    }
+    Row Slider(string key, string t, int value, int min, int max, Action<int> live, Action<int> done, string low = null, string high = null)
+    {
+        return new Row { Kind = 6, Key = key, Title = t, Num = value, Min = min, Max = max, Live = live, Done = done, Low = low, High = high };
+    }
+    Row Entry(Color tile, string glyph, string t, string sub, string value, Action act) { return new Row { Kind = 7, Tile = tile, Glyph = glyph, Title = t, Sub = sub, Value = value, Act = act }; }
+    static Row Tiled(Row r, Color tile, string glyph) { r.Tile = tile; r.Glyph = glyph; return r; }
+
+    // sliders: where each is this time, and the one being dragged
+    class Slide { public string Key; public Rectangle Track; public int Min, Max; public Action<int> Live, Done; }
+    readonly List<Slide> slides = new List<Slide>();
+    Slide sliding;
+    int slideValue;
+    DateTime slideLast;
+    Rectangle LastRow;
+
+    int SlideAt(Slide s, int x)
+    {
+        double f = Math.Max(0, Math.Min(1, (x - s.Track.X) / (double)Math.Max(1, s.Track.Width)));
+        return s.Min + (int)Math.Round(f * (s.Max - s.Min));
+    }
+
+    void SlideLive(bool force)
+    {
+        if (sliding == null || sliding.Live == null || (!force && (DateTime.Now - slideLast).TotalMilliseconds < 45)) { return; }
+        slideLast = DateTime.Now;
+        try { sliding.Live(slideValue); } catch (Exception ex) { Log.Write("settings slider: " + ex.Message); }
+    }
 
     int Group(Graphics g, Rectangle a, int y, Row[] rows)
     {
+        if (rows.Length == 0) { return y; }
         int rh = S(56);
         var card = new Rectangle(a.X, y, a.Width, rows.Length * rh);
         Fill(g, card);
@@ -3394,8 +5409,9 @@ class SettingsWindow : Form
         {
             var row = rows[i];
             var r = new Rectangle(card.X, card.Y + i * rh, card.Width, rh);
+            LastRow = r;
             if (i > 0) { using (var p = new Pen(Sep)) { g.DrawLine(p, r.X + (row.Glyph != null ? S(60) : S(18)), r.Y, r.Right - S(18), r.Y); } }
-            bool clickable = row.Kind != 3;
+            bool clickable = row.Kind != 3 && row.Kind != 6 && !(row.Kind == 7 && row.Act == null);
             if (clickable && Over(r) && row.Kind != 2)
             {
                 using (var path = Theme.Round(Rectangle.Inflate(r, -S(4), -S(3)), S(9)))
@@ -3431,11 +5447,59 @@ class SettingsWindow : Form
                 right = br.X - S(12);
                 Hot(br, row.Act);
             }
+            else if (row.Kind == 3 || row.Kind == 7)
+            {
+                if (row.Value != null)
+                {
+                    int vw = Math.Min(TextRenderer.MeasureText(row.Value, font).Width + S(2), r.Width * 6 / 10);
+                    DrawText(g, row.Value, font, Dim, new Rectangle(right - vw, r.Y, vw, rh));
+                    right -= vw + S(14);
+                }
+                if (row.Kind == 7 && row.Act != null) { Hot(r, row.Act); }
+            }
             else if (row.Kind == 4)
             {
                 if (row.On) { using (var p = new Pen(Theme.Accent, S(2.2f)) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawLines(p, new[] { new Point(right - S(16), r.Y + S(28)), new Point(right - S(10), r.Y + S(34)), new Point(right, r.Y + S(21)) }); } }
                 right -= S(26);
                 Hot(r, row.Act);
+            }
+            else if (row.Kind == 5)
+            {
+                // the value and up-down marks, like a pop-up button
+                using (var p = new Pen(Dim, S(1.6f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                {
+                    int mx = right - S(6), my = r.Y + rh / 2;
+                    g.DrawLines(p, new[] { new Point(mx - S(4), my - S(3)), new Point(mx, my - S(7)), new Point(mx + S(4), my - S(3)) });
+                    g.DrawLines(p, new[] { new Point(mx - S(4), my + S(3)), new Point(mx, my + S(7)), new Point(mx + S(4), my + S(3)) });
+                }
+                right -= S(22);
+                int vw = Math.Min(TextRenderer.MeasureText(row.Value ?? "", font).Width + S(2), r.Width / 2);
+                DrawText(g, row.Value ?? "", font, Ink, new Rectangle(right - vw, r.Y, vw, rh));
+                right -= vw + S(14);
+                var rr = r;
+                var rw = row;
+                Hot(r, () => PopChoice(rw, rr));
+            }
+            else if (row.Kind == 6)
+            {
+                int start = r.X + r.Width * 42 / 100;
+                int lo = row.Low != null ? S(26) : 0, hi = row.High != null ? S(30) : 0;
+                var track = new Rectangle(start + lo, r.Y + (rh - S(24)) / 2, right - start - lo - hi, S(24));
+                int v = sliding != null && sliding.Key == row.Key ? slideValue : row.Num;
+                if (row.Low != null || row.High != null)
+                {
+                    using (var f1 = new Font(Glyphs.IconFont, S(12), GraphicsUnit.Pixel))
+                    using (var f2 = new Font(Glyphs.IconFont, S(17), GraphicsUnit.Pixel))
+                    using (var b = new SolidBrush(Dim))
+                    using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    {
+                        if (row.Low != null) { g.DrawString(row.Low, f1, b, new RectangleF(start, r.Y, S(22), rh), fmt); }
+                        if (row.High != null) { g.DrawString(row.High, f2, b, new RectangleF(track.Right + S(6), r.Y, S(24), rh), fmt); }
+                    }
+                }
+                DrawTrack(g, track, (v - row.Min) / (float)Math.Max(1, row.Max - row.Min));
+                slides.Add(new Slide { Key = row.Key, Track = track, Min = row.Min, Max = row.Max, Live = row.Live, Done = row.Done });
+                right = start - S(12);
             }
             if (row.Sub == null) { DrawText(g, row.Title, big, Ink, new Rectangle(tx, r.Y, right - tx, rh)); }
             else
@@ -3445,6 +5509,950 @@ class SettingsWindow : Form
             }
         }
         return card.Bottom + S(16);
+    }
+
+    void DrawTrack(Graphics g, Rectangle r, float frac)
+    {
+        frac = Math.Max(0, Math.Min(1, frac));
+        float cy = r.Y + r.Height / 2f;
+        using (var path = Theme.Round(new RectangleF(r.X, cy - S(3), r.Width, S(6)), S(3))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(80, 80, 86) : Color.FromArgb(214, 214, 218))) { g.FillPath(b, path); }
+        float kx = r.X + r.Width * frac;
+        using (var path = Theme.Round(new RectangleF(r.X, cy - S(3), Math.Max(S(6), kx - r.X), S(6)), S(3))) using (var b = new SolidBrush(Theme.Accent)) { g.FillPath(b, path); }
+        var knob = new RectangleF(kx - S(10), cy - S(10), S(20), S(20));
+        using (var sb = new SolidBrush(Color.FromArgb(55, 0, 0, 0))) { g.FillEllipse(sb, knob.X, knob.Y + S(1), knob.Width, knob.Height); }
+        g.FillEllipse(Brushes.White, knob);
+    }
+
+    // ---- data that takes time to read (Wi-Fi networks, devices, WMI): read in the background, then drawn
+    readonly Dictionary<string, object> cache = new Dictionary<string, object>();
+    readonly HashSet<string> loading = new HashSet<string>();
+    readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer { Interval = 5000 };
+    string working;              // what runs now ("Joining ..."), shown in the toolbar
+
+    object Data(string key, Func<object> load)
+    {
+        lock (cache)
+        {
+            object v;
+            if (cache.TryGetValue(key, out v)) { return v; }
+            if (!loading.Add(key)) { return null; }
+        }
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            object v = null;
+            try { v = load(); } catch (Exception ex) { Log.Write("settings " + key + ": " + ex.Message); }
+            lock (cache) { cache[key] = v; loading.Remove(key); }
+            Ui(Invalidate);
+        });
+        return null;
+    }
+
+    bool Loaded(string key) { lock (cache) { return cache.ContainsKey(key); } }
+    void Forget(params string[] keys) { lock (cache) { foreach (string k in keys) { cache.Remove(k); } } Invalidate(); }
+    void Ui(Action a) { try { if (IsHandleCreated && !IsDisposed) { BeginInvoke(a); } } catch (Exception) { } }
+
+    // runs a change in the background; job returns null when it worked, else what to tell
+    void Work(string what, Func<string> job, params string[] reread)
+    {
+        working = what;
+        Invalidate();
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string err;
+            try { err = job(); } catch (Exception ex) { err = ex.Message; }
+            Ui(() =>
+            {
+                working = null;
+                Forget(reread);
+                if (err != null) { Say(err); }
+                Invalidate();
+            });
+        });
+    }
+
+    void Say(string text) { AskBox.Run(this, scale, Orange, "\uE7BA", "JanOS Settings", text, "OK", null, 0); }
+    bool Sure(string head, string text, string ok) { return AskBox.Run(this, scale, Orange, "\uE7BA", head, text, ok, "Cancel", 0) != null; }
+
+    int Wait(Graphics g, Rectangle a, int y, string text)
+    {
+        var card = new Rectangle(a.X, y, a.Width, S(56));
+        Fill(g, card);
+        DrawText(g, text, font, Dim, new Rectangle(card.X + S(18), card.Y, card.Width - S(36), card.Height));
+        return card.Bottom + S(16);
+    }
+
+    int Section(Graphics g, Rectangle a, int y, string t)
+    {
+        DrawText(g, t, title, Ink, new Rectangle(a.X + S(4), y, a.Width - S(8), S(26)));
+        return y + S(34);
+    }
+
+    int Note(Graphics g, Rectangle a, int y, string text)
+    {
+        int h = TextRenderer.MeasureText(g, text, small, new Size(a.Width - S(36), 1000), TextFormatFlags.WordBreak).Height + S(24);
+        var r = new Rectangle(a.X, y, a.Width, h);
+        Fill(g, r);
+        TextRenderer.DrawText(g, text, small, new Rectangle(r.X + S(18), r.Y + S(12), r.Width - S(36), h - S(20)), Dim, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsClipping);
+        return r.Bottom + S(16);
+    }
+
+    void Pop(Rectangle at, params object[] pairs)   // "text", Action, "text", Action ...; a "-" draws a line
+    {
+        var m = Menus.New();
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            string t = (string)pairs[i];
+            if (t == "-") { Menus.Line(m); continue; }
+            var act = (Action)pairs[++i];
+            Menus.Add(m, t, () => { act(); Invalidate(); });
+        }
+        m.Closed += (s, e) => Invalidate();
+        m.Show(this, new Point(Math.Max(at.X, at.Right - S(240)), at.Bottom - S(8)));
+    }
+
+    void PopChoice(Row row, Rectangle at)
+    {
+        var m = Menus.New();
+        m.ShowCheckMargin = true;
+        for (int i = 0; i < row.Options.Length; i++)
+        {
+            int k = i;
+            var it = Menus.Add(m, row.Options[i], () => { row.Pick(k); Invalidate(); });
+            it.Checked = i == row.Selected;
+        }
+        m.Closed += (s, e) => Invalidate();
+        m.Show(this, new Point(Math.Max(at.X, at.Right - S(260)), at.Bottom - S(8)));
+    }
+
+    static string WifiGlyph(int signal) { return signal >= 75 ? "\uE701" : signal >= 50 ? "\uE874" : signal >= 25 ? "\uE873" : "\uE872"; }
+
+    static readonly int[] Waits = { 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 7200, 10800, 0 };
+    static string WaitText(int s)
+    {
+        if (s <= 0) { return "Never"; }
+        if (s < 3600) { return s / 60 + (s == 60 ? " minute" : " minutes"); }
+        return s / 3600 + (s == 3600 ? " hour" : " hours");
+    }
+
+    Row Timer(string t, Guid group, Guid setting, bool battery)
+    {
+        int cur = Power.Read(group, setting, battery);
+        var opts = Waits.ToList();
+        if (cur > 0 && !opts.Contains(cur)) { opts.Insert(opts.Count - 1, cur); opts = opts.Where(v => v > 0).OrderBy(v => v).Concat(new[] { 0 }).ToList(); }
+        int sel = Math.Max(0, opts.IndexOf(Math.Max(0, cur)));
+        return Choice(t, null, opts.Select(WaitText).ToArray(), sel, i =>
+        {
+            if (!Power.Write(group, setting, battery, opts[i])) { Say("Windows did not change \"" + t + "\". It may be set by your organization."); }
+        });
+    }
+
+    // ---- Wi-Fi
+    int WifiPage(Graphics g, Rectangle a, int y)
+    {
+        bool scan = !Loaded("wifi-scanned");   // a fresh look around once each time the page opens
+        var w = Data("wifi", () => Wifi.Read(scan)) as Wifi.Info;
+        lock (cache) { cache["wifi-scanned"] = true; }
+        if (w == null) { return Wait(g, a, y, "Looking for Wi-Fi\u2026"); }
+        if (!w.Present)
+        {
+            y = Group(g, a, y, new[] { Tiled(Info("Wi-Fi", "This PC has no Wi-Fi. Network shows the cable connection."), Blue, "\uE701") });
+            return Group(g, a, y, new[] { Link(Blue, "\uE774", "Network", null, () => Go("network")) });
+        }
+        y = Group(g, a, y, new[] { Tiled(Toggle("Wi-Fi", w.HardwareOff ? "Turned off with the PC's Wi-Fi switch or key" : null, w.On, on =>
+            Work(on ? "Turning Wi-Fi on\u2026" : "Turning Wi-Fi off\u2026", () => Wifi.SetOn(on) ? null : "Windows did not turn Wi-Fi " + (on ? "on." : "off."), "wifi")), Blue, "\uE701") });
+        if (!w.On) { return y; }
+        var joined = w.Networks.FirstOrDefault(n => n.Connected);
+        if (joined != null)
+        {
+            var j = joined;
+            y = Group(g, a, y, new[] { Entry(Blue, WifiGlyph(w.Signal), j.Ssid, "Connected" + (w.Speed > 0 ? ", " + w.Speed + " Mbit/s" : ""), "Details\u2026", null) });
+            var r = LastRow;
+            Hot(r, () => Pop(r, "Details\u2026", (Action)(() => Go("network")), "Disconnect", (Action)(() => Work("Disconnecting\u2026", () => { Wifi.Disconnect(); Thread.Sleep(800); return null; }, "wifi")),
+                "-", "Forget This Network\u2026", (Action)(() => { if (Sure("Forget \"" + j.Ssid + "\"?", "This PC stops joining it by itself. You need its password to join again.", "Forget")) { Work("Forgetting\u2026", () => Wifi.Forget(j.Profile) ? null : "Windows did not forget it.", "wifi"); } })));
+        }
+        var known = w.Networks.Where(n => n.Saved && !n.Connected).ToList();
+        if (known.Count > 0)
+        {
+            y = Section(g, a, y, "Known Networks");
+            y = Group(g, a, y, known.Select(n => NetRow(n)).ToArray());
+        }
+        var others = w.Networks.Where(n => !n.Saved && !n.Connected).ToList();
+        y = Section(g, a, y, "Other Networks");
+        if (others.Count == 0) { y = Wait(g, a, y, "No other networks found nearby"); }
+        else { y = Group(g, a, y, others.Select(n => NetRow(n)).ToArray()); }
+        var away = w.Known.Where(p => !w.Networks.Any(n => n.Profile == p)).ToList();
+        if (away.Count > 0)
+        {
+            y = Section(g, a, y, "Saved, Not Nearby");
+            y = Group(g, a, y, away.Select(p => Entry(Gray, "\uE701", p, null, "Forget\u2026", () =>
+            {
+                if (Sure("Forget \"" + p + "\"?", "This PC stops joining it by itself.", "Forget")) { Work("Forgetting\u2026", () => Wifi.Forget(p) ? null : "Windows did not forget it.", "wifi"); }
+            })).ToArray());
+        }
+        return y;
+    }
+
+    Row NetRow(Wifi.Network n)
+    {
+        return Entry(n.Saved ? Blue : Gray, WifiGlyph(n.Signal), n.Ssid, Wifi.Security(n) + (n.Saved ? ", saved" : ""), null, () => JoinWifi(n));
+    }
+
+    void JoinWifi(Wifi.Network n)
+    {
+        if (n.Enterprise) { Say("\"" + n.Ssid + "\" needs a company sign-in (user name and certificate), which JanOS cannot set up."); return; }
+        string key = null;
+        if (Wifi.NeedsPassword(n))
+        {
+            key = AskBox.Run(this, scale, Blue, "\uE701", "Join \"" + n.Ssid + "\"", "This Wi-Fi network needs a password.", "Join", "Cancel", 2);
+            if (key == null) { return; }
+        }
+        Work("Joining \"" + n.Ssid + "\"\u2026", () => Wifi.Join(n, key), "wifi");
+    }
+
+    // ---- Bluetooth
+    int BluetoothPage(Graphics g, Rectangle a, int y)
+    {
+        if (!Loaded("bt")) { Data("bt", () => (object)Bluetooth.On()); return Wait(g, a, y, "Asking Bluetooth\u2026"); }
+        object o;
+        lock (cache) { o = cache["bt"]; }
+        if (o == null)
+        {
+            return Group(g, a, y, new[] { Tiled(Info("Bluetooth", "This PC has no Bluetooth, or it is turned off in the PC's own setup (BIOS)."), Blue, "\uE702") });
+        }
+        bool on = (bool)o;
+        y = Group(g, a, y, new[] { Tiled(Toggle("Bluetooth", on ? "Devices you connected before join by themselves" : null, on, v =>
+            Work(v ? "Turning Bluetooth on\u2026" : "Turning Bluetooth off\u2026", () => Bluetooth.SetOn(v) ? null : "Windows did not turn Bluetooth " + (v ? "on." : "off."), "bt", "bt-mine")), Blue, "\uE702") });
+        if (!on) { return y; }
+        var mine = Data("bt-mine", () => Bluetooth.Paired()) as List<Bluetooth.Device>;
+        y = Section(g, a, y, "My Devices");
+        if (mine == null) { y = Wait(g, a, y, "Looking\u2026"); }
+        else if (mine.Count == 0) { y = Wait(g, a, y, "No devices yet. Find one below."); }
+        else
+        {
+            y = Group(g, a, y, mine.Select(d => Entry(d.Connected ? Blue : Gray, Bluetooth.Glyph(d), d.Name, null, d.Connected ? "Connected" : "Not Connected", () =>
+            {
+                var r = new Rectangle(mouse.X, mouse.Y, 1, S(10));
+                Pop(r, "Remove\u2026", (Action)(() =>
+                {
+                    if (Sure("Remove \"" + d.Name + "\"?", "It is no longer connected to this PC. To use it again, connect it from Nearby Devices.", "Remove")) { Work("Removing " + d.Name + "\u2026", () => Bluetooth.Forget(d), "bt-mine"); }
+                }));
+            })).ToArray());
+        }
+        y = Section(g, a, y, "Nearby Devices");
+        var near = Loaded("bt-near") ? Data("bt-near", null) as List<Bluetooth.Device> : null;
+        if (near == null)
+        {
+            y = Group(g, a, y, new[] { Action("Find devices", "Put the device in pairing mode first", "Search", () =>
+            {
+                lock (cache) { cache.Remove("bt-near"); }
+                Work("Looking for devices\u2026", () => { var l = Bluetooth.Nearby(10); lock (cache) { cache["bt-near"] = l; } return null; });
+            }) });
+        }
+        else if (near.Count == 0) { y = Group(g, a, y, new[] { Action("No devices found", "Put the device in pairing mode, then search again", "Search", () => Forget("bt-near")) }); }
+        else
+        {
+            y = Group(g, a, y, near.Select(d => Entry(Gray, Bluetooth.Glyph(d), d.Name, null, "Connect", () =>
+                Work("Connecting to " + d.Name + "\u2026", () => Bluetooth.Pair(d, (kind, pin) => (string)Invoke(new Func<string>(() =>
+                    kind == "enter" ? AskBox.Run(this, scale, Blue, "\uE702", "Connect " + d.Name, "Type the PIN for " + d.Name + ".", "Connect", "Cancel", 1)
+                    : AskBox.Run(this, scale, Blue, "\uE702", "Connect " + d.Name, (kind == "match" ? "Does " + d.Name + " show this PIN?\n\n" : "Type this PIN on " + d.Name + ":\n\n") + pin, kind == "match" ? "Connect" : "OK", kind == "match" ? "Cancel" : null, 0)))),
+                    "bt-mine", "bt-near"))).ToArray());
+        }
+        return y;
+    }
+
+    // ---- Network
+    class Adapter { public string Name, Kind, Status, Ip, Gateway, Dns, Mac; public long Speed; public bool Up, Wifi; }
+
+    static List<Adapter> Adapters()
+    {
+        var list = new List<Adapter>();
+        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) { continue; }
+            string d = (ni.Description + " " + ni.Name).ToLowerInvariant();
+            if (d.Contains("hyper-v") || d.Contains("vethernet") || d.Contains("wsl") || d.Contains("pseudo") || d.Contains("kernel debug")) { continue; }
+            var ad = new Adapter { Name = ni.Name, Up = ni.OperationalStatus == OperationalStatus.Up, Speed = ni.Speed, Wifi = ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 };
+            ad.Kind = ad.Wifi ? "Wi-Fi" : d.Contains("bluetooth") ? "Bluetooth" : (d.Contains("vpn") || d.Contains("tap-") || d.Contains("wireguard") || d.Contains("tailscale") || d.Contains("zerotier")) ? "VPN" : "Ethernet";
+            ad.Status = ad.Up ? "Connected" : "Not Connected";
+            try
+            {
+                var ip = ni.GetIPProperties();
+                ad.Ip = string.Join(", ", ip.UnicastAddresses.Where(u => u.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Select(u => u.Address.ToString()).ToArray());
+                ad.Gateway = string.Join(", ", ip.GatewayAddresses.Select(x => x.Address.ToString()).Where(x => x != "0.0.0.0").ToArray());
+                ad.Dns = string.Join(", ", ip.DnsAddresses.Where(x => x.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Select(x => x.ToString()).ToArray());
+                var mac = ni.GetPhysicalAddress().GetAddressBytes();
+                ad.Mac = string.Join(":", mac.Select(b => b.ToString("X2")).ToArray());
+            }
+            catch (Exception) { }
+            list.Add(ad);
+        }
+        return list.OrderByDescending(x => x.Up).ThenBy(x => x.Kind == "Wi-Fi" ? 0 : x.Kind == "Ethernet" ? 1 : 2).ToList();
+    }
+
+    int NetworkPage(Graphics g, Rectangle a, int y)
+    {
+        var list = Data("net", () => Adapters()) as List<Adapter>;
+        if (list == null) { return Wait(g, a, y, "Reading the network\u2026"); }
+        y = Group(g, a, y, list.Select(n => Entry(n.Up ? (n.Kind == "VPN" ? Indigo : Green) : Gray, n.Wifi ? "\uE701" : n.Kind == "VPN" ? "\uE705" : n.Kind == "Bluetooth" ? "\uE702" : "\uE839",
+            n.Kind == n.Name ? n.Name : n.Kind + " (" + n.Name + ")", n.Status, n.Up ? n.Ip : null, () =>
+            {
+                var text = "Status: " + n.Status + (n.Ip != null && n.Ip.Length > 0 ? "\nIP address: " + n.Ip : "") + (n.Gateway != null && n.Gateway.Length > 0 ? "\nRouter: " + n.Gateway : "")
+                    + (n.Dns != null && n.Dns.Length > 0 ? "\nDNS: " + n.Dns : "") + (n.Speed > 0 && n.Up ? "\nSpeed: " + (n.Speed / 1000000) + " Mbit/s" : "") + (n.Mac != null && n.Mac.Length > 0 ? "\nHardware address: " + n.Mac : "");
+                if (n.Wifi) { if (AskBox.Run(this, scale, Blue, "\uE701", n.Name, text, "Wi-Fi Networks\u2026", "Close", 0) != null) { Go("wifi"); } }
+                else { AskBox.Run(this, scale, Green, "\uE839", n.Name, text, "OK", null, 0); }
+            })).ToArray());
+        bool proxy = Reg.GetInt(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", "ProxyEnable", 0) != 0;
+        y = Group(g, a, y, new[] {
+            Tiled(Fact("Firewall", Privacy.FirewallOn() ? "On" : "Off"), Red, "\uE72E"),
+            Tiled(Fact("Proxy", proxy ? Convert.ToString(Reg.Get(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", "ProxyServer", "On")) : "Off"), Gray, "\uE774") });
+        return y;
+    }
+
+    // ---- Battery
+    int BatteryPage(Graphics g, Rectangle a, int y)
+    {
+        var ps = SystemInformation.PowerStatus;
+        if (Power.HasBattery)
+        {
+            var card = new Rectangle(a.X, y, a.Width, S(110));
+            Fill(g, card);
+            int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
+            bool plugged = ps.PowerLineStatus == PowerLineStatus.Online;
+            var body = new Rectangle(card.X + S(22), card.Y + S(32), S(84), S(44));
+            using (var p = new Pen(Dim, S(2.5f))) using (var path = Theme.Round(body, S(10))) { g.DrawPath(p, path); }
+            using (var b = new SolidBrush(Dim)) { g.FillRectangle(b, body.Right + S(3), body.Y + S(14), S(5), S(16)); }
+            var fillR = new Rectangle(body.X + S(5), body.Y + S(5), Math.Max(S(4), (body.Width - S(10)) * pct / 100), body.Height - S(10));
+            using (var b = new SolidBrush(pct <= 20 && !plugged ? Red : Green)) using (var path = Theme.Round(fillR, S(6))) { g.FillPath(b, path); }
+            DrawText(g, pct + "%", head, Ink, new Rectangle(body.Right + S(26), card.Y + S(20), S(200), S(40)));
+            string left = Power.TimeLeft();
+            string state = plugged ? (pct >= 99 ? "Fully charged" : "Charging, on power adapter") : (left != null ? left + " left on battery" : "On battery");
+            DrawText(g, state, font, Dim, new Rectangle(body.Right + S(28), card.Y + S(62), card.Width - S(200), S(24)));
+            y = card.Bottom + S(16);
+        }
+        else { y = Group(g, a, y, new[] { Tiled(Info("Power", "This PC has no battery: it runs on its power adapter."), Green, "\uE83F") }); }
+        string[] modes = { "Low Power", "Automatic", "High Power" };
+        Guid[] ids = { Power.Efficiency, Power.Balanced, Power.Performance };
+        Guid mode = Power.Mode();
+        int sel = Array.IndexOf(ids, mode);
+        var rows = new List<Row> { Choice("Power Mode", Power.OnBalancedPlan ? "Low Power saves battery; High Power is fastest" : "Windows uses this only with its Balanced power plan", modes, sel < 0 ? 1 : sel, i =>
+        {
+            if (!Power.SetMode(ids[i])) { Say("Windows did not change the power mode."); }
+        }) };
+        if (Power.HasBattery)
+        {
+            int at = Power.Read(Power.SaverGroup, Power.SaverAt, true);
+            int[] levels = { 0, 10, 20, 30, 50, 100 };
+            string[] names = { "Never", "At 10% battery", "At 20% battery", "At 30% battery", "At 50% battery", "Always on battery" };
+            int i0 = Array.IndexOf(levels, at);
+            rows.Add(Choice("Energy Saver", "Fewer background tasks and a dimmer screen", names, i0 < 0 ? 2 : i0, i =>
+            {
+                if (!Power.Write(Power.SaverGroup, Power.SaverAt, true, levels[i])) { Say("Windows did not change Energy Saver."); }
+            }));
+        }
+        y = Group(g, a, y, rows.ToArray());
+        y = Section(g, a, y, "When Inactive");
+        var t = new List<Row>();
+        if (Power.HasBattery)
+        {
+            t.Add(Timer("Turn display off on battery after", Power.Video, Power.VideoIdle, true));
+            t.Add(Timer("Sleep on battery after", Power.SleepGroup, Power.SleepIdle, true));
+        }
+        t.Add(Timer(Power.HasBattery ? "Turn display off on power adapter after" : "Turn display off after", Power.Video, Power.VideoIdle, false));
+        t.Add(Timer(Power.HasBattery ? "Sleep on power adapter after" : "Sleep after", Power.SleepGroup, Power.SleepIdle, false));
+        return Group(g, a, y, t.ToArray());
+    }
+
+    // ---- Sound
+    int SoundPage(Graphics g, Rectangle a, int y)
+    {
+        int vol = Sound.Volume(true);
+        bool muted = Sound.Muted(true);
+        if (vol >= 0)
+        {
+            y = Section(g, a, y, "Output");
+            y = Group(g, a, y, new[] {
+                Slider("out", "Output volume", muted ? 0 : vol, 0, 100, v => Sound.SetVolume(true, v), null, "\uE992", "\uE995"),
+                Toggle("Mute", null, muted, m => Sound.SetMuted(true, m)) });
+        }
+        var outs = Data("sound-out", () => Sound.Devices(true)) as List<Sound.Device>;
+        if (outs != null && outs.Count > 0) { y = Group(g, a, y, outs.Select(d => Check(d.Name, d.Default, () => Work("Switching\u2026", () => Sound.SetDefault(d.Id) ? null : "Windows did not switch to " + d.Name + ".", "sound-out"))).ToArray()); }
+        else if (vol < 0) { y = Wait(g, a, y, outs == null ? "Looking for speakers\u2026" : "No speakers or headphones found"); }
+        int inVol = Sound.Volume(false);
+        y = Section(g, a, y, "Input");
+        if (inVol >= 0)
+        {
+            bool inMuted = Sound.Muted(false);
+            y = Group(g, a, y, new[] {
+                Slider("in", "Input volume", inVol, 0, 100, v => Sound.SetVolume(false, v), null, "\uE720", "\uE720"),
+                Toggle("Mute microphone", null, inMuted, m => Sound.SetMuted(false, m)) });
+        }
+        var ins = Data("sound-in", () => Sound.Devices(false)) as List<Sound.Device>;
+        if (ins != null && ins.Count > 0) { y = Group(g, a, y, ins.Select(d => Check(d.Name, d.Default, () => Work("Switching\u2026", () => Sound.SetDefault(d.Id) ? null : "Windows did not switch to " + d.Name + ".", "sound-in"))).ToArray()); }
+        else if (inVol < 0) { y = Wait(g, a, y, ins == null ? "Looking for microphones\u2026" : "No microphone found"); }
+        y = Section(g, a, y, "Sound Effects");
+        return Group(g, a, y, new[] {
+            Toggle("Play sound for notifications", null, Notify.Global("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND"), on => Notify.SetGlobal("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", on)) });
+    }
+
+    // ---- Displays
+    int DisplaysPage(Graphics g, Rectangle a, int y)
+    {
+        var screens = Screen.AllScreens.OrderByDescending(s => s.Primary).ToArray();
+        var card = new Rectangle(a.X, y, a.Width, S(190));
+        Fill(g, card);
+        int each = Math.Min(S(220), (card.Width - S(40)) / screens.Length);
+        for (int i = 0; i < screens.Length; i++)
+        {
+            var sc = screens[i];
+            var mode = Screens.Current(sc.DeviceName);
+            int mw = each - S(30), mh = mw * Math.Max(1, mode.dmPelsHeight) / Math.Max(1, mode.dmPelsWidth);
+            var mon = new Rectangle(card.X + (card.Width - each * screens.Length) / 2 + i * each + S(15), card.Y + S(20), mw, Math.Min(mh, S(110)));
+            using (var path = Theme.Round(mon, S(8))) using (var b = new LinearGradientBrush(mon, Color.FromArgb(70, 130, 230), Color.FromArgb(160, 110, 220), LinearGradientMode.ForwardDiagonal)) { g.FillPath(b, path); }
+            using (var p = new Pen(Theme.Dark ? Color.FromArgb(90, 90, 96) : Color.FromArgb(40, 40, 44), S(4))) using (var path = Theme.Round(mon, S(8))) { g.DrawPath(p, path); }
+            DrawText(g, (sc.Primary ? "Main display" : "Display " + (i + 1)), bold, Ink, new Rectangle(mon.X - S(10), mon.Bottom + S(10), mon.Width + S(20), S(22)), true);
+            DrawText(g, mode.dmPelsWidth + " \u00D7 " + mode.dmPelsHeight + ", " + Screens.ScalePercent(sc) + "%", small, Dim, new Rectangle(mon.X - S(20), mon.Bottom + S(32), mon.Width + S(40), S(20)), true);
+        }
+        y = card.Bottom + S(16);
+        if (!Loaded("bright")) { Data("bright", () => (object)Screens.Brightness()); }
+        object bo;
+        lock (cache) { cache.TryGetValue("bright", out bo); }
+        int bright = bo == null ? -1 : (int)bo;
+        if (bright >= 0)
+        {
+            y = Group(g, a, y, new[] { Slider("bright", "Brightness", bright, 0, 100, v => Screens.SetBrightnessSoon(v), v => { lock (cache) { cache["bright"] = v; } }, "\uE706", "\uE706") });
+        }
+        // resolution and refresh rate of the main display
+        var main = screens[0];
+        var cur = Screens.Current(main.DeviceName);
+        var modes = Data("modes", () => Screens.Modes(main.DeviceName)) as List<Screens.DEVMODE>;
+        var rows = new List<Row>();
+        if (modes != null && modes.Count > 0)
+        {
+            var sizes = modes.Select(m => new Size(m.dmPelsWidth, m.dmPelsHeight)).Distinct().OrderByDescending(s => s.Width * s.Height).ToList();
+            int si = sizes.IndexOf(new Size(cur.dmPelsWidth, cur.dmPelsHeight));
+            rows.Add(Choice("Resolution", sizes.Count > 0 && si == 0 ? "The display's own resolution: the sharpest" : "Lower is larger, and less sharp",
+                sizes.Select((s, k) => s.Width + " \u00D7 " + s.Height + (k == 0 ? " (best)" : "")).ToArray(), si, k =>
+                {
+                    var pick = modes.Where(m => m.dmPelsWidth == sizes[k].Width && m.dmPelsHeight == sizes[k].Height).OrderByDescending(m => m.dmDisplayFrequency == cur.dmDisplayFrequency).ThenByDescending(m => m.dmDisplayFrequency).First();
+                    ChangeMode(main.DeviceName, cur, pick);
+                }));
+            var rates = modes.Where(m => m.dmPelsWidth == cur.dmPelsWidth && m.dmPelsHeight == cur.dmPelsHeight).Select(m => m.dmDisplayFrequency).Distinct().OrderByDescending(f => f).ToList();
+            if (rates.Count > 1)
+            {
+                rows.Add(Choice("Refresh rate", null, rates.Select(f => f + " Hz").ToArray(), rates.IndexOf(cur.dmDisplayFrequency), k =>
+                {
+                    var pick = modes.First(m => m.dmPelsWidth == cur.dmPelsWidth && m.dmPelsHeight == cur.dmPelsHeight && m.dmDisplayFrequency == rates[k]);
+                    ChangeMode(main.DeviceName, cur, pick);
+                }));
+            }
+        }
+        rows.Add(Fact("Scale", Screens.ScalePercent(main) + "%"));
+        y = Group(g, a, y, rows.ToArray());
+        // Night Shift
+        y = Section(g, a, y, "Night Shift");
+        string ns = Prefs.Get("nightshift", "off").ToLowerInvariant();
+        string[] nsNames = { "Off", "On", "From 10 PM to 7 AM" };
+        string[] nsValues = { "off", "on", "schedule" };
+        int nsi = Math.Max(0, Array.IndexOf(nsValues, ns));
+        y = Group(g, a, y, new[] {
+            Tiled(Choice("Night Shift", "Warmer colors at night are easier on the eyes", nsNames, nsi, k => Prefs.Set("nightshift", nsValues[k])), Indigo, "\uE708"),
+            Slider("warmth", "Color temperature", Prefs.GetInt("nightshift_warmth", 50, 0, 100), 0, 100, v => Screens.Warm(v), v =>
+            {
+                Prefs.Set("nightshift_warmth", v.ToString(CultureInfo.InvariantCulture));
+                Screens.Warm(Screens.NightShiftNow() ? v : 0);
+            }, "\uE706", "\uE708") });
+        return Note(g, a, y, "Dragging Color temperature shows it for a moment. JanOS Desktop keeps Night Shift on while it runs. Scale (text and app size) is changed by Windows only after you sign out, so JanOS shows it here without changing it.");
+    }
+
+    void ChangeMode(string device, Screens.DEVMODE was, Screens.DEVMODE to)
+    {
+        int r = Screens.Apply(device, to);
+        if (r != 0) { Say(r == 1 ? "Windows changes this after a restart." : "The display did not take this setting (" + r + ")."); Forget("modes"); return; }
+        Forget("modes");
+        if (AskBox.Run(this, scale, Blue, "\uE7F8", "Keep this display setting?", "It goes back by itself if you do not answer.", "Keep", "Go Back", 0, 15) == null)
+        {
+            Screens.Apply(device, was);
+            Forget("modes");
+        }
+    }
+
+    // ---- Wallpaper
+    static readonly string[] FitNames = { "Fill Screen", "Fit to Screen", "Stretch to Fill Screen", "Center" };
+    static readonly string[] FitValues = { "10", "6", "2", "0" };
+    static readonly Color[] Plain = { Color.FromArgb(28, 28, 30), Color.FromArgb(60, 60, 67), Color.FromArgb(0, 95, 184), Color.FromArgb(48, 120, 110), Color.FromArgb(120, 80, 170), Color.FromArgb(190, 70, 90), Color.FromArgb(200, 130, 60), Color.FromArgb(230, 230, 235) };
+
+    int WallpaperPage(Graphics g, Rectangle a, int y)
+    {
+        string cur = Backdrop.Current();
+        string style = Backdrop.Style();
+        var card = new Rectangle(a.X, y, a.Width, S(170));
+        Fill(g, card);
+        var pv = new Rectangle(card.X + S(18), card.Y + S(18), S(214), S(134));
+        var tb = cur.Length > 0 && File.Exists(cur) ? Backdrop.Thumb(cur, () => Ui(Invalidate)) : null;
+        using (var path = Theme.Round(pv, S(10)))
+        {
+            var clip = g.Clip;
+            g.SetClip(path, CombineMode.Intersect);
+            if (tb != null) { g.DrawImage(tb, pv); }
+            else { using (var b = new SolidBrush(ColorTranslator.FromWin32(Native.GetSysColor(1)))) { g.FillRectangle(b, pv); } }
+            g.Clip = clip;
+        }
+        DrawText(g, cur.Length > 0 ? Path.GetFileNameWithoutExtension(cur) : "Color", bold, Ink, new Rectangle(pv.Right + S(20), card.Y + S(22), card.Width - pv.Width - S(60), S(24)));
+        DrawText(g, cur.Length > 0 ? Path.GetDirectoryName(cur) : "A plain color", small, Dim, new Rectangle(pv.Right + S(20), card.Y + S(46), card.Width - pv.Width - S(60), S(20)));
+        int fi = Math.Max(0, Array.IndexOf(FitValues, style));
+        var fitBtn = Button(g, card.Right - S(18), card.Y + S(84), FitNames[fi] + "  \u2195", cur.Length > 0, false);
+        if (cur.Length > 0)
+        {
+            var row = new Row { Kind = 5, Options = FitNames, Selected = fi, Pick = k => Work("Changing the wallpaper\u2026", () => Backdrop.Set(cur, FitValues[k]) ? null : "Windows did not change the wallpaper.") };
+            Hot(fitBtn, () => PopChoice(row, fitBtn));
+        }
+        var add = Button(g, card.Right - S(18), card.Y + S(124), "Add Photo\u2026", true, true);
+        Hot(add, () =>
+        {
+            using (var d = new OpenFileDialog { Title = "Choose a wallpaper", Filter = "Pictures|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.avif|All files|*.*", InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures) })
+            {
+                if (d.ShowDialog(this) == DialogResult.OK) { string f = d.FileName; Work("Changing the wallpaper\u2026", () => Backdrop.Set(f, style) ? null : "Windows did not take this picture."); }
+            }
+        });
+        y = card.Bottom + S(16);
+        y = Section(g, a, y, "Colors");
+        var cc = new Rectangle(a.X, y, a.Width, S(70));
+        Fill(g, cc);
+        for (int i = 0; i < Plain.Length; i++)
+        {
+            var dot = new Rectangle(cc.X + S(20) + i * S(52), cc.Y + S(17), S(36), S(36));
+            using (var b = new SolidBrush(Plain[i])) { g.FillEllipse(b, dot); }
+            using (var p = new Pen(Color.FromArgb(40, 0, 0, 0))) { g.DrawEllipse(p, dot); }
+            var c = Plain[i];
+            Hot(dot, () => Work("Changing the wallpaper\u2026", () => Backdrop.SetColor(c) ? null : "Windows did not change the color."));
+        }
+        y = cc.Bottom + S(16);
+        var pics = Data("pics", () => Backdrop.Pictures()) as List<string>;
+        y = Section(g, a, y, "Pictures");
+        if (pics == null) { return Wait(g, a, y, "Finding pictures\u2026"); }
+        if (pics.Count == 0) { return Wait(g, a, y, "No pictures found. Use Add Photo."); }
+        int cols = 4, gap = S(14);
+        int tw = (a.Width - gap * (cols - 1)) / cols, th = tw * 10 / 16;
+        for (int i = 0; i < pics.Count; i++)
+        {
+            var r = new Rectangle(a.X + (i % cols) * (tw + gap), y + (i / cols) * (th + gap), tw, th);
+            if (r.Bottom < -S(200) || r.Top > ClientSize.Height + S(200)) { continue; }
+            var t = Backdrop.Thumb(pics[i], () => Ui(Invalidate));
+            using (var path = Theme.Round(r, S(10)))
+            {
+                if (t != null) { var clip = g.Clip; g.SetClip(path, CombineMode.Intersect); g.DrawImage(t, r); g.Clip = clip; }
+                else { using (var b = new SolidBrush(Card)) { g.FillPath(b, path); } }
+                bool sel = pics[i].Equals(cur, StringComparison.OrdinalIgnoreCase);
+                if (sel || Over(r)) { using (var p = new Pen(sel ? Theme.Accent : Color.FromArgb(120, Theme.Accent), S(3))) { g.DrawPath(p, path); } }
+            }
+            string f = pics[i];
+            Hot(r, () => Work("Changing the wallpaper\u2026", () => Backdrop.Set(f, style) ? null : "Windows did not take this picture."));
+        }
+        return y + ((pics.Count + cols - 1) / cols) * (th + gap) + S(4);
+    }
+
+    // ---- Notifications and Focus
+    int NotificationsPage(Graphics g, Rectangle a, int y)
+    {
+        y = Group(g, a, y, new[] {
+            Tiled(Toggle("Allow notifications", Notify.FocusOn ? "Focus is on: notifications come back when it ends" : "Banners from apps and Windows", Notify.Allowed || Notify.FocusOn, on =>
+            {
+                if (Notify.FocusOn) { Notify.EndFocus(); }
+                Notify.Allow(on);
+            }), Red, "\uEA8F"),
+            Toggle("Show on the lock screen", null, Notify.Global("NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK"), on => Notify.SetGlobal("NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK", on)),
+            Toggle("Play sound for notifications", null, Notify.Global("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND"), on => Notify.SetGlobal("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", on)) });
+        y = Section(g, a, y, "Application Notifications");
+        var apps = Data("notify-apps", () =>
+        {
+            if (AppIndex.Apps.Count == 0) { var done = new ManualResetEvent(false); Action ok = () => done.Set(); AppIndex.Loaded += ok; AppIndex.Refresh(); done.WaitOne(15000); AppIndex.Loaded -= ok; }
+            return Notify.List();
+        }) as List<Notify.App>;
+        if (apps == null) { return Wait(g, a, y, "Reading the apps\u2026"); }
+        if (apps.Count == 0) { return Wait(g, a, y, "No app has shown a notification yet"); }
+        return Group(g, a, y, apps.Select(p => Toggle(p.Name, null, p.On, on => { Notify.SetApp(p.Id, on); Forget("notify-apps"); })).ToArray());
+    }
+
+    static readonly string[] FocusModes = { "Do Not Disturb", "Sleep", "Work", "Personal", "Gaming" };
+    static readonly string[] FocusGlyphs = { "\uE708", "\uE708", "\uE821", "\uE77B", "\uE7FC" };
+    static readonly Color[] FocusTiles = { Color.FromArgb(88, 86, 214), Color.FromArgb(48, 176, 199), Color.FromArgb(0, 122, 255), Color.FromArgb(175, 82, 222), Color.FromArgb(52, 199, 89) };
+
+    int FocusPage(Graphics g, Rectangle a, int y)
+    {
+        y = Header(g, a, y, Indigo, "\uE708", "Focus", "Silences notification banners and their sounds while you work, sleep or play. They wait in Windows' notification list.");
+        string now = Prefs.Get("focus_mode", "Do Not Disturb");
+        bool on = Notify.FocusOn;
+        DateTime until = Notify.FocusUntil();
+        var rows = new List<Row>();
+        for (int i = 0; i < FocusModes.Length; i++)
+        {
+            string m = FocusModes[i];
+            bool thisOn = on && now == m;
+            rows.Add(Tiled(Toggle(m, thisOn ? (until == DateTime.MaxValue ? "On" : "On until " + until.ToString("t", CultureInfo.CurrentCulture)) : null, thisOn, v =>
+            {
+                if (v) { Prefs.Set("focus_mode", m); Notify.StartFocus(null); } else { Notify.EndFocus(); }
+            }), FocusTiles[i], FocusGlyphs[i]));
+        }
+        y = Group(g, a, y, rows.ToArray());
+        y = Section(g, a, y, "Turn On For");
+        DateTime evening = DateTime.Today.AddHours(19), morning = DateTime.Today.AddDays(DateTime.Now.Hour < 7 ? 0 : 1).AddHours(7);
+        y = Group(g, a, y, new[] {
+            Entry(Indigo, "\uE823", "1 hour", null, null, () => Notify.StartFocus(TimeSpan.FromHours(1))),
+            Entry(Indigo, "\uE823", DateTime.Now < evening ? "Until this evening" : "Until tomorrow morning", (DateTime.Now < evening ? evening : morning).ToString("t", CultureInfo.CurrentCulture), null, () => Notify.StartFocus((DateTime.Now < evening ? evening : morning) - DateTime.Now)),
+            Entry(Indigo, "\uE823", "Until I turn it off", null, null, () => Notify.StartFocus(null)) });
+        y = Section(g, a, y, "Schedule");
+        return Group(g, a, y, new[] {
+            Tiled(Toggle("Sleep from 10 PM to 7 AM", "Sleep Focus turns on and off by itself", Prefs.Get("focus_sleep", "0") == "1", v => Prefs.Set("focus_sleep", v ? "1" : "0")), FocusTiles[1], "\uE708") });
+    }
+
+    // ---- Privacy & Security
+    static readonly string[][] Senses = { new[] { "location", "Location Services", "\uE81D" }, new[] { "webcam", "Camera", "\uE722" }, new[] { "microphone", "Microphone", "\uE720" } };
+
+    int PrivacyPage(Graphics g, Rectangle a, int y)
+    {
+        foreach (var s in Senses)
+        {
+            string what = s[0], name = s[1];
+            bool device = Privacy.DeviceOff(what);
+            var uses = Data("priv-" + what, () => Privacy.Recent(what)) as List<Privacy.Use>;
+            string sub = device ? "Off for every account on this PC (an administrator turned it off)" : (uses != null && uses.Any(u => u.Now) ? "In use now by " + string.Join(", ", uses.Where(u => u.Now).Select(u => u.Name).ToArray()) : "Apps ask before they use it");
+            var rows = new List<Row> { Tiled(Toggle(name, sub, !device && Privacy.Allowed(what), v => { if (!device) { Privacy.Allow(what, v); Forget("priv-" + what); } }), Blue, s[2]) };
+            if (uses != null) { rows.AddRange(uses.Take(4).Select(u => Fact("    " + u.Name, u.Now ? "Now" : Ago(u.When)))); }
+            y = Group(g, a, y, rows.ToArray());
+        }
+        y = Section(g, a, y, "Security");
+        var def = Data("defender", () => Privacy.Defender()) as Dictionary<string, object>;
+        var sec = new List<Row>();
+        if (def != null)
+        {
+            bool rt = def.ContainsKey("RealTimeProtectionEnabled") && true.Equals(def["RealTimeProtectionEnabled"]);
+            sec.Add(Tiled(Fact("Microsoft Defender", rt ? "Real-time protection on" : "Real-time protection OFF"), rt ? Green : Red, "\uEA18"));
+            object up;
+            if (def.TryGetValue("AntivirusSignatureLastUpdated", out up) && up != null) { sec.Add(Fact("    Security intelligence", WmiDate(up))); }
+        }
+        else if (!Loaded("defender")) { sec.Add(Fact("Microsoft Defender", "Asking\u2026")); }
+        else { sec.Add(Fact("Microsoft Defender", "Windows did not say (another antivirus may be in charge)")); }
+        bool fw = Privacy.FirewallOn();
+        sec.Add(Tiled(Fact("Firewall", fw ? "On" : "Off"), fw ? Green : Red, "\uE72E"));
+        sec.Add(Link(Green, "\uEA18", "JanOS Protect", null, () => Go("protect")));
+        sec.Add(Link(Gray, "\uE72E", "Lock Screen", null, () => Go("lockscreen")));
+        return Group(g, a, y, sec.ToArray());
+    }
+
+    static string Ago(DateTime t)
+    {
+        var d = DateTime.Now - t;
+        if (d.TotalMinutes < 1) { return "Just now"; }
+        if (d.TotalHours < 1) { return (int)d.TotalMinutes + " min ago"; }
+        if (t.Date == DateTime.Today) { return "Today, " + t.ToString("t", CultureInfo.CurrentCulture); }
+        if (t.Date == DateTime.Today.AddDays(-1)) { return "Yesterday"; }
+        return t.ToString("d", CultureInfo.CurrentCulture);
+    }
+
+    static string WmiDate(object v)
+    {
+        try { var t = System.Management.ManagementDateTimeConverter.ToDateTime(Convert.ToString(v)); return Ago(t); } catch (Exception) { return Convert.ToString(v); }
+    }
+
+    // ---- Lock Screen
+    int LockPage(Graphics g, Rectangle a, int y)
+    {
+        y = Group(g, a, y, new[] { Tiled(Action("Lock Screen", "Windows+L does it too", "Lock Now", () => Native.LockWorkStation()), Gray, "\uE72E") });
+        int[] saver = { 0, 60, 120, 300, 600, 1200, 1800, 3600 };
+        bool active = Access.ScreenSaverOn;
+        int secs = active ? Access.ScreenSaverWait : 0;
+        int si = Array.IndexOf(saver, secs);
+        var rows = new List<Row> { Choice("Start Screen Saver when inactive", null, saver.Select(WaitText).ToArray(), si < 0 ? 0 : si, k => { if (!Access.SetScreenSaver(saver[k])) { Say("Windows did not change the screen saver."); } }) };
+        if (active) { rows.Add(Toggle("Require password when the screen saver starts", null, Access.ScreenSaverSecure, v => Access.SetScreenSaverSecure(v))); }
+        if (Power.HasBattery) { rows.Add(Timer("Turn display off on battery when inactive", Power.Video, Power.VideoIdle, true)); }
+        rows.Add(Timer(Power.HasBattery ? "Turn display off on power adapter when inactive" : "Turn display off when inactive", Power.Video, Power.VideoIdle, false));
+        int lockAc = Power.Read(Power.NoGroup, Power.LockOnWake, false);
+        if (lockAc >= 0)
+        {
+            rows.Add(Choice("Require password after waking", null, new[] { "Immediately", "Never" }, lockAc == 0 ? 1 : 0, k =>
+            {
+                bool ok = Power.Write(Power.NoGroup, Power.LockOnWake, false, k == 0 ? 1 : 0) && (!Power.HasBattery || Power.Write(Power.NoGroup, Power.LockOnWake, true, k == 0 ? 1 : 0));
+                if (!ok) { Say("Windows lets only an administrator change this. Use Windows' sign-in options."); }
+            }));
+        }
+        y = Group(g, a, y, rows.ToArray());
+        y = Section(g, a, y, "Password");
+        y = Group(g, a, y, new[] { Link(Gray, "\uE8D7", "Password, PIN, face and fingerprint", "Windows", () => Apps.Open("ms-settings:signinoptions")) });
+        return Note(g, a, y, "Passwords, PINs and Windows Hello stay in Windows' own secure screens. JanOS never sees or keeps them.");
+    }
+
+    // ---- Users & Accounts
+    int UsersPage(Graphics g, Rectangle a, int y)
+    {
+        var card = new Rectangle(a.X, y, a.Width, S(110));
+        Fill(g, card);
+        var av = new Rectangle(card.X + S(22), card.Y + S(19), S(72), S(72));
+        DrawAvatar(g, av);
+        DrawText(g, ThisPC.FullName(), head, Ink, new Rectangle(av.Right + S(20), card.Y + S(22), card.Width - S(140), S(36)));
+        DrawText(g, (ThisPC.IsAdmin() ? "Administrator" : "Standard user") + ", signed in as " + Environment.UserDomainName + "\\" + Environment.UserName, font, Dim, new Rectangle(av.Right + S(20), card.Y + S(62), card.Width - S(140), S(24)));
+        y = card.Bottom + S(16);
+        y = Group(g, a, y, new[] {
+            Link(Blue, "\uE77B", "Name, picture and account", "Windows", () => Apps.Open("ms-settings:yourinfo")),
+            Link(Gray, "\uE8D7", "Password, PIN, face and fingerprint", "Windows", () => Apps.Open("ms-settings:signinoptions")),
+            Link(Gray, "\uE72E", "Lock Screen", null, () => Go("lockscreen")) });
+        y = Section(g, a, y, "Other Users on This PC");
+        var others = Data("users", () => ThisPC.OtherUsers()) as List<string>;
+        if (others == null) { y = Wait(g, a, y, "Reading the accounts\u2026"); }
+        else if (others.Count == 0) { y = Wait(g, a, y, "No other accounts"); }
+        else { y = Group(g, a, y, others.Select(o => Tiled(Info(o, null), Gray, "\uE77B")).ToArray()); }
+        y = Group(g, a, y, new[] { Link(Gray, "\uE710", "Add or remove users", "Windows", () => Apps.Open("ms-settings:otherusers")) });
+        return Note(g, a, y, "Accounts and passwords are changed in Windows' own screens, which need your password or an administrator.");
+    }
+
+    void DrawAvatar(Graphics g, Rectangle av)
+    {
+        var pic = ThisPC.PictureImage();
+        if (pic != null)
+        {
+            using (var path = new GraphicsPath())
+            {
+                path.AddEllipse(av);
+                var clip = g.Clip;
+                g.SetClip(path, CombineMode.Intersect);
+                g.DrawImage(pic, av);
+                g.Clip = clip;
+            }
+            return;
+        }
+        string name = Environment.UserName;
+        using (var b = new LinearGradientBrush(av, Color.FromArgb(120, 170, 255), Color.FromArgb(40, 100, 220), LinearGradientMode.ForwardDiagonal)) { g.FillEllipse(b, av); }
+        using (var f = new Font("Segoe UI Semibold", av.Height * 0.42f, GraphicsUnit.Pixel))
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            g.DrawString(name.Length > 0 ? name.Substring(0, 1).ToUpperInvariant() : "J", f, Brushes.White, av, fmt);
+        }
+    }
+
+    // ---- General's pages: About, Storage, Date & Time, Language & Region, Login Items
+    int AboutPage(Graphics g, Rectangle a, int y)
+    {
+        var card = new Rectangle(a.X, y, a.Width, S(200));
+        Fill(g, card);
+        var pc = new Rectangle(card.X + (card.Width - S(150)) / 2, card.Y + S(26), S(150), S(92));
+        using (var path = Theme.Round(pc, S(10))) using (var b = new LinearGradientBrush(pc, Color.FromArgb(80, 140, 240), Color.FromArgb(190, 120, 220), LinearGradientMode.ForwardDiagonal)) { g.FillPath(b, path); }
+        using (var p = new Pen(Theme.Dark ? Color.FromArgb(110, 110, 116) : Color.FromArgb(50, 50, 54), S(5))) using (var path = Theme.Round(pc, S(10))) { g.DrawPath(p, path); }
+        using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(110, 110, 116) : Color.FromArgb(70, 70, 74))) { g.FillRectangle(b, pc.X - S(14), pc.Bottom + S(2), pc.Width + S(28), S(7)); }
+        string model = ThisPC.Model().Length > 0 ? ThisPC.Model() : Environment.MachineName;
+        DrawText(g, model, model.Length > 34 ? title : head, Ink, new Rectangle(card.X, pc.Bottom + S(18), card.Width, S(40)), true);
+        DrawText(g, ThisPC.WindowsName() + " with JanOS " + Program.JanOSVersion() + " Golden Gate", font, Dim, new Rectangle(card.X, pc.Bottom + S(56), card.Width, S(22)), true);
+        y = card.Bottom + S(16);
+        string gpu = Data("gpu", () => ThisPC.Wmi("Win32_VideoController", "Name")) as string;
+        string serial = Data("serial", () => ThisPC.Wmi("Win32_BIOS", "SerialNumber")) as string;
+        y = Group(g, a, y, new[] {
+            Fact("Name", Environment.MachineName),
+            Fact("Processor", ThisPC.Processor()),
+            Fact("Graphics", gpu ?? "\u2026"),
+            Fact("Memory", ThisPC.Size(ThisPC.Memory()) + ", " + ThisPC.MemoryLoad() + "% in use"),
+            Fact("Serial number", serial ?? "\u2026"),
+            Fact("Windows", ThisPC.Version()),
+            Fact("Up since", (DateTime.Now - ThisPC.Uptime()).ToString("g", CultureInfo.CurrentCulture)) });
+        return Group(g, a, y, new[] { Link(Gray, "\uEDA2", "Storage", null, () => Go("storage")), Link(Gray, "\uE895", "Software Update", null, () => Go("update")) });
+    }
+
+    class Usage { public long Trash, Downloads, Temp; }
+
+    static long FolderSize(string dir, int max)
+    {
+        long n = 0;
+        int seen = 0;
+        try
+        {
+            foreach (var f in new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories))
+            {
+                try { n += f.Length; } catch (Exception) { }
+                if (++seen > max) { break; }
+            }
+        }
+        catch (Exception) { }
+        return n;
+    }
+
+    static long TrashBytes()
+    {
+        string root = Path.GetPathRoot(Environment.SystemDirectory);
+        if (IntPtr.Size == 8) { var i = new Native.RBINFO64 { cbSize = Marshal.SizeOf(typeof(Native.RBINFO64)) }; return Native.SHQueryRecycleBin64(null, ref i) == 0 ? i.Size : 0; }
+        var j = new Native.RBINFO32 { cbSize = Marshal.SizeOf(typeof(Native.RBINFO32)) };
+        return Native.SHQueryRecycleBin32(null, ref j) == 0 ? j.Size : 0;
+    }
+
+    int StoragePage(Graphics g, Rectangle a, int y)
+    {
+        foreach (var d in DriveInfo.GetDrives().Where(x => x.DriveType == DriveType.Fixed || x.DriveType == DriveType.Removable))
+        {
+            long total, free;
+            string label;
+            try { if (!d.IsReady) { continue; } total = d.TotalSize; free = d.AvailableFreeSpace; label = d.VolumeLabel; } catch (Exception) { continue; }
+            var card = new Rectangle(a.X, y, a.Width, S(104));
+            Fill(g, card);
+            string name = (label.Length > 0 ? label : (d.DriveType == DriveType.Removable ? "USB drive" : "Local Disk")) + " (" + d.Name.TrimEnd('\\') + ")";
+            DrawText(g, name, bold, Ink, new Rectangle(card.X + S(18), card.Y + S(14), card.Width / 2, S(24)));
+            DrawText(g, ThisPC.Size(free) + " free of " + ThisPC.Size(total), font, Dim, new Rectangle(card.X + card.Width / 2, card.Y + S(14), card.Width / 2 - S(18), S(24)));
+            var bar = new Rectangle(card.X + S(18), card.Y + S(50), card.Width - S(36), S(22));
+            using (var path = Theme.Round(bar, S(6))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(70, 70, 76) : Color.FromArgb(222, 222, 228))) { g.FillPath(b, path); }
+            int used = (int)Math.Round((total - free) * (double)bar.Width / Math.Max(1, total));
+            double share = (total - free) / (double)Math.Max(1, total);
+            using (var path = Theme.Round(new Rectangle(bar.X, bar.Y, Math.Max(S(8), used), bar.Height), S(6))) using (var b = new SolidBrush(share > 0.9 ? Red : share > 0.75 ? Orange : Blue)) { g.FillPath(b, path); }
+            DrawText(g, Math.Round(share * 100) + "% used", small, Dim, new Rectangle(bar.X, bar.Bottom + S(4), bar.Width, S(20)));
+            y = card.Bottom + S(16);
+        }
+        y = Section(g, a, y, "Recommendations");
+        var u = Data("usage", () => new Usage
+        {
+            Trash = TrashBytes(),
+            Downloads = FolderSize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"), 200000),
+            Temp = FolderSize(Path.GetTempPath(), 200000)
+        }) as Usage;
+        if (u == null) { return Wait(g, a, y, "Measuring\u2026"); }
+        return Group(g, a, y, new[] {
+            Tiled(Action("Trash", ThisPC.Size(u.Trash) + ". Deleted files wait here until it is emptied", "Empty Trash\u2026", () =>
+            {
+                if (Sure("Empty the Trash?", "Its files are deleted for good. This cannot be undone.", "Empty Trash")) { Work("Emptying the Trash\u2026", () => { Native.SHEmptyRecycleBin(Handle, null, 7); return null; }, "usage"); }
+            }), Gray, "\uE74D"),
+            Tiled(Action("Temporary files", ThisPC.Size(u.Temp) + " in your temporary folder", "Clean Up\u2026", () =>
+            {
+                if (Sure("Clean up temporary files?", "Files apps left in your temporary folder more than a day ago are deleted. Files in use stay.", "Clean Up")) { Work("Cleaning up\u2026", () => CleanTemp(), "usage"); }
+            }), Orange, "\uE7C3"),
+            Tiled(Action("Downloads", ThisPC.Size(u.Downloads) + ". Look for old installers and files you do not need", "Open", () => Apps.Open(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"))), Blue, "\uE896") });
+    }
+
+    static string CleanTemp()
+    {
+        long freed = 0;
+        int files = 0;
+        var cut = DateTime.Now.AddDays(-1);
+        var dir = new DirectoryInfo(Path.GetTempPath());
+        foreach (var f in dir.EnumerateFiles("*", SearchOption.AllDirectories))
+        {
+            try { if (f.LastWriteTime < cut) { long n = f.Length; f.Delete(); freed += n; files++; } } catch (Exception) { }
+        }
+        foreach (var d in dir.EnumerateDirectories("*", SearchOption.AllDirectories).OrderByDescending(x => x.FullName.Length))
+        {
+            try { if (!d.EnumerateFileSystemInfos().Any()) { d.Delete(); } } catch (Exception) { }
+        }
+        Log.Write("temporary files: " + files + " deleted, " + freed + " bytes");
+        return "Deleted " + files + " old temporary files: " + ThisPC.Size(freed) + " freed.";
+    }
+
+    static readonly string[] Days = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
+
+    int DateTimePage(Graphics g, Rectangle a, int y)
+    {
+        var now = DateTime.Now;
+        y = Group(g, a, y, new[] { Tiled(Fact("Date and time", now.ToString("D", CultureInfo.CurrentCulture) + ", " + now.ToString("t", CultureInfo.CurrentCulture)), Blue, "\uEC92") });
+        var zones = TimeZoneInfo.GetSystemTimeZones().ToList();
+        var local = TimeZoneInfo.Local;
+        int zi = zones.FindIndex(z => z.Id == local.Id);
+        bool auto = Convert.ToString(Reg.Machine(@"SYSTEM\CurrentControlSet\Services\W32Time\Parameters", "Type", "")).Equals("NTP", StringComparison.OrdinalIgnoreCase);
+        y = Group(g, a, y, new[] {
+            Fact("Set time automatically", auto ? "On (from the internet)" : "Off"),
+            Choice("Time zone", null, zones.Select(z => z.DisplayName).ToArray(), zi, k =>
+            {
+                string id = zones[k].Id;
+                Work("Changing the time zone\u2026", () =>
+                {
+                    var p = Process.Start(new ProcessStartInfo("tzutil.exe", "/s \"" + id + "\"") { CreateNoWindow = true, UseShellExecute = false });
+                    p.WaitForExit(10000);
+                    TimeZoneInfo.ClearCachedData();
+                    return p.ExitCode == 0 ? null : "Windows did not change the time zone.";
+                });
+            }),
+            Toggle("24-hour time", "In the menu bar and in apps", ThisPC.Clock24, v => { ThisPC.SetClock24(v); Program.LocaleChanged(); }),
+            Choice("First day of week", null, Days, ThisPC.FirstDay, k => { ThisPC.SetFirstDay(k); Program.LocaleChanged(); }) });
+        return y;
+    }
+
+    int LanguagePage(Graphics g, Rectangle a, int y)
+    {
+        var ui = CultureInfo.CurrentUICulture;
+        var fmt = CultureInfo.CurrentCulture;
+        string region = "";
+        try { region = new RegionInfo(fmt.Name).DisplayName; } catch (Exception) { }
+        y = Group(g, a, y, new[] {
+            Tiled(Fact("Language of Windows", ui.NativeName), Blue, "\uE774"),
+            Fact("Region", region),
+            Fact("Formats", fmt.NativeName),
+            Fact("Example", DateTime.Now.ToString("D", fmt) + ", " + DateTime.Now.ToString("t", fmt) + ", " + 1234567.89.ToString("N2", fmt)) });
+        y = Section(g, a, y, "Input Sources");
+        y = Group(g, a, y, InputLanguage.InstalledInputLanguages.Cast<InputLanguage>().Select(l => Fact(l.Culture.NativeName, l.LayoutName)).ToArray());
+        y = Group(g, a, y, new[] { Link(Blue, "\uE774", "Add a language", "Windows", () => Apps.Open("ms-settings:regionlanguage")) });
+        return Note(g, a, y, "New languages are downloaded and installed by Windows.");
+    }
+
+    int LoginItemsPage(Graphics g, Rectangle a, int y)
+    {
+        var items = Data("login", () => ThisPC.LoginItems()) as List<ThisPC.Startup>;
+        y = Section(g, a, y, "Open at Login");
+        if (items == null) { return Wait(g, a, y, "Reading\u2026"); }
+        if (items.Count == 0) { y = Wait(g, a, y, "Nothing opens at login"); }
+        else
+        {
+            y = Group(g, a, y, items.Select(s => s.Mine ? Toggle(s.Name, Short(s.Command), s.On, v => { ThisPC.SetLoginItem(s, v); Forget("login"); })
+                : Fact(s.Name, (s.On ? "On" : "Off") + ", for every account")).ToArray());
+        }
+        y = Group(g, a, y, new[] { Action("Add an app", "It opens each time you sign in", "Add\u2026", () =>
+        {
+            using (var d = new OpenFileDialog { Title = "Choose an app to open at login", Filter = "Apps and shortcuts|*.exe;*.lnk|All files|*.*", InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) })
+            {
+                if (d.ShowDialog(this) != DialogResult.OK) { return; }
+                Reg.Set(@"Software\Microsoft\Windows\CurrentVersion\Run", Path.GetFileNameWithoutExtension(d.FileName), "\"" + d.FileName + "\"", RegistryValueKind.String);
+                Forget("login");
+            }
+        }) });
+        return Note(g, a, y, "Turning an app off here stops it from opening at login, the way Task Manager does; the app stays installed. Items for every account need an administrator to change.");
+    }
+
+    static string Short(string s) { s = (s ?? "").Trim(); return s.Length > 70 ? s.Substring(0, 67) + "\u2026" : s; }
+
+    // ---- Accessibility, Keyboard, Mouse
+    int AccessibilityPage(Graphics g, Rectangle a, int y)
+    {
+        y = Section(g, a, y, "Vision");
+        y = Group(g, a, y, new[] {
+            Tiled(Toggle("Zoom", "Windows+Plus zooms in, Windows+Esc stops", Access.Running("Magnify"), v => { if (v) { Apps.Open("magnify.exe"); } else { Apps.Keys(0x5B, 0x1B); } Thread.Sleep(400); }), Blue, "\uE71E"),
+            Tiled(Toggle("Screen reader (Narrator)", "Reads what is on the screen aloud; Windows+Ctrl+Enter", Access.Running("Narrator"), v => { Apps.Keys(0x5B, 0x11, 0x0D); Thread.Sleep(600); }), Blue, "\uE7F5"),
+            Tiled(Toggle("Increase contrast", "Windows' high-contrast colors", Access.HighContrast, v => { if (!Access.SetHighContrast(v)) { Say("Windows did not change the contrast."); } }), Black, "\uE793"),
+            Tiled(Toggle("Reduce motion", "Fewer animations in windows and menus", Access.ReduceMotion, v => Access.SetReduceMotion(v)), Gray, "\uE7B3") });
+        y = Section(g, a, y, "Motor");
+        y = Group(g, a, y, new[] {
+            Tiled(Toggle("Sticky Keys", "Press Shift, Ctrl, Alt or Windows one at a time for shortcuts", Access.StickyKeys, v => Access.SetStickyKeys(v)), Blue, "\uE765"),
+            Tiled(Toggle("On-screen keyboard", null, Access.Running("osk"), v =>
+            {
+                if (v) { Apps.Open("osk.exe"); }
+                else { foreach (var p in Process.GetProcessesByName("osk")) { try { p.CloseMainWindow(); } catch (Exception) { } } }
+                Thread.Sleep(500);
+            }), Blue, "\uE765"),
+            Tiled(Toggle("Show pointer location with Ctrl", "Press Ctrl to see where the pointer is", Access.PointerFinder, v => Access.SetPointerFinder(v)), Blue, "\uE7C9") });
+        return Group(g, a, y, new[] { Link(Gray, "\uE765", "Keyboard", null, () => Go("keyboard")), Link(Gray, "\uE962", "Mouse", null, () => Go("mouse")) });
+    }
+
+    int KeyboardPage(Graphics g, Rectangle a, int y)
+    {
+        y = Group(g, a, y, new[] {
+            Slider("repeat", "Key repeat rate", Access.KeyRepeat, 0, 31, null, v => Access.SetKeyRepeat(v), "\uE916", "\uE916"),
+            Slider("delay", "Delay until repeat", 3 - Access.KeyDelay, 0, 3, null, v => Access.SetKeyDelay(3 - v), "\uE916", "\uE916"),
+            Toggle("Sticky Keys", null, Access.StickyKeys, v => Access.SetStickyKeys(v)) });
+        y = Section(g, a, y, "Keyboard Shortcuts");
+        y = Group(g, a, y, new[] {
+            Fact("Search or Ask", "Alt+Space"), Fact("Lock screen", "Windows+L"), Fact("Screenshot", "Windows+Shift+S"),
+            Fact("Show the desktop", "Windows+D"), Fact("All windows", "Windows+Tab"), Fact("Switch apps", "Alt+Tab"), Fact("Close a window", "Alt+F4") });
+        return Group(g, a, y, new[] { Link(Blue, "\uE774", "Input sources", null, () => Go("language")) });
+    }
+
+    int MousePage(Graphics g, Rectangle a, int y)
+    {
+        int[] lines = { 1, 2, 3, 5, 7, 10 };
+        int li = Array.IndexOf(lines, Access.ScrollLines);
+        return Group(g, a, y, new[] {
+            Slider("mouse", "Tracking speed", Access.MouseSpeed, 1, 20, null, v => Access.SetMouseSpeed(v), "\uE962", "\uE962"),
+            Slider("dbl", "Double-click speed", 900 - Access.DoubleClick, 0, 700, null, v => Access.SetDoubleClick(900 - v), "\uE962", "\uE962"),
+            Choice("Scrolling speed", "Lines moved by each notch of the wheel", lines.Select(n => n + (n == 1 ? " line" : " lines")).ToArray(), li < 0 ? 2 : li, k => Access.SetScrollLines(lines[k])),
+            Toggle("Use the right button as the main button", null, Access.SwapButtons, v => Access.SetSwapButtons(v)),
+            Toggle("Show pointer location with Ctrl", null, Access.PointerFinder, v => Access.SetPointerFinder(v)) });
     }
 
     int Header(Graphics g, Rectangle a, int y, Color tile, string glyph, string t, string text)
@@ -3617,10 +6625,168 @@ class SettingsWindow : Form
     }
 }
 
+// A small JanOS dialog: a message with one or two buttons, a text or password field, or a countdown that answers
+// "no" by itself (for display changes). Run returns the text typed (or "" without a field) for OK, null otherwise.
+class AskBox : Form
+{
+    readonly float scale;
+    readonly Color tile;
+    readonly string glyph, head, text, ok, cancel;
+    readonly int input;
+    readonly TextBox box;
+    readonly Font font, bold, small;
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 1000 };
+    Rectangle okRect, cancelRect, showRect;
+    int left, textHeight;
+    Point mouse = new Point(-1, -1);
+
+    public static string Run(IWin32Window owner, float scale, Color tile, string glyph, string head, string text, string ok, string cancel, int input, int seconds = 0)
+    {
+        using (var f = new AskBox(scale, tile, glyph, head, text, ok, cancel, input, seconds))
+        {
+            var r = f.ShowDialog(owner);
+            return r == DialogResult.OK ? (f.box != null ? f.box.Text : "") : null;
+        }
+    }
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+    Color Back { get { return Theme.Dark ? Color.FromArgb(44, 44, 48) : Color.FromArgb(246, 246, 248); } }
+    Color Ink { get { return Theme.Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30); } }
+    Color Dim { get { return Theme.Dark ? Color.FromArgb(160, 160, 166) : Color.FromArgb(110, 110, 116); } }
+
+    AskBox(float scale, Color tile, string glyph, string head, string text, string ok, string cancel, int input, int seconds)
+    {
+        this.scale = scale; this.tile = tile; this.glyph = glyph; this.head = head; this.text = text; this.ok = ok; this.cancel = cancel; this.input = input;
+        left = seconds;
+        Text = head;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.CenterParent;
+        ShowInTaskbar = false;
+        KeyPreview = true;
+        DoubleBuffered = true;
+        BackColor = Back;
+        font = new Font("Segoe UI", S(14), GraphicsUnit.Pixel);
+        bold = new Font("Segoe UI Semibold", S(16), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
+        int w = S(420);
+        textHeight = TextRenderer.MeasureText(text ?? "", font, new Size(w - S(56), 1000), TextFormatFlags.WordBreak).Height;
+        int h = S(150) + textHeight + (input > 0 ? S(54) : 0) + (input == 2 ? S(30) : 0) + (seconds > 0 ? S(22) : 0);
+        ClientSize = new Size(w, h);
+        if (input > 0)
+        {
+            box = new TextBox { BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", S(15), GraphicsUnit.Pixel), UseSystemPasswordChar = input == 2 };
+            box.BackColor = Theme.Dark ? Color.FromArgb(30, 30, 33) : Color.White;
+            box.ForeColor = Ink;
+            box.Bounds = new Rectangle(S(40), S(108) + textHeight + S(12), w - S(80), S(24));
+            Controls.Add(box);
+        }
+        if (seconds > 0)
+        {
+            tick.Tick += (s, e) => { left--; if (left <= 0) { tick.Stop(); DialogResult = DialogResult.Cancel; } Invalidate(); };
+            tick.Start();
+        }
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; return cp; } }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int round = 2;
+        Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);
+        int dark = Theme.Dark ? 1 : 0;
+        Native.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
+    }
+
+    protected override void OnShown(EventArgs e) { base.OnShown(e); if (box != null) { box.Focus(); } Native.SetForegroundWindow(Handle); }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape && cancel != null) { DialogResult = DialogResult.Cancel; return true; }
+        if (keyData == Keys.Enter) { Done(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    void Done()
+    {
+        if (box != null && box.Text.Length == 0) { return; }
+        DialogResult = DialogResult.OK;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); mouse = e.Location; Cursor = okRect.Contains(mouse) || cancelRect.Contains(mouse) || showRect.Contains(mouse) ? Cursors.Hand : Cursors.Default; Invalidate(); }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) { return; }
+        if (okRect.Contains(e.Location)) { Done(); }
+        else if (cancelRect.Contains(e.Location)) { DialogResult = DialogResult.Cancel; }
+        else if (showRect.Contains(e.Location) && box != null) { box.UseSystemPasswordChar = !box.UseSystemPasswordChar; Invalidate(); }
+        else if (e.Y < S(40)) { Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero); }   // drag by the top
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        int w = ClientSize.Width;
+        Glyphs.Tile(g, new Rectangle((w - S(56)) / 2, S(22), S(56), S(56)), tile, glyph);
+        TextRenderer.DrawText(g, head, bold, new Rectangle(S(20), S(84), w - S(40), S(24)), Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        TextRenderer.DrawText(g, text ?? "", font, new Rectangle(S(28), S(110), w - S(56), textHeight), Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        int y = S(110) + textHeight + S(8);
+        if (box != null)
+        {
+            var field = new Rectangle(S(28), y, w - S(56), S(34));
+            using (var path = Theme.Round(field, S(8)))
+            using (var b = new SolidBrush(box.BackColor))
+            using (var p = new Pen(Theme.Accent, S(2)))
+            {
+                g.FillPath(b, path);
+                g.DrawPath(p, path);
+            }
+            y = field.Bottom + S(10);
+            if (input == 2)
+            {
+                showRect = new Rectangle(S(28), y, S(200), S(22));
+                var cb = new Rectangle(showRect.X, showRect.Y + S(3), S(16), S(16));
+                bool shown = !box.UseSystemPasswordChar;
+                using (var path = Theme.Round(cb, S(4))) using (var b = new SolidBrush(shown ? Theme.Accent : (Theme.Dark ? Color.FromArgb(70, 70, 76) : Color.White))) using (var p = new Pen(Color.FromArgb(70, 0, 0, 0))) { g.FillPath(b, path); g.DrawPath(p, path); }
+                if (shown) { using (var p = new Pen(Color.White, S(2))) { g.DrawLines(p, new[] { new Point(cb.X + S(4), cb.Y + S(8)), new Point(cb.X + S(7), cb.Y + S(11)), new Point(cb.X + S(12), cb.Y + S(5)) }); } }
+                TextRenderer.DrawText(g, "Show password", small, new Rectangle(cb.Right + S(8), showRect.Y, S(170), showRect.Height), Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                y = showRect.Bottom + S(8);
+            }
+        }
+        if (left > 0)
+        {
+            TextRenderer.DrawText(g, "Going back in " + left + (left == 1 ? " second" : " seconds"), small, new Rectangle(0, y, w, S(20)), Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+            y += S(22);
+        }
+        int bh = S(34), gap = S(12);
+        int bw = cancel != null ? (w - S(56) - gap) / 2 : w - S(56);
+        int by = ClientSize.Height - bh - S(20);
+        cancelRect = cancel != null ? new Rectangle(S(28), by, bw, bh) : Rectangle.Empty;
+        okRect = new Rectangle(cancel != null ? cancelRect.Right + gap : S(28), by, bw, bh);
+        if (cancel != null) { Btn(g, cancelRect, cancel, false); }
+        Btn(g, okRect, ok, true);
+        using (var p = new Pen(Theme.Dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0))) { g.DrawRectangle(p, 0, 0, w - 1, ClientSize.Height - 1); }
+    }
+
+    void Btn(Graphics g, Rectangle r, string t, bool primary)
+    {
+        Color c = primary ? Theme.Accent : (Theme.Dark ? Color.FromArgb(70, 70, 76) : Color.FromArgb(226, 226, 230));
+        if (r.Contains(mouse)) { c = Glyphs.Lighter(c, 0.1f); }
+        using (var path = Theme.Round(r, S(9))) using (var b = new SolidBrush(c)) { g.FillPath(b, path); }
+        TextRenderer.DrawText(g, t, font, r, primary ? Color.White : Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+    }
+}
+
 static class Program
 {
     static MenuBar bar;
     static string settingsPage;
+    // -hidden (with -preview): nothing on the screen and no focus taken; for pictures of JanOS Settings while someone uses the PC
+    public static bool Hidden;
     static Point previewClick = new Point(-1, -1);   // a preview's -click x,y: a click in JanOS Settings, then the picture 12 s later
 
     [STAThread]
@@ -3628,7 +6794,7 @@ static class Program
     {
         int preview = 0, after = 0;
         string shot = null;
-        bool menu = false;
+        bool menu = false, controls = false;
         string searchText = null;
         int timerSecs = 0;
         for (int i = 0; i < args.Length; i++)
@@ -3648,6 +6814,8 @@ static class Program
             else if (args[i] == "-after" && i + 1 < args.Length) { int.TryParse(args[++i], out after); }
             else if (args[i] == "-shot" && i + 1 < args.Length) { shot = args[++i]; }
             else if (args[i] == "-menu") { menu = true; }
+            else if (args[i] == "-control") { controls = true; }
+            else if (args[i] == "-hidden") { Hidden = true; }
             else if (args[i] == "-restore") { ShowTaskbar(true); return 0; }
             else if (args[i] == "-icons" && i + 1 < args.Length) { return DesktopIcons(args[i + 1] == "show"); }
         }
@@ -3657,6 +6825,7 @@ static class Program
         using (var one = new Mutex(true, preview > 0 ? @"Local\JanOSDesktopPreview" : @"Local\JanOSDesktop", out first))
         {
             if (!first) { return 0; }
+            if (preview == 0) { Hidden = false; }
             Native.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -3674,25 +6843,40 @@ static class Program
             var dock = new DockBar(preview > 0, scale);
             bar.DockWindow = dock;
             dock.Bar = bar;
-            if (preview > 0) { Preview(preview, shot, menu, searchText, dock); if (timerSecs > 0) { bar.StartTimer(TimeSpan.FromSeconds(timerSecs)); } }
+            if (preview > 0) { Preview(preview, shot, menu, controls, searchText, dock); if (timerSecs > 0) { bar.StartTimer(TimeSpan.FromSeconds(timerSecs)); } }
             else
             {
                 Log.Write("started");
                 ShowTaskbar(false);
-                Application.ApplicationExit += (s, e) => { ShowTaskbar(true); Log.Write("quit"); };
+                Application.ApplicationExit += (s, e) => { ShowTaskbar(true); Screens.Reset(); Log.Write("quit"); };
+                Screens.Follow(true);
+                Notify.Follow();
             }
             // janos sets this event to make it quit cleanly (a preview has its own, for tests)
             var quit = new EventWaitHandle(false, EventResetMode.ManualReset, preview > 0 ? @"Local\JanOSDesktopPreviewQuit" : @"Local\JanOSDesktopQuit");
             quit.Reset();
-            ThreadPool.RegisterWaitForSingleObject(quit, (s, timedOut) => bar.BeginInvoke(new Action(Application.Exit)), null, -1, true);
-            dock.Show();
+            // watched only once the menu bar has its window: a quit sent while starting then works at once
+            // (BeginInvoke before that throws and would stop the program with an error)
+            bool watching = false;
+            Action watch = () =>
+            {
+                if (watching) { return; }
+                watching = true;
+                ThreadPool.RegisterWaitForSingleObject(quit, (s, timedOut) =>
+                {
+                    try { bar.BeginInvoke(new Action(Application.Exit)); }
+                    catch (InvalidOperationException) { }
+                }, null, -1, true);
+            };
+            if (bar.IsHandleCreated) { watch(); } else { bar.HandleCreated += (s, e) => watch(); }
+            if (!Hidden) { dock.Show(); }
             Application.Run(bar);
             GC.KeepAlive(one);
         }
         return 0;
     }
 
-    static void Preview(int seconds, string shot, bool menu, string searchText, DockBar dock)
+    static void Preview(int seconds, string shot, bool menu, bool controls, string searchText, DockBar dock)
     {
         var t = new System.Windows.Forms.Timer { Interval = 900 };
         int step = 0;
@@ -3701,8 +6885,10 @@ static class Program
             step++;
             if (step == 1 && searchText != null) { bar.OpenSearch(searchText); }
             else if (step == 1 && menu) { bar.OpenLogoMenu(); }
+            else if (step == 1 && controls) { bar.ToggleControl(); }
             if (step == 1 && settingsPage != null) { SettingsWindow.Show(settingsPage, bar.UiScale); }
             if (step == 2 && previewClick.X >= 0) { SettingsWindow.ClickAt(previewClick); }
+            if (Hidden && step >= 2) { SettingsWindow.PaintHidden(); }
             if (step == (previewClick.X >= 0 ? 16 : 3) && shot != null) { Shot(shot, dock); }
             if (step * 900 >= seconds * 1000) { t.Stop(); Application.Exit(); }
         };
@@ -3715,6 +6901,7 @@ static class Program
         try
         {
             // Settings open: its own drawing (other windows may be in front of it)
+            if (ControlCenter.Picture(file)) { return; }
             if (bar.SearchBounds.IsEmpty && SettingsWindow.Picture(file)) { return; }
             // Search open: a picture of it alone (it may cover the preview's menu bar)
             IntPtr alone = bar.SearchBounds.IsEmpty ? IntPtr.Zero : bar.SearchHandle;
@@ -3909,6 +7096,19 @@ static class Program
         }
         catch (Exception) { }
         return StateValue("Version") ?? "?";
+    }
+
+    // the clock format or first weekday changed: read Windows' formats again (the menu bar's clock uses them)
+    public static void LocaleChanged()
+    {
+        try
+        {
+            CultureInfo.CurrentCulture.ClearCachedData();
+            Thread.CurrentThread.CurrentCulture = new CultureInfo(CultureInfo.CurrentCulture.Name, true);
+            TimeZoneInfo.ClearCachedData();
+        }
+        catch (Exception ex) { Log.Write("formats: " + ex.Message); }
+        if (bar != null) { bar.Invalidate(); }
     }
 
     public static void RestartSelf()
