@@ -181,6 +181,7 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 | `janos sound "C:\path\sound.wav"` | Play your sound when you sign in; `janos sound off`, `janos sound play` to test |
 | `janos keys mac` | Mac shortcuts (Alt is where Command is): Alt+C/V/X copy/paste/cut, Alt+Z undo, Alt+Shift+Z redo, Alt+A/S/F/W/T/N/P/R, Alt+Q quit. Uses Microsoft PowerToys (offered with winget if missing); your own remaps stay. `janos keys off` |
 | `janos protect` | JanOS Protect status; also `on`, `off`, `scan`, `update`, `test` |
+| `janos protect check "C:\path\file"` / `allow` | Look at one file now / leave a file you trust alone |
 | `janos protect folders on` / `off` | Private folders: apps you have not allowed cannot change Documents, Pictures, Videos, Music, Desktop (one administrator prompt) |
 | `janos protect folders allow "C:\path\app.exe"` | Let an app you trust change the private folders |
 | `janos privacy` | Which apps used the camera, microphone, location or screen capture, and when (in use now is shown in yellow) |
@@ -224,8 +225,25 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   controls (Spotify, a browser, Media Player...). Click it for Play/Pause, Next, Previous or Hide Now Playing. A
   **timer** from Search counts down next to it; click it to pause, add a minute or cancel. When it ends you hear a
   sound and see a notice.
-- **Dock**: glass with a bright edge. File Explorer, the apps pinned to your Windows taskbar and System Settings at
-  first, a dot under the open apps, open apps that are not kept in it after a line, and **Downloads** and the
+- **Apps** (the **Windows key**): all your apps on the whole screen, over the blurred wallpaper. Type to find one, Enter or
+  a click opens it; the wheel, the arrows or a drag turn the page. With another key (Windows+L, Windows+V...) the Windows
+  key works as always. While an app run as administrator is in front, Windows opens its own Start instead.
+- **Files** (the Dock, or **Windows+E**): JanOS's own file window, with a sidebar, icons or a list, search, rename, copy,
+  move, drag and drop, and the Trash with Put Back. **Space** shows a quick look at a file. File Explorer is still there.
+- **Right-click menus** like a Mac's, on the desktop and in Files: Open With, Move to Trash, Get Info, Rename, Compress,
+  Duplicate, Make Alias, Quick Look, Copy, Share, seven **tag** colors, **Quick Actions** (Rotate, Markup, Create PDF,
+  Convert Image), Copy To, Move To, Launch With and more. **Shift** with a right click, or Show More Options, gives
+  Windows' own menu. Settings > Right-Click Menus chooses what is in them, and can make Control-click a right click;
+  Settings > Trackpad has the secondary click, tap to click, speed and scrolling (Windows 11 24H2 or newer).
+- **Window buttons**: red, yellow and green on the windows of your apps, over the ones Windows gives them (no app is
+  changed). Red closes, yellow minimizes, green zooms; right-click green for Windows' snap layouts. **Swipe** them to the
+  other side of a window by dragging them, or with two fingers. Settings > Desktop & Dock > Window Buttons: side, size,
+  color and order. Apps run as administrator, and the few that do not tell where their buttons are, keep Windows' ones.
+- **Overview** (**Windows+Tab**): all open windows side by side; click one to go to it. **Hot corners** can open it,
+  Apps, the desktop and more (off until you choose them in Settings > Desktop & Dock).
+- **Dock**: frosted glass, every icon a rounded tile of the same size. A Dock you have not changed gets the usual apps
+  that are on your PC (Files, Apps, browser, mail, photos, calendar, notes, music, store, Settings) once; the list
+  before is kept in `dock-before.txt`. A dot under the open apps, open apps that are not kept in it after a line, and **Downloads** and the
   **Trash** (the Recycle Bin) at the end. Click to open or bring to the front; right-click for Keep in Dock, Remove
   from Dock and Quit, or Empty Trash (Windows asks first). Drag an icon along the Dock to move it, or away from it to
   remove it. **Settings > Desktop & Dock**: size, magnification, position (bottom, left or right), automatic hiding,
@@ -244,13 +262,31 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   Now Playing and buttons for Lock Screen, Screenshot, Dark Mode, Low Power, Cast, Zoom, Keyboard and Timer. Click
   Wi-Fi, Bluetooth, Focus, Display, Sound or Battery for more: networks to join, devices, outputs, and the apps using
   a lot of energy. The Wi-Fi and battery icons in the menu bar open their part of it directly.
+- **Notification Center** (click the date and time in the menu bar): JanOS's own notices (timers, JanOS Protect,
+  JanOS and Windows updates, a disk almost full, Defender's real-time protection off), newest first; click one to
+  open its page, or Clear All. A red dot after the clock means one you have not seen. Under them, **widgets**:
+  Calendar, Weather, Clock, Battery, System (CPU and memory), Storage and Security (Defender, firewall, JanOS
+  Protect). Choose them in Settings > Notifications > Widgets. Weather comes from Open-Meteo only after you choose a
+  city there; JanOS sends the city's name once to find it, then only its coordinates, at most every 30 minutes while
+  the widget shows. Windows lets only Store apps read other apps' notifications, so those stay in Windows' own list
+  (Windows+N; there is a link at the top).
+- **Windows Settings opens JanOS Settings**: Windows+I, the Dock's System Settings, and links from apps or Windows
+  that open a Windows Settings page now show the same page in JanOS Settings (Windows Update, Display, Sound,
+  Bluetooth, Apps, Privacy & security and about 40 others). JanOS reads which page Windows Settings shows (the page
+  names Windows gives screen readers, in English), closes it and opens its own. A Windows page JanOS has no page for
+  yet opens a page with **Open in Windows Settings**, which brings Windows Settings back at that page. Off in
+  Settings > General.
+- **Windows Update** in JanOS Settings (General > Windows Update): whether updates are waiting, their sizes, the
+  update history with each result as Windows reports it, Install Now (Windows asks for administrator rights; the
+  result comes as a notice) and Restart Now when Windows needs it. **Apps** (General > Apps): the installed apps,
+  with Uninstall (each app's own uninstaller).
 - **Animations**: menus, Control Center and Settings open and move smoothly, and a window you minimize pours into its
-  icon in the Dock. Settings > Appearance > Animations: **On**, **Like Windows** (follows Windows' animation effects)
+  icon in the Dock like a genie and comes back out the same way (hold Shift for slow motion). Settings > Appearance > Animations: **On**, **Like Windows** (follows Windows' animation effects)
   or **Off**. The minimize animation stays off while Windows' own minimize animation is on, so there are never two.
 - **Your own logo**: Settings > Menu Bar > Logo > My picture puts a picture of your choice at the left of the menu bar
   instead of JanOS's J. It is copied to `%LOCALAPPDATA%\JanOS\logo.png` and stays on your PC. A one-color picture with
   a see-through background takes the menu bar's text color.
-- **Light**: no measurable CPU while idle and about 30 MB of memory. Nothing redraws on a timer that ticks every
+- **Light**: no measurable CPU while idle and about 50 MB of memory after Apps, Overview and Files were used. Nothing redraws on a timer that ticks every
   second (the clock redraws once a minute; a timer you start redraws its few digits each second while it runs), so it
   does not slow a weak PC. Now Playing changes only when Windows reports a change, so it does not poll. Light or dark follows Windows, and the
   highlight follows the accent color (`janos accent`). Maximized windows stop at the menu bar and above the Dock, and both hide for full-screen apps.
@@ -266,16 +302,26 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   | `search_key=off` | Alt+Space does not open Search or Ask (the magnifier still does) |
   | `menubar=solid` | A plain menu bar instead of the see-through one |
   | `appmenus=0` | No File, Edit, View, Window and Help in the menu bar |
+  | `win_key=start`, `overview_key=0`, `files=0` | The Windows key opens Windows' Start, Windows+Tab its Task View, and folders open in File Explorer |
+  | `corner_tl`, `corner_tr`, `corner_bl`, `corner_br` | Hot corners: `apps`, `overview`, `desktop`, `notices`, `search`, `lock` or `display` |
+  | `menubar_wifi=0`, `menubar_battery=0`, `menubar_search=0`, `menubar_sound=1` | Menu bar icons to hide, and the Sound icon |
+  | `buttons=0`, `buttons_side=left` or `right`, `buttons_size=small` or `large`, `buttons_color=graphite`, `buttons_order=mac` | Window buttons: off, their side, size, color, and red first on the right side too |
+  | `buttons_apps=` | The apps whose buttons you swiped, as `program.exe:left,...` |
+  | `minimize=scale` | Windows shrink into the Dock without the genie curve |
+  | `dock_icons=windows` | Windows' own icons in the Dock, not rounded tiles |
   | `dock_ends=0` | No Downloads and Trash at the end of the Dock |
   | `dock_size=28`-`96`, `dock_magnify=0` or a size | Dock icons in pixels (48), and their size under the pointer (0: no magnification) |
   | `dock_position=bottom`, `left` or `right`; `dock_autohide=1` | Where the Dock sits; it hides until the pointer touches the edge |
   | `dock_bounce=0`, `dock_dots=0`, `dock_recents=0` | No bouncing icons, no dots under open apps, no recent apps |
   | `motion=on`, `windows` or `off` | Animations always, as Windows' animation effects say, or never |
+  | `widgets=calendar,weather,...` | Notification Center's widgets, in order (`none`: no widgets) |
+  | `weather_place=` | The Weather widget's city, as `name\|latitude\|longitude` (Settings > Notifications sets it) |
+  | `settings_redirect=0` | Windows Settings stays Windows Settings (it opens JanOS Settings by default) |
   | `logo=` | Empty: JanOS's J. A path to a PNG: that picture (Settings > Menu Bar sets it) |
 
   JanOS Settings changes these for you.
 
-It is new: the Mac desktop still has more (Finder, Launchpad, widgets, real blur behind the glass).
+It is new: the Mac desktop still has more (widgets on the desktop, an app store window, real blur behind the glass).
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what comes next.
 
 ## JanOS Protect
@@ -285,9 +331,15 @@ A light malware shield in the spirit of macOS XProtect. It works with Microsoft 
 - **Signatures.** JanOS keeps a list of known bad files (their SHA-256, in [`rules/protect-rules.json`](rules/protect-rules.json)).
   When a program arrives or changes in Downloads, on the Desktop or in the Startup folder and matches, JanOS moves it
   to the Recycle Bin and shows a notice. Defender's own signatures keep working underneath.
+- **Defender's scanner, at once.** A program that comes from the internet, or is on a USB drive you plug in, is shown to
+  Microsoft Defender's scanner when it arrives. What Defender calls malware goes to the Recycle Bin.
 - **Behavior.** Defender's behavior monitoring and cloud protection, plus JanOS's own warnings: a program dressed up as
-  a document (`invoice.pdf.exe`), a name with a hidden reversed character, or a new program set to start at sign-in.
-  These go to `%LOCALAPPDATA%\JanOS\protect\suspicious.log` with their SHA-256, so they can become signatures.
+  a document (by its name, `invoice.pdf.exe`; by what is in it; or inside a ZIP), a name with a hidden reversed
+  character, a script or shortcut that switches Defender off, deletes backups or runs something straight from the
+  internet, a new program set to start at sign-in, a hosts file that sends web addresses elsewhere, and a USB drive that
+  wants to start a program by itself. These go to `%LOCALAPPDATA%\JanOS\protect\suspicious.log`.
+- **Your word counts.** `janos protect check <file>` (or right-click > Common > Check with JanOS Protect) looks at one
+  file now; `janos protect allow <file>` leaves a file you trust alone. Defender still decides for itself.
 - **Remediator.** Once a day, when the PC is awake and nobody is using it: the signatures are updated, your folders are
   checked against them, and Defender runs a quick scan. It stops when you come back.
 - **Background updates.** The signature list is read from this repository at every sign-in and every day, apart from
@@ -295,8 +347,10 @@ A light malware shield in the spirit of macOS XProtect. It works with Microsoft 
 
 **Light on the PC.** The shield is a small native program, `JanOSProtect.exe`, that JanOS builds on your PC from
 [`src/JanOSProtect.cs`](src/JanOSProtect.cs) with the C# compiler that comes with Windows (nothing prebuilt is
-downloaded). It uses about 3 MB of memory and no CPU while nothing happens, against about 80 MB for a PowerShell
-window. If the compiler is missing, JanOS uses the PowerShell version instead.
+downloaded). It sleeps until Windows says that something changed: about 4 MB of memory and no CPU while nothing happens, against about 80 MB for a PowerShell
+window. If the compiler is missing, or Windows does not let the program start, JanOS uses the simpler PowerShell version instead.
+Microsoft Defender's rule *Use advanced protection against ransomware*, where it is turned on, can block the native
+shield (it is built on your PC and unsigned); `protect.log` says so.
 
 **Private folders.** `janos protect folders on` turns on Defender's Controlled folder access: apps you have not allowed
 cannot change Documents, Pictures, Videos, Music, Desktop and Favorites, which also keeps ransomware and AI agents out
@@ -304,7 +358,7 @@ of them. Windows shows a notice when it blocks an app; allow one you trust with 
 Uninstall puts the setting back as it was.
 
 `janos protect test` puts a harmless test file in Downloads and checks that it is moved to the Recycle Bin.
-JanOS Protect does not replace an antivirus. Keep Microsoft Defender's real-time protection on (`janos protect` shows it).
+JanOS's own list is short: Microsoft Defender does the real detecting, and JanOS Protect does not replace it. Keep Microsoft Defender's real-time protection on (`janos protect` shows it).
 
 ## Faster and lighter
 

@@ -156,6 +156,7 @@ function Show-Help {
     Write-Host '  janos sound <file.wav>|off|play    a startup sound at sign-in'
     Write-Host '  janos keys mac|off                 Mac shortcuts: Alt+C/V/X/Z/A/S/F/W/T/N/P/R/Q (PowerToys)'
     Write-Host '  janos protect [status]|on|off|scan|update|test   JanOS Protect, the malware shield'
+    Write-Host '  janos protect check|allow <file>                 look at one file now | leave a file you trust alone'
     Write-Host '  janos protect folders on|off|allow <app.exe>      private folders (apps you allow only)'
     Write-Host '  janos privacy                      which apps used the camera, microphone, location, screen'
     Write-Host '  janos watch add <url> ["text"]     a notice when a web page changes; also list, remove <n>'

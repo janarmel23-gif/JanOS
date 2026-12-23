@@ -151,8 +151,29 @@ function Unregister-JanOSTask {
 }
 
 # ---------------------------------------------------------------- notifications
+# JanOS keeps its own notices in notices.txt too, for Notification Center in JanOS Desktop (newest last, at most 40):
+# time (ticks) TAB app TAB title TAB text TAB what a click opens.
+function Add-JanOSNotice {
+    param([string]$Title, [string]$Text)
+    try {
+        $app = 'JanOS'; $open = 'settings:update'
+        if ($Title -match 'Protect') { $app = 'JanOS Protect'; $open = 'settings:privacy' }
+        elseif ($Title -match 'Windows update') { $app = 'Windows Update'; $open = 'settings:winupdate' }
+        elseif ($Title -match 'page you watch') { $app = 'Page Watch'; $open = '' }
+        $file = Join-Path $UserDir 'notices.txt'
+        if (-not (Test-Path $UserDir)) { [void](New-Item -ItemType Directory -Path $UserDir -Force) }
+        $clean = { param($s) ([string]$s) -replace "[`t`r`n]", ' ' }
+        $line = "{0}`t{1}`t{2}`t{3}`t{4}" -f (Get-Date).Ticks, $app, (& $clean $Title), (& $clean $Text), $open
+        $lines = @(); if (Test-Path $file) { $lines = @(Get-Content -LiteralPath $file -Encoding UTF8 | Where-Object { $_ }) }
+        $lines = @($lines) + $line
+        if ($lines.Count -gt 60) { $lines = $lines[($lines.Count - 40)..($lines.Count - 1)] }
+        [IO.File]::WriteAllLines($file, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
+    } catch { Write-Verbose "notice not kept: $($_.Exception.Message)" }
+}
+
 function Show-JanOSToast {
     param([string]$Title, [string]$Text)
+    Add-JanOSNotice $Title $Text
     try {
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
         $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
@@ -894,13 +915,13 @@ function Restart-JanOSDesktop {
     return 1
 }
 
-# The Windows parts JanOS Desktop's Now Playing is built against (Windows' media controls, Windows 10 1809 and newer).
+# The Windows parts JanOS Desktop's Now Playing and Share are built against (Windows' media controls and share sheet, Windows 10 1809 and newer).
 function Get-JanOSDesktopReferenceList {
     $csc = Get-CSharpCompiler
     if (-not $csc) { return @() }
     $fw = Split-Path $csc
     $wm = Join-Path $env:WINDIR 'System32\WinMetadata'
-    $refs = @((Join-Path $fw 'System.Runtime.dll'), (Join-Path $fw 'System.Runtime.InteropServices.WindowsRuntime.dll'), (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Devices.winmd'))
+    $refs = @((Join-Path $fw 'System.Runtime.dll'), (Join-Path $fw 'System.Runtime.InteropServices.WindowsRuntime.dll'), (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Devices.winmd'), (Join-Path $wm 'Windows.ApplicationModel.winmd'), (Join-Path $wm 'Windows.Storage.winmd'))
     if (@($refs | Where-Object { -not (Test-Path -LiteralPath $_) }).Count) { return @() }
     return $refs
 }

@@ -2,9 +2,12 @@
 #   Signatures   JanOS's own list of known bad files (SHA-256, rules\protect-rules.json). A new or changed program in
 #                Downloads, on the Desktop or in the Startup folder that matches is moved to the Recycle Bin, with a notice.
 #                Microsoft Defender's own signatures keep working underneath, as always.
+#                A program from the internet or from a USB drive is also shown to Defender's scanner when it arrives.
 #   Behavior     Microsoft Defender's behavior monitoring, plus JanOS's own warnings: a program dressed up as a
-#                document (invoice.pdf.exe), a name with a hidden reversed character, a new program set to start at
-#                sign-in. These are noted with their SHA-256 in suspicious.log, so they can become signatures later.
+#                document (invoice.pdf.exe, a program saved as .pdf, or one inside a ZIP), a name with a hidden reversed
+#                character, a script or shortcut that switches protection off or runs something from the internet, a new
+#                program set to start at sign-in, a changed hosts file. These are noted in suspicious.log.
+#   Allowed      Files you trust: janos protect allow <file> (allowed.txt, by SHA-256).
 #   Remediator   When the PC is awake and nobody uses it (once a day): signatures updated, the user folders checked
 #                against them, and a Defender quick scan.
 #   Updates      The signature list is read from the JanOS repository at every sign-in and every day, apart from
@@ -15,6 +18,7 @@ $ProtectDir = Join-Path $UserDir 'protect'
 $ProtectRulesFile = Join-Path $ProtectDir 'rules.json'
 $ProtectLog = Join-Path $ProtectDir 'protect.log'
 $ProtectSuspectLog = Join-Path $ProtectDir 'suspicious.log'
+$ProtectAllowFile = Join-Path $ProtectDir 'allowed.txt'
 $ProtectRulesUrl = "https://raw.githubusercontent.com/$JanOSRepo/main/rules/protect-rules.json"
 $ProtectTasks = [ordered]@{ Watch = 'JanOS Protect'; Scan = 'JanOS Protect Remediator' }
 $ProtectTestName = 'JanOS-Protect-test.cmd'
@@ -90,7 +94,13 @@ function Find-ProtectMatch {
     $f = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if (-not $f -or $f.PSIsContainer -or $f.Length -gt $ProtectMaxBytes) { return $null }
     try { $h = Get-FileSha256 $f.FullName } catch { return $null }   # still being written, or locked
+    if ((Get-ProtectAllowed) -contains $h) { return $null }
     return $Rules.Signatures[$h]
+}
+
+# The SHA-256 of files the user trusts.
+function Get-ProtectAllowed {
+    return @(Get-Content -LiteralPath $ProtectAllowFile -ErrorAction SilentlyContinue | Where-Object { $_ -match '^[0-9A-Fa-f]{64}' } | ForEach-Object { $_.Substring(0, 64).ToUpper() })
 }
 
 # ---------------------------------------------------------------- behavior: what looks wrong, before anyone knows it
@@ -145,7 +155,7 @@ function Get-ProtectFolders {
     $downloads = $null
     try { $downloads = (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path } catch { }
     if (-not $downloads) { $downloads = Join-Path $env:USERPROFILE 'Downloads' }
-    $list = @($downloads, [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Startup'))
+    $list = @($downloads, [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup'))
     return @($list | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
 }
 
@@ -215,19 +225,38 @@ function Invoke-ProtectWatch {
 # ---------------------------------------------------------------- the native shield
 # Builds JanOSProtect.exe when it is missing or its source changed. Returns $true when it is ready.
 function Build-ProtectWatcher {
-    Build-JanOSProgram 'JanOSProtect' -References @('Microsoft.VisualBasic.dll') -BeforeReplace { Stop-ProtectWatch }
+    Build-JanOSProgram 'JanOSProtect' -References @('Microsoft.VisualBasic.dll', 'System.IO.Compression.dll') -BeforeReplace { Stop-ProtectWatch }
 }
 
 function Get-ProtectRuleFiles { @($ProtectRulesFile, (Join-Path $PackageDir 'rules\protect-rules.json'), (Join-Path $AppDir 'rules\protect-rules.json')) }
+
+function Get-ProtectArguments { @($ProtectDir) + @(Get-ProtectRuleFiles) | ForEach-Object { '"{0}"' -f $_ } }
+
+# The native shield for one job; returns what it wrote. $null without it.
+function Invoke-ProtectProgram {
+    param([string]$Arguments)
+    if (-not (Test-Path -LiteralPath $ProtectExe) -and -not (Build-ProtectWatcher)) { return $null }
+    $i = New-Object Diagnostics.ProcessStartInfo $ProtectExe, ((@(Get-ProtectArguments) -join ' ') + ' ' + $Arguments)
+    $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardOutput = $true
+    $p = [Diagnostics.Process]::Start($i)
+    $text = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    return $text
+}
 
 # janos protect start (the sign-in task): signatures updated, then the native shield started, or the PowerShell one.
 function Start-ProtectShield {
     New-Item -ItemType Directory -Force $ProtectDir | Out-Null
     Write-ProtectLog (Update-ProtectRules)
     if (Build-ProtectWatcher) {
-        $argList = @(('"{0}"' -f $ProtectDir)) + @(Get-ProtectRuleFiles | ForEach-Object { '"{0}"' -f $_ }) + @('-janos', ('"{0}"' -f (Get-JanOSScript)))
-        Start-Process -FilePath $ProtectExe -ArgumentList $argList -WindowStyle Hidden
-        return 0
+        $argList = @(Get-ProtectArguments) + @('-janos', ('"{0}"' -f (Get-JanOSScript)))
+        try {
+            Start-Process -FilePath $ProtectExe -ArgumentList $argList -WindowStyle Hidden -ErrorAction Stop
+            return 0
+        } catch {
+            # Windows decides (for example a Defender attack surface reduction rule): said openly, and the simple watch runs
+            Write-ProtectLog "Windows did not let the native shield start ($($_.Exception.Message)); the simple PowerShell watch runs instead"
+        }
     }
     Invoke-ProtectWatch
     return 0
@@ -262,13 +291,18 @@ function Invoke-ProtectScan {
     $rules = Get-ProtectRules
     $startup = [Environment]::GetFolderPath('Startup')
     $count = @{ checked = 0; blocked = 0; suspicious = 0 }
-    foreach ($dir in Get-ProtectFolders) {
-        $deep = $dir -ne [Environment]::GetFolderPath('Desktop')
-        $files = @(Get-ChildItem -LiteralPath $dir -File -Recurse:$deep -Force -ErrorAction SilentlyContinue | Where-Object { Test-RiskyFile $_.FullName })
-        foreach ($f in $files) {
-            $count.checked++
-            $r = Invoke-ProtectFile $f.FullName $rules $startup @{}
-            if ($r -eq 'blocked' -or $r -eq 'found') { $count.blocked++ } elseif ($r -eq 'suspicious') { $count.suspicious++ }
+    $out = $null
+    if (Build-ProtectWatcher) { $out = Invoke-ProtectProgram ('-janos "{0}" -scan' -f (Get-JanOSScript)) }
+    if ($out -match 'checked=(\d+) blocked=(\d+) suspicious=(\d+)') { $count = @{ checked = [int]$Matches[1]; blocked = [int]$Matches[2]; suspicious = [int]$Matches[3] } }
+    else {
+        foreach ($dir in Get-ProtectFolders) {
+            $deep = $dir -ne [Environment]::GetFolderPath('Desktop')
+            $files = @(Get-ChildItem -LiteralPath $dir -File -Recurse:$deep -Force -ErrorAction SilentlyContinue | Where-Object { Test-RiskyFile $_.FullName })
+            foreach ($f in $files) {
+                $count.checked++
+                $r = Invoke-ProtectFile $f.FullName $rules $startup @{}
+                if ($r -eq 'blocked' -or $r -eq 'found') { $count.blocked++ } elseif ($r -eq 'suspicious') { $count.suspicious++ }
+            }
         }
     }
     $line = "checked $($count.checked) programs in your folders: $($count.blocked) known malware, $($count.suspicious) suspicious"
@@ -295,13 +329,13 @@ function Invoke-ProtectScan {
 # ---------------------------------------------------------------- on, off, status, test
 function Test-ProtectWatchRunning {
     if (Get-Process JanOSProtect -ErrorAction SilentlyContinue) { return $true }
-    [bool](Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*janos.ps1*protect watch*' })
+    [bool](Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'janos\.ps1"?\s+protect (watch|start)\b' })
 }
 
 function Stop-ProtectWatch {
     Get-Process JanOSProtect -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*janos.ps1*protect watch*' } |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'janos\.ps1"?\s+protect (watch|start)\b' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
@@ -352,6 +386,44 @@ function Invoke-ProtectTest {
     return 1
 }
 
+# One file, now: JanOS's own checks and Microsoft Defender's scanner. Nothing is moved.
+function Invoke-ProtectCheck {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { Write-Host 'Use: janos protect check "C:\path\to\file"'; return 1 }
+    $full = (Get-Item -LiteralPath $Path -Force).FullName
+    $out = Invoke-ProtectProgram ('-check "{0}"' -f $full)
+    $q = @(([string]$out).Trim() -split "`t")
+    switch ($q[0]) {
+        'clean' { Write-Host '  Nothing found. JanOS Protect and Microsoft Defender know nothing bad about this file.' -ForegroundColor Green; return 0 }
+        'allowed' { Write-Host '  You allowed this file (janos protect allow).' -ForegroundColor Green; return 0 }
+        'malware' { Write-Host "  This is known malware: $($q[1]). Do not open it; delete it." -ForegroundColor Red; return 3 }
+        'suspicious' { Write-Host "  Be careful: $($q[1])." -ForegroundColor Yellow; return 4 }
+        default { Write-Host '  The file could not be checked.' -ForegroundColor Yellow; return 1 }
+    }
+}
+
+# A file you trust, by its content: the file itself, or the SHA-256 from the log when it is in the Recycle Bin.
+function Set-ProtectAllowed {
+    param([string]$What)
+    if (-not $What) {
+        $l = @(Get-Content -LiteralPath $ProtectAllowFile -ErrorAction SilentlyContinue)
+        if ($l.Count) { $l | ForEach-Object { Write-Host "  $_" } } else { Write-Host '  No file is allowed yet. Use: janos protect allow "C:\path\to\file" (or its SHA-256 from the log)' }
+        return 0
+    }
+    if ($What -match '^[0-9A-Fa-f]{64}$') { $h = $What.ToUpper(); $name = '' }
+    elseif (Test-Path -LiteralPath $What -PathType Leaf) { $h = (Get-FileSha256 $What).ToUpper(); $name = [IO.Path]::GetFileName($What) }
+    else { Write-Host "  There is no such file: $What" -ForegroundColor Yellow; return 1 }
+    if ((Get-ProtectAllowed) -notcontains $h) {
+        Invoke-Change "allow this file in JanOS Protect: $name $h" {
+            New-Item -ItemType Directory -Force $ProtectDir | Out-Null
+            Add-Content -LiteralPath $ProtectAllowFile -Value ("$h $name").Trim() -Encoding UTF8
+            Write-ProtectLog "allowed by you: $h $name"
+        }
+    }
+    Write-Host '  JanOS Protect leaves this file alone now. Microsoft Defender still decides for itself.' -ForegroundColor Green
+    return 0
+}
+
 function Show-ProtectStatus {
     $state = Read-State $UserStateFile
     $rules = Get-ProtectRules
@@ -362,7 +434,7 @@ function Show-ProtectStatus {
         $native = Get-Process JanOSProtect -ErrorAction SilentlyContinue | Select-Object -First 1
         $how = 'PowerShell'
         if ($native) { $how = 'native, {0:0.0} MB of memory' -f ($native.WorkingSet64 / 1MB) }
-        Write-Row 'Shield' $(if ($running) { "on ($how), watching Downloads, Desktop and Startup" } else { 'on, but not running now (starts at sign-in)' }) $running
+        Write-Row 'Shield' $(if ($running) { "on ($how), watching Downloads, Desktop, Startup, sign-in programs, the hosts file and USB drives" } else { 'on, but not running now (starts at sign-in)' }) $running
     } else { Write-Row 'Shield' 'off (turn on: janos protect on)' $null }
     Write-Row 'Signatures' ("{0} ({1} known files{2})" -f $rules.Version, $rules.Signatures.Count, $(if ($rules.Published) { ", $($rules.Published)" } else { '' })) $null
     Write-Row 'Remediator' $(if ($state['ProtectLastScan']) { "last scan $($state['ProtectLastScan'])" } else { 'no scan yet (janos protect scan)' }) $null
@@ -374,12 +446,13 @@ function Show-ProtectStatus {
     } else { Write-Row 'Defender' 'not available (another antivirus may be in charge)' $null }
     $blocked = @(Get-Content -LiteralPath $ProtectLog -ErrorAction SilentlyContinue | Where-Object { $_ -match ' BLOCKED ' })
     Write-Row 'Blocked so far' "$($blocked.Count) file(s)" $null
+    Write-Row 'Allowed by you' "$(@(Get-ProtectAllowed).Count) file(s)" $null
     Write-Host ''
     Write-Host "  Log: $ProtectLog" -ForegroundColor DarkGray
     Write-Host ''
 }
 
-# janos protect [status] | on | off | scan | update | test | watch (used by the task)
+# janos protect [status] | on | off | scan | check <file> | allow <file> | update | test | watch (used by the task)
 function Invoke-Protect {
     param([string]$Action, [string]$Value = '', [string]$Value2 = '', [switch]$Quiet)
     switch ($Action.ToLower()) {
@@ -390,10 +463,12 @@ function Invoke-Protect {
         'scan' { return (Invoke-ProtectScan -Quiet:$Quiet) }
         'update' { $m = Update-ProtectRules; Write-ProtectLog $m; Write-Host "  $m"; return 0 }
         'test' { return (Invoke-ProtectTest) }
+        'check' { return (Invoke-ProtectCheck $Value) }
+        'allow' { return (Set-ProtectAllowed $Value) }
         'watch' { Invoke-ProtectWatch; return 0 }
         'start' { return (Start-ProtectShield) }
         'notify' { [void](Show-JanOSToast $Value $Value2); return 0 }
         'folders' { return (Set-FolderProtection $Value $Value2) }
-        default { Write-Host 'Use: janos protect [status] | on | off | scan | update | test | folders'; return 1 }
+        default { Write-Host 'Use: janos protect [status] | on | off | scan | check <file> | allow <file> | update | test | folders'; return 1 }
     }
 }
