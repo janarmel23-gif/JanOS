@@ -2,7 +2,7 @@
 // It is compiled on the user's own PC from this file by the C# compiler that comes with Windows (.NET Framework 4),
 // so nothing prebuilt is shipped. It does what src\protect.ps1 Invoke-ProtectWatch does:
 //   - watches Downloads, the Desktop and the Startup folders for new or changed programs
-//   - a program whose SHA-256 is in the signature list goes to the Recycle Bin, with a notice
+//   - a program whose SHA-256 is in the signature list goes to JanOS's quarantine (or the Recycle Bin), with a notice
 //   - a program from the internet or from a USB drive is also shown to Microsoft Defender's scanner; what it calls
 //     malware goes to the Recycle Bin too
 //   - a program dressed up as a document (by its name, by what is in it, or inside a ZIP), a hidden reversed character,
@@ -268,6 +268,12 @@ static class JanOSProtect
         string name = Path.GetFileName(path);
         if (r.State == "malware")
         {
+            if (Quarantine(path, r.Why))
+            {
+                Log("BLOCKED " + r.Why + " : " + path + " (moved to the quarantine) " + r.Hash);
+                Notify("JanOS Protect blocked a file", "\"" + name + "\" is known malware (" + r.Why + "). It is in the quarantine: JanOS Settings, JanOS Protect.");
+                return r.State;
+            }
             try
             {
                 Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(path, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
@@ -612,6 +618,20 @@ static class JanOSProtect
             Process.Start(psi);
         }
         catch { }
+    }
+
+    // janos protect quarantine <file> <why>: moved away, locked and noted. false: the Recycle Bin instead
+    static bool Quarantine(string path, string why)
+    {
+        if (dry || string.IsNullOrEmpty(janos) || !File.Exists(janos)) { return false; }
+        try
+        {
+            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + janos + "\" protect quarantine " + Quote(path) + " " + Quote(why));
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            using (var p = Process.Start(psi)) { p.WaitForExit(30000); }
+        }
+        catch (Exception ex) { Log("quarantine: " + ex.Message); }
+        return !File.Exists(path);
     }
 
     static string Quote(string s) { return "\"" + s.Replace("\"", "'") + "\""; }

@@ -645,7 +645,214 @@ static class Icons
     }
 }
 
-// A strip of the screen kept for JanOS Desktop: maximized windows stop at the menu bar and above the Dock.
+// ---------------------------------------------------------------- several screens
+// Where the screens are, the main one first. Every part of JanOS Desktop asks here, so a screen that is plugged in, taken
+// away or turned works the same everywhere. A preview's -screens "x,y,w,h;x,y,w,h" pretends others, for tests.
+static class Displays
+{
+    static List<Rectangle> pretend;
+    public static bool Pretending { get { return pretend != null; } }
+
+    public static void Pretend(string list)
+    {
+        pretend = new List<Rectangle>();
+        foreach (string one in list.Split(';'))
+        {
+            var n = one.Split(',').Select(x => int.Parse(x.Trim(), CultureInfo.InvariantCulture)).ToArray();
+            pretend.Add(new Rectangle(n[0], n[1], n[2], n[3]));
+        }
+    }
+
+    public static List<Rectangle> All
+    {
+        get { return pretend != null ? pretend.ToList() : Screen.AllScreens.OrderByDescending(s => s.Primary).Select(s => s.Bounds).Distinct().ToList(); }
+    }
+    public static Rectangle Main { get { return pretend != null ? pretend[0] : Screen.PrimaryScreen.Bounds; } }
+    public static bool Several { get { return All.Count > 1; } }
+
+    // the screen a point is on, or the nearest one
+    public static Rectangle At(Point p) { return Near(All, p); }
+    public static Rectangle Near(List<Rectangle> all, Point p)
+    {
+        return all.OrderBy(r =>
+        {
+            long dx = p.X < r.Left ? r.Left - p.X : p.X >= r.Right ? p.X - r.Right + 1 : 0, dy = p.Y < r.Top ? r.Top - p.Y : p.Y >= r.Bottom ? p.Y - r.Bottom + 1 : 0;
+            return dx * dx + dy * dy;
+        }).First();
+    }
+    // the screen someone is working on: where the pointer is
+    public static Rectangle Here { get { return At(Cursor.Position); } }
+
+    // the part of a screen apps can use
+    public static Rectangle Free(Rectangle screen) { return pretend != null ? screen : Screen.FromRectangle(screen).WorkingArea; }
+
+    // after the screens changed: the same screen if it is still there, the one that is there now, or the main one
+    public static Rectangle Again(Rectangle was) { return Again(All, was); }
+    public static Rectangle Again(List<Rectangle> all, Rectangle was)
+    {
+        if (all.Contains(was)) { return was; }
+        var best = all[0];
+        long most = 0;
+        foreach (var r in all) { var i = Rectangle.Intersect(r, was); long a = (long)i.Width * i.Height; if (a > most) { most = a; best = r; } }
+        return best;
+    }
+
+    // a side of a screen that no other screen touches at this point: the pointer stops there
+    static bool Open(List<Rectangle> all, Point outside) { return !all.Any(r => r.Contains(outside)); }
+
+    // the corners (0 top left, 1 top right, 2 bottom left, 3 bottom right) where the pointer stops both ways
+    public static bool Corner(List<Rectangle> all, Rectangle s, int i)
+    {
+        int x = i % 2 == 0 ? s.Left : s.Right - 1, y = i < 2 ? s.Top : s.Bottom - 1;
+        return Open(all, new Point(i % 2 == 0 ? x - 1 : x + 1, y)) && Open(all, new Point(x, i < 2 ? y - 1 : y + 1));
+    }
+
+    // whether an app fills this whole screen (a video, a game, a presentation): the app in front, or the one seen in
+    // the screen's middle, which stays there while another screen is used
+    public static bool Covered(Rectangle screen)
+    {
+        return Fills(Native.GetForegroundWindow(), screen) || Fills(GetAncestor(WindowFromPoint(new Point(screen.X + screen.Width / 2, screen.Y + screen.Height / 2)), 2), screen);
+    }
+
+    static bool Fills(IntPtr h, Rectangle screen)
+    {
+        Native.RECT r;
+        uint pid;
+        if (h == IntPtr.Zero || !Native.GetWindowRect(h, out r)) { return false; }
+        GetWindowThreadProcessId(h, out pid);
+        if (pid == self) { return false; }
+        var s = new StringBuilder(64);
+        GetClassName(h, s, 64);
+        string c = s.ToString();
+        if (c == "Progman" || c == "WorkerW" || c == "XamlExplorerHostIslandWindow") { return false; }
+        return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom).Contains(screen);
+    }
+    static readonly uint self = (uint)Process.GetCurrentProcess().Id;
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, int kind);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+
+    // ---- each screen can have its own wallpaper
+    [ComImport, Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD")] class DesktopWallpaperClass { }
+    [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDesktopWallpaper
+    {
+        [PreserveSig] int SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor, [MarshalAs(UnmanagedType.LPWStr)] string file);
+        [PreserveSig] int GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor, [MarshalAs(UnmanagedType.LPWStr)] out string file);
+        [PreserveSig] int GetMonitorDevicePathAt(uint i, [MarshalAs(UnmanagedType.LPWStr)] out string monitor);
+        [PreserveSig] int GetMonitorDevicePathCount(out uint n);
+        [PreserveSig] int GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitor, out Native.RECT r);
+    }
+
+    // the picture on one screen; null when there is one for all
+    public static string Picture(Rectangle screen)
+    {
+        if (pretend != null || !Several) { return null; }
+        IDesktopWallpaper w = null;
+        try
+        {
+            w = (IDesktopWallpaper)new DesktopWallpaperClass();
+            uint n;
+            if (w.GetMonitorDevicePathCount(out n) != 0) { return null; }
+            var there = new List<KeyValuePair<Rectangle, string>>();
+            for (uint i = 0; i < n; i++)
+            {
+                string id;
+                Native.RECT r;
+                if (w.GetMonitorDevicePathAt(i, out id) == 0 && w.GetMonitorRECT(id, out r) == 0) { there.Add(new KeyValuePair<Rectangle, string>(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom), id)); }
+            }
+            // the same place, or (screens with different scales are counted differently) the same position in the row
+            string mine = there.Where(t => t.Key == screen).Select(t => t.Value).FirstOrDefault();
+            var all = All;
+            if (mine == null && there.Count == all.Count) { mine = there.OrderBy(t => t.Key.X).ThenBy(t => t.Key.Y).ElementAt(all.OrderBy(r => r.X).ThenBy(r => r.Y).ToList().IndexOf(screen)).Value; }
+            string file;
+            return mine != null && w.GetWallpaper(mine, out file) == 0 && !string.IsNullOrEmpty(file) ? file : null;
+        }
+        catch (Exception ex) { Log.Write("wallpaper of a screen: " + ex.Message); return null; }
+        finally { if (w != null) { Marshal.ReleaseComObject(w); } }
+    }
+
+    // show the same on all screens, or go on from one to the next
+    [DllImport("user32.dll")] static extern int SetDisplayConfig(uint paths, IntPtr p, uint modes, IntPtr m, uint flags);
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint paths, [Out] byte[] p, ref uint modes, [Out] byte[] m, out int topology);
+    public static bool Arrange(bool mirror) { return SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, 0x80 | (mirror ? 2u : 4u)) == 0; }
+    // 1 one screen only, 2 mirrored, 4 extended, 8 the other screen only
+    public static int Arrangement()
+    {
+        uint p, m;
+        int t;
+        if (GetDisplayConfigBufferSizes(4, out p, out m) != 0) { return 1; }
+        return QueryDisplayConfig(4, ref p, new byte[p * 72], ref m, new byte[m * 64], out t) == 0 ? t : 1;
+    }
+
+    // for tests: how the pretended screens look, one picture
+    public static void Shot(string file, List<MenuBar> bars, DockBar dock)
+    {
+        var all = All;
+        var v = all.Aggregate(Rectangle.Union);
+        using (var img = new Bitmap(v.Width, v.Height)) using (var g = Graphics.FromImage(img))
+        {
+            g.Clear(Color.Black);
+            foreach (var s in all) { using (var w = Wallpaper.Strip(s, s.Height)) { g.DrawImageUnscaled(w, s.X - v.X, s.Y - v.Y); } }
+            foreach (var b in bars) { using (var one = new Bitmap(b.Width, b.Height)) { b.DrawToBitmap(one, new Rectangle(Point.Empty, one.Size)); g.DrawImageUnscaled(one, b.Place.X - v.X, b.Place.Y - v.Y); } }
+            if (dock.Last != null) { g.DrawImageUnscaled(dock.Last, dock.LastAt.X - v.X, dock.LastAt.Y - v.Y); }
+            img.Save(file, ImageFormat.Png);
+        }
+    }
+}
+
+// A thin line at the edge of every screen without the Dock: the pointer held there for a moment brings the Dock over.
+class DockEdge : Form
+{
+    static readonly List<DockEdge> lines = new List<DockEdge>();
+    readonly Rectangle screen;
+    readonly System.Windows.Forms.Timer hold = new System.Windows.Forms.Timer { Interval = 350 };
+
+    public static void Set(Rectangle home, string edge, bool on)
+    {
+        foreach (var l in lines) { l.hold.Dispose(); l.Dispose(); }
+        lines.Clear();
+        if (!on || Program.Hidden) { return; }
+        foreach (var s in Displays.All.Where(x => x != home))
+        {
+            var l = new DockEdge(s);
+            lines.Add(l);
+            l.Show();
+            using (var b = new Bitmap(edge == "bottom" ? s.Width : 2, edge == "bottom" ? 2 : s.Height, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(b)) { g.Clear(Color.FromArgb(1, 0, 0, 0)); }
+                Layered.Apply(l, b, edge == "bottom" ? new Point(s.Left, s.Bottom - 2) : new Point(edge == "left" ? s.Left : s.Right - 2, s.Top));
+            }
+        }
+    }
+
+    DockEdge(Rectangle screen)
+    {
+        this.screen = screen;
+        Text = "JanOS Dock Edge";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        hold.Tick += (s, e) =>
+        {
+            hold.Stop();
+            // still there, nothing being dragged, and no video or game filling that screen
+            if (!Bounds.Contains(Cursor.Position) || Control.MouseButtons != MouseButtons.None || Displays.Covered(screen) || DockBar.Current == null) { return; }
+            var to = screen;
+            DockBar.Current.BeginInvoke(new Action(() => DockBar.Current.MoveTo(to)));
+        };
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x8; return cp; } }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hold.Stop(); hold.Start(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hold.Stop(); }
+}
+
+// A strip of a screen kept for JanOS Desktop: maximized windows stop at the menu bar and above the Dock.
 class AppBar
 {
     readonly Form form;
@@ -656,7 +863,9 @@ class AppBar
     public readonly uint Message = Native.RegisterWindowMessage("JanOSDesktopAppBar");
     public Rectangle Rect;
 
-    public AppBar(Form form, uint edge, int size) { this.form = form; this.edge = edge; this.size = size; Register(); }
+    public Rectangle Screen;        // the screen it is on
+
+    public AppBar(Form form, uint edge, int size, Rectangle screen) { this.form = form; this.edge = edge; this.size = size; Screen = screen; Register(); }
 
     public void Register()
     {
@@ -672,7 +881,25 @@ class AppBar
     public void Place()
     {
         if (!on) { return; }
-        var s = Screen.PrimaryScreen.Bounds;
+        // Explorer counts in real pixels; Windows shows this program a screen with another scale in its own measure.
+        // So the strip is asked for in real pixels, and kept here in this program's.
+        var s = Screen;
+        double k = 1;
+        IntPtr was = IntPtr.Zero;
+        try
+        {
+            var r = new Native.RECT { Left = Screen.Left, Top = Screen.Top, Right = Screen.Right, Bottom = Screen.Bottom };
+            IntPtr mon = MonitorFromRect(ref r, 2);
+            was = SetThreadDpiAwarenessContext(new IntPtr(-3));
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (was != IntPtr.Zero && GetMonitorInfo(mon, ref info))
+            {
+                s = Rectangle.FromLTRB(info.rcMonitor.Left, info.rcMonitor.Top, info.rcMonitor.Right, info.rcMonitor.Bottom);
+                k = (edge == 1 || edge == 3 ? s.Height / (double)Screen.Height : s.Width / (double)Screen.Width);
+            }
+        }
+        catch (EntryPointNotFoundException) { }      // Windows 10 before 1607
+        int size = (int)Math.Round(this.size * k);
         var a = Data();
         a.uEdge = edge;
         a.rc.Left = s.Left; a.rc.Right = s.Right; a.rc.Top = s.Top; a.rc.Bottom = s.Bottom;
@@ -686,8 +913,17 @@ class AppBar
         else if (edge == 2) { a.rc.Left = a.rc.Right - size; }
         else { a.rc.Top = a.rc.Bottom - size; }
         Native.SHAppBarMessage(3, ref a);
-        Rect = Rectangle.FromLTRB(a.rc.Left, a.rc.Top, a.rc.Right, a.rc.Bottom);
+        if (was != IntPtr.Zero) { SetThreadDpiAwarenessContext(was); }
+        Rect = k == 1 && s == Screen ? Rectangle.FromLTRB(a.rc.Left, a.rc.Top, a.rc.Right, a.rc.Bottom)
+            : Rectangle.FromLTRB(Back(a.rc.Left, s.Left, Screen.Left, k), Back(a.rc.Top, s.Top, Screen.Top, k), Back(a.rc.Right, s.Left, Screen.Left, k), Back(a.rc.Bottom, s.Top, Screen.Top, k));
     }
+
+    static int Back(int real, int realStart, int start, double k) { return start + (int)Math.Round((real - realStart) / k); }
+
+    [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public Native.RECT rcMonitor, rcWork; public uint dwFlags; }
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromRect(ref Native.RECT r, int flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr mon, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
     public void Remove()
     {
@@ -731,7 +967,7 @@ static class Wallpaper
             {
                 var sb = new StringBuilder(1024);
                 Native.SystemParametersInfo(0x73, (uint)sb.Capacity, sb, 0);
-                string path = sb.ToString();
+                string path = Displays.Picture(screen) ?? sb.ToString();
                 if (path.Length == 0 || !File.Exists(path)) { return bmp; }
                 string style = "10";
                 bool tile = false;
@@ -753,6 +989,12 @@ static class Wallpaper
                     RectangleF d;
                     if (style == "2") { d = new RectangleF(0, 0, sw, sh); }                                   // stretch
                     else if (style == "0") { d = new RectangleF((sw - iw) / 2, (sh - ih) / 2, iw, ih); }      // center
+                    else if (style == "22" && Displays.Several)                                                // one picture across all screens
+                    {
+                        var whole = Displays.All.Aggregate(Rectangle.Union);
+                        float f = Math.Max(whole.Width / iw, whole.Height / ih);
+                        d = new RectangleF((whole.Width - iw * f) / 2 + whole.X - screen.X, (whole.Height - ih * f) / 2 + whole.Y - screen.Y, iw * f, ih * f);
+                    }
                     else
                     {
                         float f = style == "6" ? Math.Min(sw / iw, sh / ih) : Math.Max(sw / iw, sh / ih);   // fit, or fill
@@ -777,14 +1019,14 @@ static class Wallpaper
     }
 
     // The whole wallpaper, small and blurred: what shows through frosted glass (the Dock, the Apps grid, Overview).
-    // Made once and kept until the wallpaper or the screen changes (about 200 KB).
-    static Bitmap soft;
-    static Size softFor;
-    public static void Forget() { soft = null; }
+    // Made once for each screen and kept until the wallpaper or the screens change (about 200 KB).
+    static readonly Dictionary<Rectangle, Bitmap> softs = new Dictionary<Rectangle, Bitmap>();
+    public static void Forget() { softs.Clear(); }
 
     public static Bitmap Soft(Rectangle screen)
     {
-        if (soft != null && softFor == screen.Size) { return soft; }
+        Bitmap soft;
+        if (softs.TryGetValue(screen, out soft)) { return soft; }
         int w = Math.Max(16, screen.Width / 8), h = Math.Max(16, screen.Height / 8);
         var b = new Bitmap(w, h, PixelFormat.Format32bppRgb);
         using (var full = Strip(screen, screen.Height))
@@ -797,8 +1039,7 @@ static class Wallpaper
             g.DrawImage(full, new Rectangle(0, 0, w, h), 0, 0, full.Width, full.Height, GraphicsUnit.Pixel, wrap);
         }
         Blur(b, 4);
-        soft = b;
-        softFor = screen.Size;
+        softs[screen] = b;
         return b;
     }
 
@@ -2016,6 +2257,7 @@ class SearchBox : Form
     public void Open(string text, int newMode)
     {
         pointer = Cursor.Position;
+        on = Displays.Here;
         AppIndex.Refresh();
         mode = newMode;
         fileHits = new List<Hit>();
@@ -2378,9 +2620,10 @@ class SearchBox : Form
         }
     }
 
+    Rectangle on;       // the screen it was opened on
     Point Where(Size size)
     {
-        var area = Screen.PrimaryScreen.WorkingArea;
+        var area = Displays.Free(Displays.Again(on));
         return new Point(area.Left + (area.Width - size.Width) / 2, area.Top + area.Height / 7 - M);
     }
 
@@ -2532,7 +2775,7 @@ class Notice : Form
         TopMost = true;
         DoubleBuffered = true;
         Size = new Size(S(320), S(66));
-        var area = Screen.PrimaryScreen.WorkingArea;
+        var area = Displays.Free(Displays.Main);
         Location = new Point(area.Right - Width - S(12), area.Top + S(10));
         close.Tick += (s, e) => Close();
         close.Start();
@@ -3345,8 +3588,10 @@ class NotificationCenter : Form
     }
     static bool Shows(string key) { return Widgets().Contains(key); }
 
-    public void Open()
+    Rectangle on;       // the screen it is on
+    public void Open(Rectangle screen)
     {
+        on = screen;
         closing = false;
         scroll = 0;
         hovered = null;
@@ -3590,7 +3835,7 @@ class NotificationCenter : Form
         return t.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortDatePattern, CultureInfo.CurrentCulture);
     }
 
-    static void AppLook(NoticeBoard.Item it, out string glyph, out Color tile)
+    public static void AppLook(NoticeBoard.Item it, out string glyph, out Color tile)
     {
         string a = (it.App ?? "").ToLowerInvariant();
         if (a.Contains("protect")) { glyph = "\uEA18"; tile = Green; }
@@ -3835,7 +4080,7 @@ class NotificationCenter : Form
     void Compose()
     {
         if (content == null) { return; }
-        var screen = Screen.PrimaryScreen.WorkingArea;
+        var screen = Displays.Free(Displays.Again(on));
         int maxH = Math.Max(S(200), screen.Height - S(12));
         int h = Math.Min(contentH, maxH - M * 2);
         scroll = Math.Max(0, Math.Min(scroll, contentH - h));
@@ -4236,7 +4481,7 @@ class ControlCenter : Form
             }
             frame.Dispose();
         }
-        var screen = Screen.FromPoint(anchor).WorkingArea;
+        var screen = Displays.Free(Displays.At(anchor));
         int left = anchor.X - W - M, top = anchor.Y - M;
         if (!Program.Hidden) { left = Math.Max(screen.Left - M + S(4), Math.Min(left, screen.Right - W - M - S(6))); }
         Layered.Apply(this, shown, new Point(left, top), alpha);
@@ -4341,7 +4586,7 @@ class ControlCenter : Form
         string[] glyphs = { "\uE72E", "\uE722", "\uE793", "\uE83F", "\uEC15", "\uE71E", "\uE765", "\uE916" };
         bool[] lit = { false, false, dark, low, false, Access.Running("Magnify"), Access.Running("osk"), false };
         Action[] acts = {
-            () => { Close(false); Native.LockWorkStation(); },
+            () => { Close(false); Locker.Now(); },
             () => { Close(false); Soon(250, () => Apps.Keys(0x5B, 0x10, 0x53)); },
             () => { SetDark(!Theme.Dark); },
             () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); },
@@ -4791,8 +5036,19 @@ class ControlCenter : Form
     }
 }
 
+// One on every screen. The main screen's looks after everything they share (keys, the timer, the app in front, Search,
+// Control Center); the others show the same and pass clicks on to it.
 class MenuBar : Form
 {
+    static readonly List<MenuBar> bars = new List<MenuBar>();
+    readonly MenuBar first;     // the main screen's bar (null: this is it)
+    Rectangle screen;
+    MenuBar Boss { get { return first ?? this; } }
+    public static List<MenuBar> All { get { return bars.ToList(); } }
+    public static MenuBar On(Rectangle screen) { return bars.FirstOrDefault(b => b.screen == screen); }
+    // where it goes (a preview's is lower, so the real one stays in sight)
+    public Rectangle Place { get { return new Rectangle(screen.Left, preview && !Displays.Pretending ? screen.Top + screen.Height / 4 : screen.Top, screen.Width, barHeight); } }
+    readonly System.Windows.Forms.Timer coveredSoon = new System.Windows.Forms.Timer { Interval = 250 };
     readonly bool preview;
     readonly float scale;
     public float UiScale { get { return scale; } }
@@ -4831,16 +5087,10 @@ class MenuBar : Form
         this.preview = preview;
         this.scale = scale;
         barHeight = S(28);
-        Text = "JanOS Menu Bar";
-        FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
-        TopMost = true;
-        DoubleBuffered = true;
-        var s = Screen.PrimaryScreen.Bounds;
-        Bounds = new Rectangle(Program.Hidden ? -32000 : s.Left, preview ? s.Top + s.Height / 4 : s.Top, s.Width, barHeight);
-        LoadBack();
-        BuildLogoMenu();
+        SetUp(Displays.Main);
+        // what changes here (the time, the app in front, a timer, the network) changes on the other screens' bars too
+        Invalidated += (o, e) => { foreach (var b in bars) { if (b != this) { b.Invalidate(); } } };
+        coveredSoon.Tick += (o, e) => { coveredSoon.Stop(); HideCovered(); };
         minute.Tick += (o, e) => { NextMinute(); if (!preview) { Screens.Follow(false); Notify.Follow(); } Invalidate(); };
         NextMinute();
         minute.Start();
@@ -4860,7 +5110,7 @@ class MenuBar : Form
         notices.OpenSettings = page => SettingsWindow.Show(page, scale);
         NoticeBoard.Test = preview;
         NoticeBoard.Watch();
-        if (!preview) { Checks.Start(); }
+        if (!preview) { Checks.Start(); Banner.Start(this, scale, page => SettingsWindow.Show(page, scale)); }
         NoticeBoard.Changed += () => { try { BeginInvoke(new Action(() => { Invalidate(); if (DockWindow != null) { DockWindow.Render(); } })); } catch (Exception) { } };
         second.Tick += (o, e) => TimerTick();
         NowPlaying.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
@@ -4868,15 +5118,77 @@ class MenuBar : Form
         Prefs.Changed += OnPrefs;
     }
 
+    MenuBar(MenuBar first, Rectangle screen)
+    {
+        this.first = first;
+        preview = first.preview;
+        scale = first.scale;
+        barHeight = first.barHeight;
+        search = first.search;
+        control = first.control;
+        notices = first.notices;
+        SetUp(screen);
+    }
+
+    void SetUp(Rectangle on)
+    {
+        bars.Add(this);
+        screen = on;
+        Text = "JanOS Menu Bar";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        DoubleBuffered = true;
+        Put();
+        LoadBack();
+        BuildLogoMenu();
+    }
+
+    void Put()
+    {
+        if (appBar != null) { appBar.Screen = screen; appBar.Place(); Bounds = appBar.Rect; return; }
+        var p = Place;
+        Bounds = new Rectangle(Program.Hidden ? -32000 : p.X, p.Y, p.Width, p.Height);
+    }
+
+    // a bar on every other screen, unless turned off (Settings > Displays)
+    void OtherScreens()
+    {
+        var want = Prefs.Get("menubar_all", "1") == "0" || (preview && !Displays.Pretending) ? new List<Rectangle>() : Displays.All.Where(r => r != screen).ToList();
+        foreach (var b in All) { if (b != this && !want.Contains(b.screen)) { b.Close(); b.Dispose(); } }
+        foreach (var r in want) { var b = On(r); if (b == null) { new MenuBar(this, r).Show(); } else { b.Put(); b.LoadBack(); b.Invalidate(); } }
+    }
+
+    // the other bars show what the main one knows
+    void Copy()
+    {
+        if (first == null) { return; }
+        appName = first.appName;
+        appWindow = first.appWindow;
+        timerOn = first.timerOn;
+        timerPaused = first.timerPaused;
+        timerLeft = first.timerLeft;
+    }
+
+    // several screens: only the bar, Dock and corners of a screen filled by an app go away
+    void HideCovered()
+    {
+        if (preview || !Displays.Several) { return; }
+        foreach (var b in All) { b.Visible = !Displays.Covered(b.screen); }
+        if (DockWindow != null) { DockWindow.Visible = !Displays.Covered(DockWindow.Home); }
+        HotCorner.HideCovered();
+    }
+
     // the see-through look: the wallpaper's strip, with white or dark text, whichever reads better on it
     void LoadBack()
     {
         if (back != null) { back.Dispose(); back = null; }
-        Wallpaper.Forget();
+        if (first == null) { Wallpaper.Forget(); }
         ink = Theme.BarText;
         paper = Theme.Bar;
         if (Prefs.Get("menubar", "clear").Equals("solid", StringComparison.OrdinalIgnoreCase)) { return; }
-        var b = Wallpaper.Strip(Screen.PrimaryScreen.Bounds, barHeight);
+        var b = Wallpaper.Strip(screen, barHeight);
         bool light = Wallpaper.IsLight(b);
         using (var g = Graphics.FromImage(b))
         using (var veil = new SolidBrush(light ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(34, 0, 0, 0)))
@@ -4897,7 +5209,10 @@ class MenuBar : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        if (!preview) { appBar = new AppBar(this, 1, barHeight); Bounds = appBar.Rect; SearchKey(); HotCorner.Set(); }
+        if (!preview) { appBar = new AppBar(this, 1, barHeight, screen); Bounds = appBar.Rect; }
+        if (first != null) { return; }
+        if (!preview) { SearchKey(); HotCorner.Set(); Locker.Start(this, scale); }
+        BeginInvoke(new Action(OtherScreens));
         if (!preview || Program.KeysTest)
         {
             WinKey.Apps = () => AppsGrid.Toggle(scale);
@@ -4925,8 +5240,9 @@ class MenuBar : Form
         Theme.Load();
         LoadBack();
         Invalidate();
+        OtherScreens();
         if (DockWindow != null) { DockWindow.Reload(); }
-        if (!preview) { SearchKey(); Screens.Follow(false); Notify.Follow(); WinKey.Choices(); HotCorner.Set(); }
+        if (!preview) { SearchKey(); Screens.Follow(false); Notify.Follow(); WinKey.Choices(); HotCorner.Set(); Locker.Choices(); }
         WindowButtons.Choices();
         Desk.Choices();
     }
@@ -4941,7 +5257,7 @@ class MenuBar : Form
         if (control.Visible && control.View == view) { control.Close(true); return; }
         if (control.Visible) { control.Close(false); }
         else if (control.JustHidden) { return; }
-        control.Open(view, new Point(Left + under.Right + S(6), Bottom + S(6)));
+        control.Open(view, new Point((Displays.Pretending ? screen.Left : Left) + under.Right + S(6), (Displays.Pretending ? Place.Bottom : Bottom) + S(6)));
     }
 
     // Notification Center: from the clock, at the right of the screen
@@ -4950,7 +5266,7 @@ class MenuBar : Form
         if (notices.Visible) { notices.Close(true); return; }
         if (notices.JustHidden) { return; }
         if (control.Visible) { control.Close(false); }
-        notices.Open();
+        notices.Open(screen);
         Invalidate();
     }
 
@@ -4965,6 +5281,8 @@ class MenuBar : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         if (appBar != null) { appBar.Remove(); }
+        bars.Remove(this);
+        if (first != null) { if (back != null) { back.Dispose(); back = null; } logoMenu.Dispose(); base.OnFormClosed(e); return; }
         if (hotkey) { Native.UnregisterHotKey(Handle, 1); }
         Prefs.Changed -= OnPrefs;
         if (foregroundHook != IntPtr.Zero) { Native.UnhookWinEvent(foregroundHook); }
@@ -4981,16 +5299,20 @@ class MenuBar : Form
         if (m.Msg == (int)taskbarCreated && !preview)
         {
             // Explorer started again: it forgot the strips of screen, and shows its taskbar again
-            Log.Write("Explorer restarted: screen space and hidden taskbar set again");
             appBar.Register(); Bounds = appBar.Rect;
-            if (DockWindow != null) { DockWindow.Reserve(); }
-            Program.ShowTaskbar(false);
+            if (first == null)
+            {
+                Log.Write("Explorer restarted: screen space and hidden taskbar set again");
+                if (DockWindow != null) { DockWindow.Reserve(); }
+                Program.ShowTaskbar(false);
+            }
         }
         base.WndProc(ref m);
     }
 
     void FullScreen(bool full)
     {
+        if (Displays.Several || first != null) { Boss.coveredSoon.Stop(); Boss.coveredSoon.Start(); return; }
         if (full && (AppsGrid.IsOpen || OverviewWindow.IsOpen)) { return; }     // JanOS's own full-screen windows keep the Dock
         HotCorner.FullScreen(full);
         if (full) { Hide(); if (DockWindow != null) { DockWindow.Hide(); } }
@@ -5010,16 +5332,23 @@ class MenuBar : Form
         Theme.Load();
         LoadBack();
         Invalidate();
+        OtherScreens();
         if (DockWindow != null) { DockWindow.Render(); }
         WindowButtons.LookAtAll();
     }
 
-    void OnDisplay(object s, EventArgs e)
+    void OnDisplay(object s, EventArgs e) { ScreensChanged(); }
+    public void ScreensChanged()
     {
-        var b = Screen.PrimaryScreen.Bounds;
-        if (appBar != null) { appBar.Place(); Bounds = appBar.Rect; } else { Bounds = new Rectangle(Program.Hidden ? -32000 : b.Left, b.Top + b.Height / 4, b.Width, barHeight); }
+        // the main screen may be another one now: its other bar goes first, so no screen has two
+        foreach (var b in All) { if (b != this && b.screen == Displays.Main) { b.Close(); b.Dispose(); } }
+        screen = Displays.Main;
+        if (!preview && !Visible && !Displays.Covered(screen)) { Show(); if (DockWindow != null) { DockWindow.Show(); } }
+        Put();
         LoadBack();
-        if (DockWindow != null) { DockWindow.Reserve(); DockWindow.Render(); }
+        OtherScreens();
+        if (!preview) { Program.KeepTaskbarHidden(); }     // a screen plugged in brings its own taskbar
+        if (DockWindow != null) { DockWindow.ScreensChanged(); }
         if (!preview) { HotCorner.Set(); }
         if (!preview) { Screens.Follow(true); }   // Windows resets the screens' colors when they change
         Invalidate();
@@ -5038,6 +5367,7 @@ class MenuBar : Form
             appWindow = isApp ? hwnd : IntPtr.Zero;
             if (name != appName) { appName = name; Invalidate(); }
             if (DockWindow != null) { DockWindow.SoonRefresh(); }
+            if (Displays.Several) { coveredSoon.Stop(); coveredSoon.Start(); }
             if (!preview) { WinSettings.Front(hwnd, this, scale); }
         }
         catch (Exception ex) { Log.Write("front window: " + ex.Message); }
@@ -5059,7 +5389,8 @@ class MenuBar : Form
         Menus.Add(logoMenu, "Restart\u2026", () => { if (Ask("Restart this PC now?")) { Apps.Open("shutdown.exe", "/r /t 0"); } });
         Menus.Add(logoMenu, "Shut Down\u2026", () => { if (Ask("Shut down this PC now?")) { Apps.Open("shutdown.exe", "/s /hybrid /t 0"); } });
         Menus.Line(logoMenu);
-        Menus.Add(logoMenu, "Lock Screen", () => Native.LockWorkStation(), "Win+L");
+        var lockItem = Menus.Add(logoMenu, "Lock Screen", Locker.Now, "Win+L") as ToolStripMenuItem;
+        logoMenu.Opening += (s, e) => { if (lockItem != null) { lockItem.ShortcutKeyDisplayString = Locker.Ready ? "" : "Win+L"; } };
         Menus.Add(logoMenu, "Log Out " + Environment.UserName + "\u2026", () => { if (Ask("Log out now? Apps that are open will close.")) { Native.ExitWindowsEx(0, 0); } });
         Menus.Line(logoMenu);
         Menus.Add(logoMenu, "Restart JanOS Desktop", Program.RestartSelf);
@@ -5179,6 +5510,9 @@ class MenuBar : Form
     {
         openRect = under;
         Invalidate();
+        ToolStripDropDownClosedEventHandler done = null;
+        done = (s, e) => { m.Closed -= done; openRect = Rectangle.Empty; Invalidate(); };
+        m.Closed += done;
         Native.SetForegroundWindow(Handle);   // so a click anywhere else closes the menu
         m.Show(this, new Point(under.Left, barHeight));
     }
@@ -5187,6 +5521,7 @@ class MenuBar : Form
     {
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left) { return; }
+        Copy();
         if (logoRect.Contains(e.Location)) { ShowMenu(logoMenu, logoRect); }
         else if (appRect.Contains(e.Location)) { ShowMenu(AppMenu(), appRect); }
         else if (clockRect.Contains(e.Location)) { ToggleNotices(); }
@@ -5194,7 +5529,7 @@ class MenuBar : Form
         else if (searchRect.Contains(e.Location)) { ToggleSearch(); }
         else if (soundRect.Contains(e.Location)) { ToggleControl("sound", soundRect); }
         else if (mediaRect.Contains(e.Location)) { ShowMenu(MediaMenu(), mediaRect); }
-        else if (timerRect.Contains(e.Location)) { ShowMenu(TimerMenu(), timerRect); }
+        else if (timerRect.Contains(e.Location)) { ShowMenu(Boss.TimerMenu(), timerRect); }
         else if (netRect.Contains(e.Location)) { ToggleControl("wifi", netRect); }
         else if (controlRect.Contains(e.Location)) { ToggleControl(); }
         else
@@ -5290,6 +5625,7 @@ class MenuBar : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
+        Copy();
         if (back != null) { g.DrawImageUnscaled(back, 0, 0); } else { g.Clear(Theme.Bar); }
         const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
         if (!openRect.IsEmpty)
@@ -5654,6 +5990,9 @@ class DockBar : Form
     Rectangle body;           // the Dock's glass, in the window
     int cross;                // the window's size across the Dock (from the screen's edge inward)
     public MenuBar Bar;
+    public Rectangle Home = Displays.Main;      // the screen it is on: it moves to the one whose edge the pointer is held at
+    public Bitmap Last;                         // for tests with pretended screens: the last drawing, and where it goes
+    public Point LastAt { get; private set; }
 
     // choices
     string edge = "bottom";   // bottom, left or right
@@ -5740,6 +6079,7 @@ class DockBar : Form
         base.OnHandleCreated(e);
         PlaceBar();
         CheckApps(true);
+        Edges();
         if (autoHide && !preview) { slide.Set(1); tucked = true; Render(); }
     }
 
@@ -5764,8 +6104,36 @@ class DockBar : Form
     public void Raise() { if (IsHandleCreated) { SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); } }
     // the part of the screen's bottom the Dock takes
     public int Room { get { return edge == "bottom" && !autoHide ? Reserved() : S(24); } }
+    public int RoomOn(Rectangle screen) { return screen == Home ? Room : S(24); }
 
     public void Reserve() { if (appBar != null) { appBar.Register(); } }
+
+    // ---- several screens
+    public void MoveTo(Rectangle screen)
+    {
+        if (screen == Home || dragging || menuOpen || !Displays.All.Contains(screen)) { return; }
+        Home = screen;
+        hover = -1;
+        tucked = false;
+        slide.Set(Motion.Reduced ? 0 : 1);
+        PlaceBar();
+        Render();
+        Raise();
+        if (slide.Go(0, 240)) { Motion.Run(() => { Render(); return slide.Moving; }); }
+        if (autoHide) { hideSoon.Start(); }
+        Edges();
+    }
+
+    public void ScreensChanged()
+    {
+        Home = Prefs.Get("dock_follow", "1") == "0" ? Displays.Main : Displays.Again(Home);
+        PlaceBar();
+        Reserve();
+        Render();
+        Edges();
+    }
+
+    void Edges() { if (!preview) { DockEdge.Set(Home, edge, Displays.Several && Prefs.Get("dock_follow", "1") != "0"); } }
 
     // ---- choices
     int Choice(string key, int fallback, int min, int max)
@@ -5818,6 +6186,7 @@ class DockBar : Form
             if (!autoHide) { slide.Set(0); tucked = false; }
             else if (!wasHiding) { slide.Set(0); tucked = false; hideSoon.Start(); }
         }
+        if (IsHandleCreated && !preview) { ScreensChanged(); }
         CheckApps(true);
         Tiles.KeepSizes(PictureSize(), S(AppsGrid.IconSize), S(FilesWindow.IconSize));
     }
@@ -5842,7 +6211,8 @@ class DockBar : Form
         if (appBar != null && (autoHide || appBar.Edge != want)) { appBar.Remove(); appBar = null; }
         if (!autoHide)
         {
-            if (appBar == null) { appBar = new AppBar(this, want, Reserved()); }
+            if (appBar == null) { appBar = new AppBar(this, want, Reserved(), Home); }
+            else if (appBar.Screen != Home) { appBar.Screen = Home; appBar.Resize(Reserved()); appBar.Place(); }
             else { appBar.Resize(Reserved()); }
         }
     }
@@ -5970,9 +6340,10 @@ class DockBar : Form
     // ---- where things go
     Rectangle ScreenArea()
     {
-        var s = Screen.PrimaryScreen.Bounds;
+        var s = Home;
         if (!Vertical) { return s; }
-        int top = Bar != null && Bar.Visible && Bar.Top <= s.Top + 2 ? Bar.Bottom : s.Top;
+        var above = MenuBar.On(s);
+        int top = above != null && above.Visible && above.Place.Top <= s.Top + 2 ? above.Place.Bottom : s.Top;
         return Rectangle.FromLTRB(s.Left, top, s.Right, s.Bottom);
     }
 
@@ -6054,7 +6425,7 @@ class DockBar : Form
         int t = Thickness();
         cross = S(4) + t + room + labelSpace;
         int mainLen = len + mainMargin * 2;
-        var screen = Screen.PrimaryScreen.Bounds;
+        var screen = Home;
 
         // auto-hide: out of sight, only a thin strip is left at the edge to bring it back
         if (tucked && !slide.Moving && !preview)
@@ -6078,7 +6449,7 @@ class DockBar : Form
         int windowStart = start - mainMargin;
         if (edge == "left") { at = new Point(screen.Left - outBy, windowStart); }
         else if (edge == "right") { at = new Point(screen.Right - cross + outBy, windowStart); }
-        else { at = new Point(windowStart, (preview && !Program.Hidden && !Program.GenieTest ? screen.Top + screen.Height / 2 + cross : screen.Bottom) - cross + outBy); }
+        else { at = new Point(windowStart, (preview && !Program.Hidden && !Program.GenieTest && !Displays.Pretending ? screen.Top + screen.Height / 2 + cross : screen.Bottom) - cross + outBy); }
         using (var bmp = new Bitmap(Vertical ? cross : mainLen, Vertical ? mainLen : cross, PixelFormat.Format32bppArgb))
         {
             using (var g = Graphics.FromImage(bmp))
@@ -6147,6 +6518,7 @@ class DockBar : Form
                 }
                 if (hover >= 0 && !hoverIcon.IsEmpty) { DrawLabel(g, shown[hover], hoverIcon, bmp.Size); }
             }
+            if (Displays.Pretending) { if (Last != null) { Last.Dispose(); } Last = new Bitmap(bmp); LastAt = at; }
             if (Program.Hidden) { at = new Point(-32000, -32000); }
             Layered.Apply(this, bmp, at);
             if (PictureFile != null) { bmp.Save(PictureFile, ImageFormat.Png); PictureFile = null; }
@@ -6175,7 +6547,7 @@ class DockBar : Form
     // frosted glass: the wallpaper behind the Dock, blurred, under the Dock's tint (glass= sets how strong it is)
     void Frost(Graphics g, GraphicsPath shape, Point window)
     {
-        var screen = Screen.PrimaryScreen.Bounds;
+        var screen = Home;
         var soft = Wallpaper.Soft(screen);
         using (var t = new TextureBrush(soft, WrapMode.TileFlipXY))
         {
@@ -6622,6 +6994,7 @@ class AppsGrid : Form
     Bitmap back;
     Rectangle findBox, panel;
     int page, selected = -1, cols = 7, rows = 5, cellW, cellH, lastWheel;
+    Rectangle on;       // the screen it is open on: the one with the pointer
     Point area;
     bool caretOn = true, closing, menuOpen;
     Point pressAt;
@@ -6692,7 +7065,7 @@ class AppsGrid : Form
         folder = null;
         page = 0;
         slide.Set(0);
-        var screen = Screen.PrimaryScreen.Bounds;
+        var screen = on = Displays.Here;
         Bounds = Program.Hidden ? new Rectangle(-32000, -32000, screen.Width, screen.Height) : screen;
         if (back != null) { back.Dispose(); }
         back = Wallpaper.Backdrop(screen, Color.FromArgb(Theme.Dark ? 110 : 70, 0, 0, 0));
@@ -6722,6 +7095,8 @@ class AppsGrid : Form
         if (closing && !show.Moving) { Hide(); LetGo(); return false; }
         return show.Moving || slide.Moving;
     }
+
+    public static void CloseNow() { if (IsOpen) { current.blink.Stop(); current.Hide(); current.LetGo(); } }
 
     public void Dismiss()
     {
@@ -6773,7 +7148,7 @@ class AppsGrid : Form
 
     void Measure()
     {
-        int w = Width, h = Height, top = S(120), bottom = h - (DockBar.Current != null ? DockBar.Current.Room : S(80)) - S(46);
+        int w = Width, h = Height, top = S(120), bottom = h - (DockBar.Current != null ? DockBar.Current.RoomOn(on) : S(80)) - S(46);
         findBox = new Rectangle((w - S(260)) / 2, S(56), S(260), S(34));
         cols = Math.Max(4, Math.Min(7, (w - S(120)) / S(150)));
         rows = Math.Max(2, Math.Min(5, (bottom - top) / S(128)));
@@ -7059,12 +7434,13 @@ class OverviewWindow : Form
     protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80; return cp; } }
     protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
 
+    Rectangle on;       // the screen it is open on: the one with the pointer
     void Open()
     {
         closing = false;
         after = null;
         hover = -1;
-        var screen = Screen.PrimaryScreen.Bounds;
+        var screen = on = Displays.Here;
         Bounds = Program.Hidden ? new Rectangle(-32000, -32000, screen.Width, screen.Height) : screen;
         if (back != null) { back.Dispose(); }
         back = Wallpaper.Backdrop(screen, Color.FromArgb(70, 0, 0, 0));
@@ -7100,7 +7476,7 @@ class OverviewWindow : Form
     void Arrange()
     {
         if (wins.Count == 0) { return; }
-        int top = S(150), bottom = Height - (DockBar.Current != null ? DockBar.Current.Room : S(80)) - S(30), gapX = S(34), gapY = S(56);
+        int top = S(150), bottom = Height - (DockBar.Current != null ? DockBar.Current.RoomOn(on) : S(80)) - S(30), gapX = S(34), gapY = S(56);
         var room = new Rectangle(S(60), top, Width - S(120), Math.Max(S(100), bottom - top));
         var order = wins.OrderBy(w => w.From.X + w.From.Width / 2).ToList();
         double best = 0;
@@ -7219,7 +7595,7 @@ class OverviewWindow : Form
         {
             // the desktops
             int tw = S(118), th = S(66), gap = S(18), x = (Width - desktops * tw - (desktops - 1) * gap) / 2, y = S(40) - (int)((1 - v) * S(130));
-            var soft = Wallpaper.Soft(Screen.PrimaryScreen.Bounds);
+            var soft = Wallpaper.Soft(on);
             for (int i = 0; i < desktops; i++)
             {
                 var r = new Rectangle(x + i * (tw + gap), y, tw, th);
@@ -7325,7 +7701,7 @@ static class Dwm
 }
 
 // ---------------------------------------------------------------- hot corners
-// The pointer pushed into a corner of the main screen does what is chosen for it. Each corner that is on is a tiny
+// The pointer pushed into a corner of a screen (where no other screen goes on) does what is chosen for it. Each corner that is on is a tiny
 // see-through window Windows tells about the pointer, so nothing is checked on a timer. All are off at first.
 class HotCorner : Form
 {
@@ -7335,18 +7711,19 @@ class HotCorner : Form
     public static readonly string[] Acts = { "", "apps", "overview", "desktop", "notices", "search", "lock", "display" };
     public static readonly string[] ActNames = { "Off", "Apps", "Overview", "Show the desktop", "Notification Center", "Search or Ask", "Lock Screen", "Turn the display off" };
     readonly string act;
+    Rectangle screen;
     bool inside;
 
     public static void Set()
     {
         foreach (var c in corners) { c.Dispose(); }
         corners.Clear();
-        var s = Screen.PrimaryScreen.Bounds;
-        for (int i = 0; i < 4; i++)
+        var all = Displays.All;
+        foreach (var s in all) for (int i = 0; i < 4; i++)
         {
             string a = Prefs.Get(Keys[i], "").ToLowerInvariant();
-            if (a.Length == 0 || !Acts.Contains(a)) { continue; }
-            var c = new HotCorner(a);
+            if (a.Length == 0 || !Acts.Contains(a) || !Displays.Corner(all, s, i)) { continue; }
+            var c = new HotCorner(a) { screen = s };
             corners.Add(c);
             c.Show();
             using (var b = new Bitmap(3, 3, PixelFormat.Format32bppArgb))
@@ -7358,6 +7735,7 @@ class HotCorner : Form
     }
 
     public static void FullScreen(bool full) { foreach (var c in corners) { c.Visible = !full; } }
+    public static void HideCovered() { foreach (var c in corners) { c.Visible = !Displays.Covered(c.screen); } }
 
     HotCorner(string act)
     {
@@ -8614,10 +8992,17 @@ class FilesWindow : Form
         small = new Font("Segoe UI Semibold", S(12), GraphicsUnit.Pixel);
         semibold = new Font("Segoe UI Semibold", S(13), GraphicsUnit.Pixel);
         title = new Font("Segoe UI Semibold", S(16.5f), GraphicsUnit.Pixel);
-        var area = Screen.PrimaryScreen.WorkingArea;
-        var screen = Screen.PrimaryScreen.Bounds;
+        var area = Displays.Free(Displays.Here);
         MinimumSize = new Size(S(560), S(360));
-        MaximizedBounds = new Rectangle(area.X - screen.X, area.Y - screen.Y, area.Width, area.Height);
+        // as big as the screen it is on when it is made large
+        Move += (s, e) =>
+        {
+            if (WindowState != FormWindowState.Normal || Program.Hidden) { return; }
+            var on = Displays.At(new Point(Left + Width / 2, Top + Height / 2));
+            var free = Displays.Free(on);
+            var full = new Rectangle(free.X - on.X, free.Y - on.Y, free.Width, free.Height);
+            if (MaximizedBounds != full) { MaximizedBounds = full; }
+        };
         Size = new Size(Math.Min(S(950), area.Width - S(40)), Math.Min(S(620), area.Height - S(40)));
         int step = all.Count % 6 * S(26);
         Location = Program.Hidden ? new Point(-32000, -32000) : new Point(area.Left + (area.Width - Width) / 2 + step, area.Top + (area.Height - Height) / 2 + step);
@@ -9752,7 +10137,7 @@ class QuickLook : Form
 
     void Place(int w, int h)
     {
-        var a = Screen.PrimaryScreen.WorkingArea;
+        var a = Displays.Free(Displays.Here);
         w = Math.Min(w, a.Width * 9 / 10);
         h = Math.Min(h, a.Height * 9 / 10);
         Bounds = Program.Hidden ? new Rectangle(-32000, -32000, w, h) : new Rectangle(a.X + (a.Width - w) / 2, a.Y + (a.Height - h) / 2, w, h);
@@ -9765,7 +10150,7 @@ class QuickLook : Form
         top = 0;
         sub = "Reading\u2026";
         int my = ++seq;
-        var a = Screen.PrimaryScreen.WorkingArea;
+        var a = Displays.Free(Displays.Here);
         int most = Math.Min(a.Width, a.Height) * 8 / 10;
         Tiles.Work(() =>
         {
@@ -10495,6 +10880,78 @@ static class Sound
         catch (Exception ex) { Log.Write("sound devices: " + ex.Message); }
         finally { if (en != null) { Marshal.ReleaseComObject(en); } }
         return list;
+    }
+
+    [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionManager2
+    {
+        [PreserveSig] int GetAudioSessionControl(IntPtr id, int flags, out IntPtr control);
+        [PreserveSig] int GetSimpleAudioVolume(IntPtr id, int flags, out IntPtr volume);
+        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator all);
+    }
+    [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionEnumerator
+    {
+        [PreserveSig] int GetCount(out int n);
+        [PreserveSig] int GetSession(int i, [MarshalAs(UnmanagedType.IUnknown)] out object session);
+    }
+    [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionControl2
+    {
+        [PreserveSig] int GetState(out int state);
+        [PreserveSig] int GetDisplayName(out IntPtr s);
+        [PreserveSig] int SetDisplayName(IntPtr s, IntPtr ctx);
+        [PreserveSig] int GetIconPath(out IntPtr s);
+        [PreserveSig] int SetIconPath(IntPtr s, IntPtr ctx);
+        [PreserveSig] int GetGroupingParam(out Guid g);
+        [PreserveSig] int SetGroupingParam(IntPtr g, IntPtr ctx);
+        [PreserveSig] int RegisterAudioSessionNotification(IntPtr n);
+        [PreserveSig] int UnregisterAudioSessionNotification(IntPtr n);
+        [PreserveSig] int GetSessionIdentifier(out IntPtr s);
+        [PreserveSig] int GetSessionInstanceIdentifier(out IntPtr s);
+        [PreserveSig] int GetProcessId(out uint pid);
+    }
+
+    // the processes that play or record sound now, on any device; null when Windows does not say
+    public static HashSet<uint> Users()
+    {
+        var found = new HashSet<uint>();
+        IMMDeviceEnumerator en = null;
+        try
+        {
+            en = Enumerator();
+            IMMDeviceCollection all;
+            if (en.EnumAudioEndpoints(2, 1, out all) != 0) { return null; }
+            int n;
+            all.GetCount(out n);
+            for (int i = 0; i < n; i++)
+            {
+                IMMDevice d;
+                if (all.Item(i, out d) != 0) { return null; }
+                object o;
+                var id = new Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
+                if (d.Activate(ref id, 23, IntPtr.Zero, out o) != 0) { return null; }
+                IAudioSessionEnumerator list;
+                if (((IAudioSessionManager2)o).GetSessionEnumerator(out list) != 0) { return null; }
+                int m;
+                list.GetCount(out m);
+                for (int k = 0; k < m; k++)
+                {
+                    object s;
+                    if (list.GetSession(k, out s) != 0) { continue; }
+                    int state;
+                    uint pid;
+                    var c = (IAudioSessionControl2)s;
+                    if (c.GetState(out state) == 0 && state == 1 && c.GetProcessId(out pid) >= 0) { found.Add(pid); }
+                    Marshal.ReleaseComObject(s);
+                }
+                Marshal.ReleaseComObject(list); Marshal.ReleaseComObject(o); Marshal.ReleaseComObject(d);
+            }
+            Marshal.ReleaseComObject(all);
+            return found;
+        }
+        catch (Exception ex) { Log.Write("who plays sound: " + ex.Message); return null; }
+        finally { if (en != null) { Marshal.ReleaseComObject(en); } }
     }
 
     static T WithVolume<T>(bool output, Func<IAudioEndpointVolume, T> act, T fallback)
@@ -11551,6 +12008,7 @@ static class WindowButtons
     {
         Bar b;
         due.Remove(h);
+        calmSince.Remove(h);
         if (bars.TryGetValue(h, out b)) { bars.Remove(h); b.End(); }
     }
 
@@ -11570,10 +12028,10 @@ static class WindowButtons
                     break;
                 case 0x16: case 0x8003: case 0x8017: if (b != null) { b.Cover(false); } break;
                 case 0x8001: if (b != null) { Forget(h); } break;
-                case 0x17: case 0x8018: Again(h, 0); break;
+                case 0x17: case 0x8018: Again(h, 0); if (Fits(h)) { Again2(h); } break;       // a Store app comes this way, before it has drawn itself
                 case 0x8002: if (Native.GetWindow(h, 4) == IntPtr.Zero && Fits(h)) { Again(h, 0); Again2(h); } break;
                 case 0x800B: if (b != null) { b.Moved(); } break;
-                case 0x800C: if (b != null) { b.Renamed(); } else if (GetAncestor(h, 2) == h && Fits(h)) { Again(h, 60); } break;
+                case 0x800C: if (b != null) { b.Renamed(); } else if (GetAncestor(h, 2) == h && Fits(h)) { Again(h, 60); Again2(h); } break;
             }
         }
         catch (Exception ex) { Log.Write("window buttons: " + ex.Message); }
@@ -11590,7 +12048,7 @@ static class WindowButtons
         {
             bool there = on && Native.IsWindowVisible(h);
             if (there) { Again(h, 0); }
-            if (!there || ++n == 3) { later.Remove(h); t.Stop(); t.Dispose(); } else { t.Interval = n == 1 ? 1500 : 3500; }
+            if (!there || ++n == 5) { later.Remove(h); t.Stop(); t.Dispose(); } else { t.Interval = n == 1 ? 1500 : n == 2 ? 3500 : n == 3 ? 7000 : 14000; }
         };
         t.Start();
     }
@@ -11750,6 +12208,8 @@ static class WindowButtons
         // Windows 11 lights up a button it is asked about: nothing is under the pointer
         foreach (var c in inner) { Native.PostMessage(c.Handle, 0x2A2, IntPtr.Zero, IntPtr.Zero); }
         if (s == null) { if (b != null) { b.Cover(false); } return; }            // full screen, or it does not say
+        if (!s.Plain && s.Free && !Calm(h)) { s.Free = s.Titled = false; }
+        else if (!s.Free) { calmSince.Remove(h); }
         if (b == null)
         {
             uint pid;
@@ -11759,6 +12219,24 @@ static class WindowButtons
         }
         b.Fit(s, f);
     }
+
+    // A Store app shows an empty window with only its name while it starts, and draws its own title bar (a back arrow, a
+    // search field) when it is ready, sometimes many seconds later. The left end counts as free only after the app's own
+    // part is there and it has stayed free for a while; until then the buttons are at the right.
+    static readonly Dictionary<IntPtr, int> calmSince = new Dictionary<IntPtr, int>();
+    static bool Calm(IntPtr h)
+    {
+        if (ClassOf(h) != "ApplicationFrameWindow") { return true; }
+        int now = Environment.TickCount, since;
+        if (!inner.Any(c => ClassOf(c.Handle) == "Windows.UI.Core.CoreWindow")) { calmSince.Remove(h); return false; }
+        if (!calmSince.TryGetValue(h, out since)) { calmSince[h] = since = now; }
+        if (now - since >= 3000) { return true; }
+        Again(h, 3050 - (now - since));
+        return false;
+    }
+
+    static string ClassOf(IntPtr h) { var s = new StringBuilder(64); GetClassName(h, s, 64); return s.ToString(); }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
 
     // the same where another window covers it: the window draws itself once more, for JanOS only
     static Color? Under(IntPtr h, int x, int y)
@@ -12064,6 +12542,9 @@ static class WindowButtons
         }
 
         // ---- the pointer
+        // it came to the buttons: is the title bar still what it was? (an app can change it without telling anyone)
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (!dragging && pressed < 0) { Again(target, 0); } }
+
         int ButtonAt(int x, int y)
         {
             for (int slot = 0; slot < 3; slot++)
@@ -12930,12 +13411,14 @@ class SettingsWindow : Form
         head = new Font("Segoe UI Semibold", S(27), GraphicsUnit.Pixel);
         small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
         big = new Font("Segoe UI", S(15), GraphicsUnit.Pixel);
-        var area = Screen.PrimaryScreen.WorkingArea;
+        var area = Displays.Free(Displays.Here);
         Size = new Size(Math.Min(S(980), area.Width - S(40)), Math.Min(S(700), area.Height - S(40)));
         Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
         if (Program.Hidden) { Location = new Point(-32000, -32000); ShowInTaskbar = false; }
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
         find.Changed += () => { sideScroll = 0; sideGoal = 0; Invalidate(); };
+        // back from Windows' sign-in options: a finger may have been added there
+        Activated += (s, e) => { object v; lock (cache) { cache.TryGetValue("lockreaders", out v); } var had = v as bool[]; if (had != null && !had[1]) { LockWindow.Forget(); Forget("lockreaders"); } };
         glass = Prefs.GetInt("glass", 45, 0, 100);
         Prefs.Changed += OnPrefs;
         FormClosed += (s, e) => { Prefs.Changed -= OnPrefs; refresh.Stop(); WinSettings.CloseHeld(); };
@@ -13733,19 +14216,51 @@ class SettingsWindow : Form
             Toggle("JanOS Protect", on && !Shield.Running ? "On, but not running now" : Shield.CanCheck ? "Downloads, Desktop, sign-in programs, web addresses, USB drives" : "Watches Downloads, the Desktop and sign-in programs", on, v => Program.RunHidden("protect " + (v ? "on" : "off"), (code, text) => { Shield.Forget(); Ui(Invalidate); })),
             Fact("Last scan", Program.StateValue("ProtectLastScan") ?? "Not yet"),
             Fact("Blocked files", Shield.Blocked.ToString(CultureInfo.CurrentCulture)) });
+        y = Section(g, a, y, "Check");
+        y = Group(g, a, y, new[] {
+            Link(Green, "\uE721", "Scan Now", Doing("scan"), () => ProtectSheet.Run(this, scale, "scan")),
+            Link(Blue, "\uEA18", "Windows Security Scan", Doing("defender"), () => ProtectSheet.Run(this, scale, "defender")),
+            Link(Blue, "\uE896", "Update Signatures", Doing("update"), () => ProtectSheet.Run(this, scale, "update")),
+            Link(Green, "\uE73E", "Test the Shield", Doing("test"), () => ProtectSheet.Run(this, scale, "test")),
+            Link(Gray, "\uE946", "Status", Doing("status"), () => ProtectSheet.Run(this, scale, "status")) });
+        y = Section(g, a, y, "Monthly Security Update");
+        string month = DateTime.Now.ToString("MMMM yyyy", CultureInfo.CurrentCulture), done = Program.StateValue("ProtectMonthlyLast");
+        y = Group(g, a, y, new[] {
+            Toggle("Update every month by itself", "On the 15th, after Microsoft's monthly security updates; later if the PC was off", on && !Program.StateHas("ProtectMonthlyOff", "true"), v => Program.RunHidden("protect schedule " + (v ? "on" : "off"), (code, text) => Ui(Invalidate))),
+            Action(month + " Security Update", done == null ? "JanOS's list, Microsoft Defender, and a look at Windows' updates" : "Last done " + done, "Update Now", () => ProtectSheet.Run(this, scale, "monthly")) });
+        var kept = Quarantine.List();
+        if (kept.Count > 0)
+        {
+            y = Section(g, a, y, "Quarantine");
+            y = Group(g, a, y, kept.Take(20).Select(q => Action(Short(q.Name), q.Reason, "Choose\u2026", () => Decide(q))).ToArray());
+            y = Note(g, a, y, "These files cannot run. Put one back only when you are sure about it; JanOS Protect then leaves it alone.");
+        }
         if (Shield.Last.Count > 0)
         {
             y = Section(g, a, y, "Found Lately");
             y = Group(g, a, y, Shield.Last.Select(x => Entry(x[0] == "B" ? Red : Orange, x[0] == "B" ? "\uEA39" : "\uE7BA", x[2], x[3], x[1], () => Apps.Open("notepad.exe", "\"" + Shield.LogFile + "\""))).ToArray());
         }
-        y = Section(g, a, y, "Check");
-        y = Group(g, a, y, new[] {
-            Link(Green, "\uE721", "Scan Now", null, () => Program.RunJanOS("protect scan")),
-            Link(Blue, "\uE896", "Update Signatures", null, () => Program.RunJanOS("protect update")),
-            Link(Green, "\uE73E", "Test the Shield", null, () => Program.RunJanOS("protect test")),
-            Link(Gray, "\uE946", "Status", null, () => Program.RunJanOS("protect status")),
-            Link(Blue, "\uEA18", "Windows Security", null, () => Apps.Open("windowsdefender:")) });
+        y = Group(g, a, y, new[] { Link(Gray, "\uE8A7", "Open Windows Security", "Windows", () => Apps.Open("windowsdefender:")) });
         return y;
+    }
+
+    static string Doing(string job) { var j = ProtectJob.Now; return j != null && j.Running && j.Name == job ? "Working\u2026" : null; }
+
+    // a file in the quarantine: back, or gone for good (that is asked twice)
+    void Decide(Quarantine.Kept q)
+    {
+        var m = new ContextMenuStrip();
+        m.Items.Add("Put Back\u2026", null, (s, e) =>
+        {
+            if (!Sure("Put \u201C" + Short(q.Name) + "\u201D back?", "JanOS Protect found: " + q.Reason + ". Put it back only if you are sure it is safe. It goes to " + Path.GetDirectoryName(q.From) + " and is allowed from now on.", "Put Back")) { return; }
+            Program.RunHidden("protect quarantine restore " + q.Id, (code, text) => Ui(() => { if (code != 0) { Say("It was not put back. " + text.Trim()); } Invalidate(); }));
+        });
+        m.Items.Add("Delete for Good\u2026", null, (s, e) =>
+        {
+            if (!Sure("Delete \u201C" + Short(q.Name) + "\u201D for good?", "This cannot be undone.", "Delete")) { return; }
+            Program.RunHidden("protect quarantine delete " + q.Id, (code, text) => Ui(() => { if (code != 0) { Say("It was not deleted. " + text.Trim()); } Invalidate(); }));
+        });
+        m.Show(Cursor.Position);
     }
 
     // ---- rows: (kind, draw) are built here and drawn by Group
@@ -14363,6 +14878,13 @@ class SettingsWindow : Form
             }));
         }
         y = Group(g, a, y, rows.ToArray());
+        y = Section(g, a, y, "Speed and Memory");
+        bool tuned = Program.StateHas("Optimize", "true");
+        string then = Program.StateValue("OptimizeStart");
+        y = Group(g, a, y, new[] {
+            Toggle("Optimize this PC", then != null && tuned ? "Before: " + then : "Quicker menus and sign-in, fewer things in the background; off puts everything back", tuned, on => Program.RunHidden("optimize " + (on ? "on" : "off"), (code, text) => Ui(Invalidate))),
+            Toggle("App Nap", AppNap.Count > 0 ? "Apps napping now: " + AppNap.Count : "Minimized apps that play no sound use less processor and memory", AppNap.On, on => { Prefs.Set("app_nap", on ? "1" : "0"); AppNap.Follow(); }),
+            Link(Gray, "\uE7E8", "Apps that open at sign-in", null, () => Go("loginitems")) });
         y = Section(g, a, y, "When Inactive");
         var t = new List<Row>();
         if (Power.HasBattery)
@@ -14408,6 +14930,7 @@ class SettingsWindow : Form
     }
 
     // ---- Displays
+    int displayShown;
     int DisplaysPage(Graphics g, Rectangle a, int y)
     {
         var screens = Screen.AllScreens.OrderByDescending(s => s.Primary).ToArray();
@@ -14434,11 +14957,22 @@ class SettingsWindow : Form
         {
             y = Group(g, a, y, new[] { Slider("bright", "Brightness", bright, 0, 100, v => Screens.SetBrightnessSoon(v), v => { lock (cache) { cache["bright"] = v; } }, "\uE706", "\uE706") });
         }
-        // resolution and refresh rate of the main display
-        var main = screens[0];
+        if (screens.Length > 1 || Displays.Pretending)
+        {
+            y = Group(g, a, y, new[] {
+                Tiled(Choice("Use the displays to", "Mirror shows the same on all of them", new[] { "Extend the desktop", "Mirror" }, Displays.Arrangement() == 2 ? 1 : 0, k => { if (!Displays.Arrange(k == 1)) { Say("Windows did not change the displays."); } }), Blue, "\uE7F4"),
+                Toggle("Menu bar on every display", null, Prefs.Get("menubar_all", "1") != "0", v => Prefs.Set("menubar_all", v ? "1" : "0")),
+                Toggle("Dock moves to the display you use", "Hold the pointer at the edge of a display for a moment", Prefs.Get("dock_follow", "1") != "0", v => Prefs.Set("dock_follow", v ? "1" : "0")),
+                Link(Gray, "\uE8CB", "Order and main display", "Windows", () => Apps.Open("ms-settings:display")) });
+        }
+        else if (Displays.Arrangement() == 2) { y = Group(g, a, y, new[] { Tiled(Action("The displays show the same", null, "Extend the desktop", () => { if (!Displays.Arrange(false)) { Say("Windows did not change the displays."); } }), Blue, "\uE7F4") }); }
+        // resolution and refresh rate of the display chosen here (the main one at first)
+        displayShown = Math.Min(displayShown, screens.Length - 1);
+        var main = screens[displayShown];
         var cur = Screens.Current(main.DeviceName);
         var modes = Data("modes", () => Screens.Modes(main.DeviceName)) as List<Screens.DEVMODE>;
         var rows = new List<Row>();
+        if (screens.Length > 1) { rows.Add(Choice("Display", null, screens.Select((s, k) => s.Primary ? "Main display" : "Display " + (k + 1)).ToArray(), displayShown, k => { displayShown = k; Forget("modes"); })); }
         if (modes != null && modes.Count > 0)
         {
             var sizes = modes.Select(m => new Size(m.dmPelsWidth, m.dmPelsHeight)).Distinct().OrderByDescending(s => s.Width * s.Height).ToList();
@@ -14573,6 +15107,7 @@ class SettingsWindow : Form
                 if (Notify.FocusOn) { Notify.EndFocus(); }
                 Notify.Allow(on);
             }), Red, "\uEA8F"),
+            Toggle("JanOS banners like on a Mac", "JanOS's own notices slide in at the top right; off: Windows shows them", Banner.On, on => Prefs.Set("banners", on ? "1" : "0")),
             Toggle("Show on the lock screen", null, Notify.Global("NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK"), on => Notify.SetGlobal("NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK", on)),
             Toggle("Play sound for notifications", null, Notify.Global("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND"), on => Notify.SetGlobal("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", on)) });
         y = Section(g, a, y, "Application Notifications");
@@ -14701,9 +15236,83 @@ class SettingsWindow : Form
     }
 
     // ---- Lock Screen
+    bool KnowsPin()
+    {
+        if (!LockData.HasPin) { return true; }
+        string p = AskBox.Run(this, scale, Blue, "\uE785", "Enter your PIN", "The PIN of JanOS's lock screen.", "Continue", "Cancel", 2);
+        if (p == null) { return false; }
+        if (LockData.Check(p.Trim())) { return true; }
+        Say("That is not the PIN.");
+        return false;
+    }
+
+    bool NewPin()
+    {
+        string p = AskBox.Run(this, scale, Blue, "\uE785", "Choose a PIN", "4 to 12 digits, for JanOS's lock screen. Do not use your bank card's or Windows PIN.", "Continue", "Cancel", 2);
+        if (p == null) { return false; }
+        string weak = LockData.Weak(p.Trim());
+        if (weak != null) { Say(weak); return false; }
+        string again = AskBox.Run(this, scale, Blue, "\uE785", "Enter it again", "To be sure it is the one you meant.", "Save PIN", "Cancel", 2);
+        if (again == null) { return false; }
+        if (again.Trim() != p.Trim()) { Say("The two PINs are not the same."); return false; }
+        if (!LockData.SetPin(p.Trim())) { Say("The PIN could not be saved."); return false; }
+        Locker.Choices();
+        Invalidate();
+        return true;
+    }
+
+    void SetUpFace()
+    {
+        if (!KnowsPin()) { return; }
+        if (FaceModel.Has) { if (FaceSheet.Run(this, scale)) { Prefs.Set("lock_face", "1"); } Invalidate(); return; }
+        if (AskBox.Run(this, scale, Blue, "\uE722", "Download what recognizes faces?", "Two files of the OpenCV project from GitHub, " + FaceModel.SizeText + ", once. They run on this PC only; your pictures are not sent anywhere or kept.", "Download", "Cancel", 0) == null) { return; }
+        string err = null;
+        Work("Downloading\u2026", () => { err = FaceModel.Download(n => { working = "Downloading\u2026 " + n + "%"; Ui(Invalidate); }); if (err == null) { Ui(() => { if (FaceSheet.Run(this, scale)) { Prefs.Set("lock_face", "1"); } Invalidate(); }); } return err; });
+    }
+
     int LockPage(Graphics g, Rectangle a, int y)
     {
-        y = Group(g, a, y, new[] { Tiled(Action("Lock Screen", "Windows+L does it too", "Lock Now", () => Native.LockWorkStation()), Gray, "\uE72E") });
+        y = Group(g, a, y, new[] { Tiled(Action("Lock Screen", Locker.Ready ? "JanOS's lock screen; Windows+L is Windows' own" : "Windows+L does it too", "Lock Now", Locker.Now), Gray, "\uE72E") });
+        // JanOS's own lock screen
+        y = Section(g, a, y, "JanOS Lock Screen");
+        LockData.Load();
+        var own = new List<Row> { Tiled(Toggle("Lock with a PIN, fingerprint or your face", "The Lock buttons, menu and hot corners then show JanOS's lock screen", Locker.Ready, v =>
+        {
+            if (v && !LockData.HasPin && !NewPin()) { return; }
+            if (!v && !KnowsPin()) { return; }
+            Prefs.Set("lock_janos", v ? "1" : "0");
+        }), Blue, "\uE785") };
+        if (LockData.HasPin)
+        {
+            own.Add(Action("PIN", LockData.Digits + " digits. Forgotten? Sign in to Windows and it is removed", "Change\u2026", () => { if (KnowsPin()) { NewPin(); } }));
+            own.Add(Action("Forgot the PIN", "Locks Windows; after you sign in, the PIN and face are removed", "Reset\u2026", () =>
+            {
+                if (AskBox.Run(this, scale, Blue, "\uE785", "Remove the PIN and face?", "Windows locks now. When you sign in, JanOS's PIN and face are removed and its lock screen is off.", "Lock and Reset", "Cancel", 0) != null) { Locker.Forget(); }
+            }));
+            var hello = Data("lockreaders", () => new[] { Finger.Reader(), Finger.Added(), FaceEngine.Built && FaceCamera.There() }) as bool[];
+            if (hello == null) { own.Add(Fact("Fingerprint and camera", "Looking\u2026")); }
+            else
+            {
+                if (!hello[0]) { own.Add(Fact("Fingerprint", "No reader")); }
+                else if (hello[1]) { own.Add(Toggle("Fingerprint", "The fingers added in Windows' sign-in options", Locker.UseFinger, v => Prefs.Set("lock_finger", v ? "1" : "0"))); }
+                else { own.Add(Action("Fingerprint", "Add a finger in Windows first; JanOS uses the same ones", "Add\u2026", () => { Apps.Open("ms-settings:signinoptions"); LockWindow.Forget(); Forget("lockreaders"); })); }
+                if (!hello[2]) { own.Add(Fact("Face", "No camera")); }
+                else if (!LockData.HasFace || !FaceModel.Has) { own.Add(Action("Face", "The camera learns your face; no picture is kept", "Set Up\u2026", SetUpFace)); }
+                else
+                {
+                    own.Add(Toggle("Face", null, Locker.UseFace, v => Prefs.Set("lock_face", v ? "1" : "0")));
+                    own.Add(Toggle("Turn your head to unlock", "Keeps a photo of you from opening it", Locker.TurnHead, v => { if (v || KnowsPin()) { Prefs.Set("lock_turn", v ? "1" : "0"); } }));
+                    own.Add(Action("Your face", null, "Remove", () => { LockData.SetFaces(new List<float[]>(), 0.5f, 1); FaceModel.Remove(); Invalidate(); }));
+                }
+            }
+            if (Locker.Ready)
+            {
+                int[] waits = { 0, 1, 2, 3, 5, 10, 15, 30, 60 };
+                own.Add(Choice("Lock when inactive", "Not while a video or call is on", waits.Select(m => m == 0 ? "Never" : m == 60 ? "1 hour" : m + (m == 1 ? " minute" : " minutes")).ToArray(), Math.Max(0, Array.IndexOf(waits, Locker.Minutes)), k => { Prefs.Set("lock_idle", waits[k].ToString(CultureInfo.InvariantCulture)); Locker.Choices(); }));
+            }
+        }
+        y = Group(g, a, y, own.ToArray());
+        y = Note(g, a, y, "This keeps others off your desktop while you are away for a moment. It is not as strong as Windows' lock: use Windows+L where strangers can reach the PC. After five wrong PINs, or if anything interferes, Windows' own lock takes over, so your Windows account needs a password or PIN of its own. A normal camera is easier to fool than an infrared one.");
         int[] saver = { 0, 60, 120, 300, 600, 1200, 1800, 3600 };
         bool active = Access.ScreenSaverOn;
         int secs = active ? Access.ScreenSaverWait : 0;
@@ -14724,7 +15333,7 @@ class SettingsWindow : Form
         y = Group(g, a, y, rows.ToArray());
         y = Section(g, a, y, "Password");
         y = Group(g, a, y, new[] { Link(Gray, "\uE8D7", "Password, PIN, face and fingerprint", "Windows", () => Apps.Open("ms-settings:signinoptions")) });
-        return Note(g, a, y, "Passwords, PINs and Windows Hello stay in Windows' own secure screens. JanOS never sees or keeps them.");
+        return Note(g, a, y, "Windows' own password, PIN and Windows Hello stay in Windows' secure screens. JanOS never sees or keeps them.");
     }
 
     // ---- Users & Accounts
@@ -15276,8 +15885,9 @@ class AskBox : Form
         bold = new Font("Segoe UI Semibold", S(16), GraphicsUnit.Pixel);
         small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
         int w = S(420);
-        textHeight = TextRenderer.MeasureText(text ?? "", font, new Size(w - S(56), 1000), TextFormatFlags.WordBreak).Height;
-        int h = S(150) + textHeight + (input > 0 ? S(54) : 0) + (input == 2 ? S(30) : 0) + (seconds > 0 ? S(22) : 0);
+        textHeight = TextRenderer.MeasureText(text ?? "", font, new Size(w - S(56), 1000), TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+        // the text begins at 110; under it 16 free, the buttons (34) and 20 to the edge
+        int h = S(180) + textHeight + (input > 0 ? S(54) : 0) + (input == 2 ? S(30) : 0) + (seconds > 0 ? S(22) : 0);
         ClientSize = new Size(w, h);
         if (input > 0)
         {
@@ -15402,12 +16012,884 @@ class AskBox : Form
     }
 }
 
+// ---------------------------------------------------------------- App Nap
+// An app whose windows have all been minimized for a minute, and that plays or records no sound, naps: Windows runs it
+// on the processor's low-power settings and takes memory from it first when memory runs short. It wakes at once when one
+// of its windows comes back. Nothing is closed and no priority is lowered, so downloads and messages go on.
+// Left alone: terminals, code and build tools, virtual machines, AI assistants, File Explorer, recorders - work goes on
+// there while they are minimized - and apps that manage this themselves. app_nap=0 turns it off.
+static class AppNap
+{
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessInformation(IntPtr h, int kind, int[] value, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessInformation(IntPtr h, int kind, int[] value, int size);
+    const int MemoryPriority = 0, PowerThrottling = 4;
+
+    static readonly HashSet<string> Never = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "explorer", "WindowsTerminal", "OpenConsole", "conhost", "cmd", "powershell", "pwsh", "wsl", "mintty", "alacritty", "putty", "WinSCP", "FileZilla",
+        "Code", "Cursor", "devenv", "MSBuild", "rider64", "idea64", "pycharm64", "studio64", "eclipse", "Unity", "UnrealEditor", "blender",
+        "VirtualBox", "VirtualBoxVM", "vmware", "vmware-vmx", "vmconnect", "mstsc", "Docker Desktop", "claude", "ChatGPT", "ollama app",
+        "obs64", "HandBrake", "CapCut", "Resolve", "Adobe Premiere Pro", "AfterFX", "Zoom", "ms-teams", "Discord", "Taskmgr" };
+
+    class Nap { public string Exe; public Dictionary<uint, int> Was = new Dictionary<uint, int>(); }      // process -> its memory priority from before
+    static readonly Dictionary<string, Nap> naps = new Dictionary<string, Nap>(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<IntPtr, DateTime> down = new Dictionary<IntPtr, DateTime>();              // minimized windows, and since when
+    static readonly Native.WinEventProc proc = OnEvent;
+    static readonly List<IntPtr> hooks = new List<IntPtr>();
+    static System.Windows.Forms.Timer clock;
+    static int wait = 60;
+    static string only;                                  // a test touches just this program
+
+    public static bool On { get { return Prefs.Get("app_nap", "1") != "0"; } }
+    public static int Count { get { return naps.Count; } }
+
+    // on JanOS Desktop's thread; again when the settings changed
+    public static void Follow()
+    {
+        if (!On) { Stop(); return; }
+        if (hooks.Count > 0) { return; }
+        clock = new System.Windows.Forms.Timer { Interval = 15000 };
+        clock.Tick += (s, e) => { try { Look(); } catch (Exception ex) { Log.Write("app nap: " + ex.Message); } };
+        hooks.Add(Native.SetWinEventHook(0x16, 0x17, IntPtr.Zero, proc, 0, 0, 2));
+        hooks.Add(Native.SetWinEventHook(3, 3, IntPtr.Zero, proc, 0, 0, 2));
+        Native.EnumWindows((h, l) => { if (Native.IsIconic(h) && Native.IsWindowVisible(h)) { down[h] = DateTime.UtcNow; } return true; }, IntPtr.Zero);
+        if (down.Count > 0) { clock.Start(); }
+    }
+
+    public static void Stop()
+    {
+        foreach (var h in hooks) { Native.UnhookWinEvent(h); }
+        hooks.Clear();
+        if (clock != null) { clock.Dispose(); clock = null; }
+        foreach (string exe in naps.Keys.ToList()) { Wake(exe); }
+        down.Clear();
+    }
+
+    static void OnEvent(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time)
+    {
+        if (h == IntPtr.Zero || clock == null) { return; }
+        if (ev == 0x16) { down[h] = DateTime.UtcNow; clock.Start(); return; }
+        down.Remove(h);
+        if (naps.Count == 0) { return; }
+        uint pid;
+        Native.GetWindowThreadProcessId(h, out pid);
+        string exe = Apps.ExeOfPid(pid);
+        if (exe != null) { Wake(exe); }
+    }
+
+    static void Look()
+    {
+        foreach (var h in down.Keys.Where(x => !Native.IsIconic(x)).ToList()) { down.Remove(h); }
+        if (down.Count == 0 && naps.Count == 0) { clock.Stop(); return; }
+        var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in down)
+        {
+            if ((DateTime.UtcNow - d.Value).TotalSeconds < wait) { continue; }
+            uint pid;
+            Native.GetWindowThreadProcessId(d.Key, out pid);
+            string exe = pid == 0 || pid == Apps.Self ? null : Apps.ExeOfPid(pid);
+            if (exe != null && !naps.ContainsKey(exe) && Fits(exe)) { due.Add(exe); }
+        }
+        if (due.Count == 0 && naps.Count == 0) { return; }
+        // an app with another window open is in use
+        Native.EnumWindows((h, l) =>
+        {
+            if (due.Count == 0 || Native.IsIconic(h) || !Apps.IsAppWindow(h)) { return true; }
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            string exe = Apps.ExeOfPid(pid);
+            if (exe != null) { due.Remove(exe); }
+            return true;
+        }, IntPtr.Zero);
+        var loud = Sound.Users();
+        if (loud == null) { return; }                    // Windows does not say who plays: nobody naps now
+        var names = new HashSet<string>(loud.Select(p => Apps.ExeOfPid(p)).Where(x => x != null), StringComparer.OrdinalIgnoreCase);
+        foreach (string exe in naps.Keys.Where(names.Contains).ToList()) { Wake(exe); }
+        foreach (string exe in due) { if (!names.Contains(exe)) { Sleep(exe); } }
+    }
+
+    static bool Fits(string exe)
+    {
+        // Windows' own parts, and Store apps (Windows puts those to sleep itself)
+        if (only != null) { return string.Equals(Path.GetFileNameWithoutExtension(exe), only, StringComparison.OrdinalIgnoreCase); }
+        return !Never.Contains(Path.GetFileNameWithoutExtension(exe)) && !exe.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase)
+            && exe.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) < 0;
+    }
+
+    static void Sleep(string exe)
+    {
+        var n = new Nap { Exe = exe };
+        foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exe)))
+        {
+            using (p)
+            {
+                uint pid = (uint)p.Id;
+                if (!string.Equals(Apps.ExeOfPid(pid), exe, StringComparison.OrdinalIgnoreCase)) { continue; }
+                IntPtr h = OpenProcess(0x1200, false, pid);                // set and limited query information
+                if (h == IntPtr.Zero) { continue; }
+                try
+                {
+                    var power = new[] { 1, 0, 0 };
+                    var memory = new[] { 5 };
+                    // one that sets its own (browsers do, for their background pages) is left as it is
+                    if (GetProcessInformation(h, PowerThrottling, power, 12) && power[1] != 0) { continue; }
+                    if (!GetProcessInformation(h, MemoryPriority, memory, 4)) { memory[0] = 5; }
+                    if (!SetProcessInformation(h, PowerThrottling, new[] { 1, 1, 1 }, 12)) { continue; }
+                    SetProcessInformation(h, MemoryPriority, new[] { Math.Min(memory[0], 2) }, 4);
+                    n.Was[pid] = memory[0];
+                }
+                finally { CloseHandle(h); }
+            }
+        }
+        naps[exe] = n;                                   // also when it had nothing to set, so it is not asked again and again
+        if (n.Was.Count > 0) { Log.Write("app nap: " + Path.GetFileName(exe) + " (" + n.Was.Count + ")"); }
+    }
+
+    static void Wake(string exe)
+    {
+        Nap n;
+        if (!naps.TryGetValue(exe, out n)) { return; }
+        naps.Remove(exe);
+        foreach (var w in n.Was)
+        {
+            if (!string.Equals(Apps.ExeOfPid(w.Key), exe, StringComparison.OrdinalIgnoreCase)) { continue; }     // gone, and its number belongs to another
+            IntPtr h = OpenProcess(0x1200, false, w.Key);
+            if (h == IntPtr.Zero) { continue; }
+            SetProcessInformation(h, PowerThrottling, new[] { 1, 0, 0 }, 12);
+            SetProcessInformation(h, MemoryPriority, new[] { w.Value }, 4);
+            CloseHandle(h);
+        }
+        if (n.Was.Count > 0) { Log.Write("app nap: " + Path.GetFileName(exe) + " is awake"); }
+    }
+
+    // a preview with -nap <program>, for tests
+    public static void Test(string program) { only = program; wait = 2; Follow(); if (clock != null) { clock.Interval = 1000; } }
+}
+
+// ---------------------------------------------------------------- JanOS Protect at work
+// A job of JanOS Protect (scan, defender, update, monthly, test, status), run by "janos protect <job> -Progress" with no
+// window. It writes lines that begin with @ (protect.ps1, Write-ProtectLine); ProtectJob keeps what they say, and
+// ProtectSheet draws it. The job goes on when its window is hidden; a notice says how it ended.
+class ProtectJob
+{
+    public class Item { public string Kind, Title, Text; }
+    public static ProtectJob Now;
+    public readonly string Name;
+    public string Phase = "", Title, Detail = "", Kind = "", Text = "";
+    public int Percent = -1, Checked, Bad, Odd;
+    public bool Running = true, Stopped;
+    public readonly DateTime Began = DateTime.Now;
+    readonly List<Item> items = new List<Item>();
+    Process process;
+    public event Action Changed;            // on a pool thread
+
+    public ProtectJob(string name) { Name = name; Title = Starting(name); }
+
+    static string Starting(string job)
+    {
+        switch (job)
+        {
+            case "scan": return "Checking your files";
+            case "defender": return "Windows Security quick scan";
+            case "update": return "Updating signatures";
+            case "monthly": return "Monthly security update";
+            case "test": return "Testing the shield";
+            default: return "Checking every part";
+        }
+    }
+
+    public List<Item> Items { get { lock (items) { return items.ToList(); } } }
+
+    public static ProtectJob Start(string name)
+    {
+        if (Now != null && Now.Running) { return Now; }
+        var j = Now = new ProtectJob(name);
+        ThreadPool.QueueUserWorkItem(_ => j.Run());
+        return j;
+    }
+
+    void Run()
+    {
+        string last = "";
+        try
+        {
+            using (var p = new Process { StartInfo = Program.JanOSCommand("protect " + Name + " -Progress") })
+            {
+                p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) { last = e.Data; } };
+                p.Start();
+                process = p;
+                p.BeginErrorReadLine();
+                string line;
+                while (!Stopped && (line = p.StandardOutput.ReadLine()) != null) { if (line.StartsWith("@")) { Read(line.Substring(1).Split('\t')); } else if (line.StartsWith("janos:")) { last = line.Substring(6).Trim(); } }
+                if (!Stopped) { p.WaitForExit(); }
+                process = null;
+            }
+        }
+        catch (Exception ex) { last = ex.Message; Log.Write("protect " + Name + ": " + ex.Message); }
+        if (Stopped) { return; }                    // Stop() said so already
+        Running = false;
+        if (Kind.Length == 0) { Kind = "warn"; Title = "It did not finish"; Text = last.Length > 0 ? last : "Try again, or see protect.log"; }
+        Shield.Forget();
+        Tell();
+        if (!ProtectSheet.Showing) { NoticeBoard.Add("JanOS Protect", Title, Text.Length > 0 ? Text : "Done", "settings:protect"); }
+    }
+
+    public void Read(string[] a)
+    {
+        int n;
+        Func<int, string> at = i => i < a.Length ? a[i] : "";
+        switch (a[0])
+        {
+            case "phase": Phase = at(1); Title = at(2); Detail = ""; Percent = -1; break;
+            case "p": if (int.TryParse(at(1), out n)) { Percent = Math.Min(100, n); } Detail = at(2); break;
+            case "n": if (int.TryParse(at(1), out n)) { Checked = n; } if (int.TryParse(at(2), out n)) { Bad = n; } if (int.TryParse(at(3), out n)) { Odd = n; } break;
+            case "item": lock (items) { if (items.Count < 200) { items.Add(new Item { Kind = at(1), Title = at(2), Text = at(3) }); } } break;
+            case "done": Kind = at(1); Title = at(2); Text = at(3); Percent = 100; break;
+            default: return;
+        }
+        Tell();
+    }
+
+    public void Tell() { var c = Changed; if (c != null) { try { c(); } catch (Exception) { } } }
+
+    public void Stop()
+    {
+        if (!Running) { return; }
+        Stopped = true;
+        bool defender = Phase == "defender" && (Name == "scan" || Name == "defender");
+        // what it started goes with it (Defender's scanner command keeps the output open, so nobody waits for that)
+        try
+        {
+            var p = process;
+            if (p != null)
+            {
+                int id = p.Id;
+                DateTime since = p.StartTime;
+                p.Kill();
+                foreach (var c in Process.GetProcessesByName("MpCmdRun")) { using (c) { try { if (ParentOf(c.Handle) == id && c.StartTime >= since) { c.Kill(); } } catch (Exception) { } } }
+            }
+        }
+        catch (Exception ex) { Log.Write("protect stop: " + ex.Message); }
+        // Defender scans in its own service: it is asked to stop too
+        if (defender)
+        {
+            try
+            {
+                var i = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Windows Defender\MpCmdRun.exe"), "-Scan -Cancel") { UseShellExecute = false, CreateNoWindow = true };
+                using (Process.Start(i)) { }
+            }
+            catch (Exception ex) { Log.Write("protect stop: " + ex.Message); }
+        }
+        Running = false;
+        Kind = "info"; Title = "Stopped"; Text = "What was done before that stays as it is";
+        Tell();
+    }
+
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int kind, IntPtr[] info, int size, out int used);
+
+    static int ParentOf(IntPtr process)
+    {
+        var info = new IntPtr[6];
+        int used;
+        return NtQueryInformationProcess(process, 0, info, IntPtr.Size * 6, out used) == 0 ? info[5].ToInt32() : 0;
+    }
+
+    // for pictures of a preview: every state without running anything
+    public static void Sample(string name)
+    {
+        var j = Now = new ProtectJob(name.Split('-')[0]);
+        if (name.EndsWith("-done") || name.EndsWith("-bad"))
+        {
+            bool bad = name.EndsWith("-bad");
+            if (j.Name == "status") { foreach (string s in new[] { "Shield", "Signatures", "Signed updates", "Monthly update", "Last scan", "Microsoft Defender", "Behavior monitor", "Defender updates", "Firewall", "Quarantine", "Allowed by you", "Audit log" }) { j.Read(new[] { "item", s == "Signed updates" ? "info" : "ok", s, "On, and a longer text to see where it ends" }); } }
+            else { j.Read(new[] { "item", bad ? "bad" : "ok", bad ? "invoice.pdf.exe" : "Your files", bad ? "Sample, moved to the quarantine" : "Checked 2253 programs in your folders: 0 known malware, 0 suspicious, 32 from the internet without a signature" }); j.Read(new[] { "item", "ok", "Microsoft Defender", "No threats" }); }
+            j.Read(new[] { "done", bad ? "bad" : "ok", bad ? "Threats were found" : "No threats found", bad ? "1 moved to the quarantine" : "2253 programs checked" });
+            j.Running = false;
+        }
+        else { j.Read(new[] { "phase", "files", j.Title }); j.Read(new[] { "p", "42", "a-program-with-a-rather-long-name-that-does-not-fit-here-1.2.3-setup.exe" }); j.Read(new[] { "n", "946", "0", "1" }); }
+    }
+}
+
+// The window of the job: a shield in a ring that fills, what is being looked at, and what was found.
+class ProtectSheet : Form
+{
+    static ProtectSheet open;
+    static readonly Color Green = Color.FromArgb(52, 199, 89), Red = Color.FromArgb(255, 59, 48), Orange = Color.FromArgb(255, 149, 0), Gray = Color.FromArgb(142, 142, 147);
+    readonly float scale;
+    readonly ProtectJob job;
+    readonly Font font, bold, small;
+    readonly Anim ring = new Anim(0), tall = new Anim(), pop = new Anim(0);
+    readonly Func<bool> step;
+    readonly int began = Environment.TickCount;
+    Rectangle first, second, listArea;
+    int listHeight, scroll;
+    bool ended;
+    Point mouse = new Point(-1, -1);
+
+    public static bool Showing { get { var o = open; return o != null && !o.IsDisposed && o.Visible; } }
+
+    public static void Run(Form owner, float scale, string name)
+    {
+        var j = ProtectJob.Now;
+        if (Showing) { if (open.job.Running) { open.Activate(); return; } open.Close(); }
+        if (j == null || !j.Running) { j = ProtectJob.Start(name); }        // one that is still at work comes back instead
+        open = new ProtectSheet(j, scale);
+        open.Show(owner);
+    }
+
+    public static bool Picture(string file, string sample, float scale)
+    {
+        ProtectJob.Sample(sample);
+        using (var f = new ProtectSheet(ProtectJob.Now, scale))
+        {
+            f.ring.Set(ProtectJob.Now.Percent); f.pop.Set(ProtectJob.Now.Running ? 0 : 1);
+            f.Measure(true);
+            using (var img = new Bitmap(f.ClientSize.Width, f.ClientSize.Height)) using (var g = Graphics.FromImage(img)) { f.Draw(g); img.Save(file, ImageFormat.Png); }
+        }
+        return true;
+    }
+
+    ProtectSheet(ProtectJob job, float scale)
+    {
+        this.job = job; this.scale = scale;
+        Text = "JanOS Protect";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.CenterParent;
+        ShowInTaskbar = false;
+        KeyPreview = true;
+        DoubleBuffered = true;
+        BackColor = Back;
+        font = new Font("Segoe UI", S(14), GraphicsUnit.Pixel);
+        bold = new Font("Segoe UI Semibold", S(19), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI", S(12.5f), GraphicsUnit.Pixel);
+        ended = !job.Running;
+        Measure(true);
+        job.Changed += OnJob;
+        step = () =>
+        {
+            if (IsDisposed || !Visible) { return false; }
+            if (tall.Moving || ClientSize.Height != (int)tall.Value) { Resize2((int)tall.Value); }
+            Invalidate();
+            return job.Running && !Motion.Reduced || ring.Moving || tall.Moving || pop.Moving;
+        };
+    }
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+    static Color Back { get { return Theme.Dark ? Color.FromArgb(40, 40, 44) : Color.FromArgb(246, 246, 248); } }
+    static Color Ink { get { return Theme.Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30); } }
+    static Color Dim { get { return Theme.Dark ? Color.FromArgb(160, 160, 166) : Color.FromArgb(110, 110, 116); } }
+    static Color Soft { get { return Theme.Dark ? Color.FromArgb(58, 58, 63) : Color.FromArgb(226, 226, 231); } }
+
+    static Color Of(string kind) { return kind == "ok" ? Green : kind == "bad" ? Red : kind == "warn" ? Orange : Gray; }
+    static string Sign(string kind) { return kind == "ok" ? "\uE73E" : kind == "bad" ? "\uE711" : kind == "warn" ? "\uE7BA" : "\uE946"; }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; return cp; } }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int round = 2, dark = Theme.Dark ? 1 : 0;
+        Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);
+        Native.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
+    }
+
+    protected override void OnShown(EventArgs e) { base.OnShown(e); OnJob(); Motion.Run(step); }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        job.Changed -= OnJob;
+        if (open == this) { open = null; }
+        base.OnFormClosed(e);
+        foreach (var f in new[] { font, bold, small }) { f.Dispose(); }
+        if (Owner != null && !Owner.IsDisposed) { Owner.Invalidate(); Owner.Activate(); }
+    }
+
+    void OnJob()
+    {
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed) { return; }
+                ring.Go(Math.Max(0, job.Percent), 350);
+                if (!job.Running && !ended) { ended = true; pop.Set(0); pop.Go(1, 520, true); }
+                Measure(false);
+                Motion.Run(step);
+            }));
+        }
+        catch (Exception) { }                // the window is not there yet, or gone
+    }
+
+    // ---- sizes
+    int ItemHeight(ProtectJob.Item it, int w)
+    {
+        if (job.Name == "status") { return S(32); }
+        int t = it.Text.Length == 0 ? 0 : TextRenderer.MeasureText(it.Text, small, new Size(w - S(58), 1000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+        return S(32) + t;
+    }
+
+    void Measure(bool now)
+    {
+        int w = S(460);
+        listHeight = 0;
+        foreach (var it in job.Items) { listHeight += ItemHeight(it, w - S(48)); }
+        int room = Math.Max(S(120), (int)(Displays.Free(Displays.Here).Height * 0.86) - S(330));
+        int list = Math.Min(listHeight, room);
+        int h = S(236) + (list > 0 ? list + S(28) : 0) + S(64);
+        if (now || Motion.Reduced) { tall.Set(h); Resize2(h); ClientSize = new Size(w, h); } else { tall.Go(h, 260); }
+    }
+
+    // it grows from its middle, and stays on the screen
+    void Resize2(int h)
+    {
+        int d = h - ClientSize.Height;
+        if (d == 0) { return; }
+        var area = Screen.FromPoint(Location).WorkingArea;
+        int y = Visible ? Math.Max(area.Top + S(8), Math.Min(area.Bottom - h - S(8), Top - d / 2)) : Top;
+        SetBounds(Left, y, Width, h);
+    }
+
+    // ---- the keyboard and the pointer
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape || keyData == Keys.Enter) { Close(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); mouse = e.Location; Cursor = first.Contains(mouse) || second.Contains(mouse) ? Cursors.Hand : Cursors.Default; Invalidate(); }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        scroll = Math.Max(0, Math.Min(Math.Max(0, listHeight - listArea.Height), scroll - e.Delta / 2));
+        Invalidate();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) { return; }
+        if (first.Contains(e.Location)) { Close(); }
+        else if (second.Contains(e.Location)) { if (job.Running) { job.Stop(); } else { Close(); Apps.Open("windowsdefender:"); } }
+        else if (e.Y < S(200)) { Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero); }
+    }
+
+    // ---- drawing
+    protected override void OnPaint(PaintEventArgs e) { Draw(e.Graphics); }
+
+    void Draw(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        int w = ClientSize.Width, h = ClientSize.Height;
+        g.Clear(Back);
+        DrawShield(g, new RectangleF((w - S(112)) / 2f, S(26), S(112), S(112)));
+        var mid = TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+        TextRenderer.DrawText(g, job.Running ? job.Title + "\u2026" : job.Title, bold, new Rectangle(S(24), S(150), w - S(48), S(28)), Ink, mid);
+        string detail = job.Running ? job.Detail : job.Text;
+        TextRenderer.DrawText(g, detail, small, new Rectangle(S(30), S(180), w - S(60), S(20)), Dim, mid | (job.Running ? TextFormatFlags.PathEllipsis : 0));
+        if (job.Running)
+        {
+            int secs = (int)(DateTime.Now - job.Began).TotalSeconds;
+            string time = secs / 60 + ":" + (secs % 60).ToString("00", CultureInfo.InvariantCulture);
+            string line = job.Checked > 0 && job.Phase == "files" ? job.Checked.ToString("N0", CultureInfo.CurrentCulture) + " checked  \u00B7  " + job.Bad + " bad  \u00B7  " + job.Odd + " unusual  \u00B7  " + time : time;
+            TextRenderer.DrawText(g, line, small, new Rectangle(S(30), S(204), w - S(60), S(20)), Dim, mid);
+        }
+        int bottom = h - S(64);
+        listArea = new Rectangle(S(24), S(236), w - S(48), Math.Max(0, bottom - S(236) - S(12)));
+        if (listHeight > 0 && listArea.Height > S(20)) { DrawList(g); }
+        int bh = S(34), gap = S(12);
+        bool two = job.Running || job.Name == "defender" || job.Name == "status" || job.Kind == "bad";
+        int bw = two ? (w - S(48) - gap) / 2 : S(200);
+        second = two ? new Rectangle(S(24), h - bh - S(18), bw, bh) : Rectangle.Empty;
+        first = new Rectangle(two ? second.Right + gap : (w - bw) / 2, h - bh - S(18), bw, bh);
+        if (two) { Btn(g, second, job.Running ? "Stop" : "Open Windows Security", false); }
+        Btn(g, first, job.Running ? "Hide" : "Done", !job.Running);
+        using (var p = new Pen(Theme.Dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0))) { g.DrawRectangle(p, 0, 0, w - 1, h - 1); }
+    }
+
+    void DrawList(Graphics g)
+    {
+        var card = new Rectangle(listArea.X, listArea.Y, listArea.Width, Math.Min(listArea.Height, listHeight + S(8)));
+        using (var path = Theme.Round(card, S(12))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(52, 52, 57) : Color.White)) { g.FillPath(b, path); }
+        var old = g.Clip;
+        g.SetClip(new Rectangle(card.X, card.Y + S(3), card.Width, card.Height - S(6)));
+        scroll = Math.Max(0, Math.Min(scroll, Math.Max(0, listHeight + S(8) - card.Height)));
+        int y = card.Y + S(4) - scroll;
+        bool rows = job.Name == "status";
+        foreach (var it in job.Items)
+        {
+            int ih = ItemHeight(it, listArea.Width);
+            if (y + ih > card.Y && y < card.Bottom)
+            {
+                var dot = new RectangleF(card.X + S(14), y + S(7), S(18), S(18));
+                using (var b = new SolidBrush(Of(it.Kind))) { g.FillEllipse(b, dot); }
+                Mark(g, Sign(it.Kind), S(10), Color.White, dot);
+                var clip = TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.NoPrefix;
+                int tx = card.X + S(42);
+                if (rows)
+                {
+                    TextRenderer.DrawText(g, it.Title, font, new Rectangle(tx, y, S(140), ih), Ink, clip | TextFormatFlags.VerticalCenter);
+                    TextRenderer.DrawText(g, it.Text, small, new Rectangle(tx + S(140), y, card.Right - S(12) - tx - S(140), ih), Dim, clip | TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.EndEllipsis);
+                }
+                else
+                {
+                    TextRenderer.DrawText(g, it.Title, font, new Rectangle(tx, y + S(5), card.Right - S(12) - tx, S(22)), Ink, clip | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, it.Text, small, new Rectangle(tx, y + S(25), listArea.Width - S(58), ih - S(26)), Dim, clip | TextFormatFlags.WordBreak);
+                }
+            }
+            y += ih;
+        }
+        g.Clip = old;
+    }
+
+    static void Mark(Graphics g, string sign, float size, Color c, RectangleF r)
+    {
+        var hint = g.TextRenderingHint;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        using (var f = new Font(Glyphs.IconFont, size, GraphicsUnit.Pixel)) using (var b = new SolidBrush(c))
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(sign, f, b, new RectangleF(r.X, r.Y + size * 0.04f, r.Width, r.Height), fmt); }
+        g.TextRenderingHint = hint;
+    }
+
+    // the ring: filled as far as the job is, or a part that goes round when nobody knows how long it takes
+    void DrawShield(Graphics g, RectangleF r)
+    {
+        double t = (Environment.TickCount - began) / 1000.0;
+        bool still = Motion.Reduced;
+        Color c = job.Running ? Theme.Accent : Of(job.Kind);
+        float thick = S(6);
+        var ro = RectangleF.Inflate(r, -thick / 2, -thick / 2);
+        using (var p = new Pen(Soft, thick)) { g.DrawEllipse(p, ro); }
+        using (var p = new Pen(c, thick) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            if (!job.Running) { g.DrawEllipse(p, ro); }
+            else if (job.Percent >= 0) { g.DrawArc(p, ro, -90, Math.Max(2, 3.6f * ring.Value)); }
+            else { g.DrawArc(p, ro, still ? -90 : (float)(t * 250 % 360), still ? 90 : (float)(70 + 45 * Math.Sin(t * 2.4))); }
+        }
+        // the shield, softly breathing while it works
+        float k = job.Running && !still ? 1 + 0.025f * (float)Math.Sin(t * 3) : 1;
+        if (!job.Running) { k = 0.8f + 0.2f * pop.Value; }
+        float sw = r.Width * 0.46f * k, sh = r.Height * 0.54f * k;
+        var s = new RectangleF(r.X + (r.Width - sw) / 2, r.Y + (r.Height - sh) / 2 + S(1), sw, sh);
+        using (var path = ShieldPath(s))
+        {
+            using (var b = new LinearGradientBrush(RectangleF.Inflate(s, 1, 1), Glyphs.Lighter(c, 0.28f), c, LinearGradientMode.Vertical)) { g.FillPath(b, path); }
+            if (job.Running && !still)
+            {
+                var old = g.Clip;
+                g.SetClip(path, CombineMode.Intersect);
+                bool down = job.Name == "update" || job.Name == "monthly";
+                if (down)
+                {
+                    // an arrow that comes down again and again
+                    float a = (float)(t * 0.9 % 1), y = s.Y - s.Height * 0.55f + a * s.Height * 1.35f;
+                    Mark(g, "\uE74B", s.Width * 0.6f, Color.White, new RectangleF(s.X, y, s.Width, s.Height * 0.8f));
+                }
+                else
+                {
+                    // a light that goes over it, up and down
+                    float a = (float)(0.5 - 0.5 * Math.Cos(t * 2.6)), y = s.Y + a * s.Height, band = s.Height * 0.30f;
+                    var lr = new RectangleF(s.X - 1, y - band, s.Width + 2, band * 2);
+                    using (var b = new LinearGradientBrush(lr, Color.Transparent, Color.Transparent, LinearGradientMode.Vertical))
+                    {
+                        b.InterpolationColors = new ColorBlend { Colors = new[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(150, 255, 255, 255), Color.FromArgb(0, 255, 255, 255) }, Positions = new[] { 0f, 0.5f, 1f } };
+                        g.FillRectangle(b, RectangleF.Inflate(lr, 0, -1));
+                    }
+                    using (var p = new Pen(Color.FromArgb(230, 255, 255, 255), Math.Max(1.5f, S(2)))) { g.DrawLine(p, s.X, y, s.Right, y); }
+                }
+                g.Clip = old;
+            }
+            else { Mark(g, job.Running ? "\uE721" : Sign(job.Kind), s.Width * 0.5f, Color.White, new RectangleF(s.X, s.Y - s.Height * 0.04f, s.Width, s.Height)); }
+        }
+    }
+
+    static GraphicsPath ShieldPath(RectangleF r)
+    {
+        var p = new GraphicsPath();
+        float x = r.X, y = r.Y, w = r.Width, h = r.Height;
+        p.AddBezier(x + w * 0.5f, y, x + w * 0.66f, y + h * 0.10f, x + w * 0.82f, y + h * 0.14f, x + w, y + h * 0.15f);
+        p.AddBezier(x + w, y + h * 0.15f, x + w * 1.02f, y + h * 0.62f, x + w * 0.86f, y + h * 0.86f, x + w * 0.5f, y + h);
+        p.AddBezier(x + w * 0.5f, y + h, x + w * 0.14f, y + h * 0.86f, x - w * 0.02f, y + h * 0.62f, x, y + h * 0.15f);
+        p.AddBezier(x, y + h * 0.15f, x + w * 0.18f, y + h * 0.14f, x + w * 0.34f, y + h * 0.10f, x + w * 0.5f, y);
+        p.CloseFigure();
+        return p;
+    }
+
+    void Btn(Graphics g, Rectangle r, string t, bool primary)
+    {
+        Color c = primary ? Theme.Accent : (Theme.Dark ? Color.FromArgb(70, 70, 76) : Color.FromArgb(226, 226, 230));
+        if (r.Contains(mouse)) { c = Glyphs.Lighter(c, 0.1f); }
+        using (var path = Theme.Round(r, S(9))) using (var b = new SolidBrush(c)) { g.FillPath(b, path); }
+        TextRenderer.DrawText(g, t, font, r, primary ? Color.White : Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+    }
+}
+
+// ---------------------------------------------------------------- banners
+// JanOS's own notices slide in at the top right, like on a Mac: a click opens what it is about, a swipe to the right (or
+// the cross) puts it away, and it leaves by itself. Every notice also stays in Notification Center. Not shown in a Focus,
+// with notifications off, or over a full-screen app or presentation (banners=0: Windows' own banners instead).
+class Banner : Form
+{
+    static readonly List<Banner> shown = new List<Banner>();
+    static readonly Queue<NoticeBoard.Item> waiting = new Queue<NoticeBoard.Item>();
+    static Control home;
+    static float scale;
+    static Action<string> settings;
+    static DateTime latest = DateTime.Now;
+    const int Stay = 6000;
+
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern bool PlaySound(string name, IntPtr module, uint flags);
+
+    public static bool On { get { return Prefs.Get("banners", "1") != "0"; } }
+
+    public static void Start(Control main, float factor, Action<string> openSettings)
+    {
+        home = main; scale = factor; settings = openSettings;
+        NoticeBoard.Changed += () => { try { home.BeginInvoke(new Action(Look)); } catch (Exception) { } };
+    }
+
+    static bool Quiet()
+    {
+        int state;
+        // 2: a full-screen app, 3: a full-screen game, 4: presenting
+        return !On || Notify.FocusOn || !Notify.Allowed || (SHQueryUserNotificationState(out state) == 0 && state >= 2 && state <= 4);
+    }
+
+    static void Look()
+    {
+        var news = NoticeBoard.All().Where(i => i.When > latest).OrderBy(i => i.When).ToList();
+        if (news.Count == 0) { return; }
+        latest = news[news.Count - 1].When;
+        if (Quiet()) { return; }
+        // the timer and screenshots have a picture of their own already
+        foreach (var n in news.Where(i => i.App != "Clock" && i.App != "Screenshot")) { waiting.Enqueue(n); }
+        while (waiting.Count > 3) { waiting.Dequeue(); }
+        Next(true);
+    }
+
+    static void Next(bool sound)
+    {
+        bool any = false;
+        while (waiting.Count > 0 && shown.Count < 3) { var b = new Banner(waiting.Dequeue()); shown.Add(b); b.Place(); b.Appear(); any = true; }
+        if (any && sound && Notify.Global("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND")) { PlaySound("Notification.Default", IntPtr.Zero, 0x10000 | 0x1 | 0x2); }
+    }
+
+    readonly NoticeBoard.Item item;
+    readonly Anim slide = new Anim(1), row = new Anim();       // 1: outside at the right; 0: in place
+    readonly System.Windows.Forms.Timer leave = new System.Windows.Forms.Timer { Interval = Stay };
+    readonly Func<bool> step;
+    Bitmap picture;
+    bool over, down, going;
+    int downX, moved, wheel;
+    Rectangle card, cross;
+
+    Banner(NoticeBoard.Item item)
+    {
+        this.item = item;
+        Text = "JanOS Notification";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        leave.Tick += (s, e) => { leave.Stop(); if (!over && !down) { Go(); } };
+        step = () =>
+        {
+            if (IsDisposed) { return false; }
+            Put();
+            if (going && !slide.Moving) { Gone(); return false; }
+            return slide.Moving || row.Moving;
+        };
+        Paint2();
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x8; return cp; } }
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    static int S(float v) { return (int)Math.Round(v * scale); }
+
+    public static bool Picture(string file, float factor)
+    {
+        scale = factor;
+        using (var b = new Banner(new NoticeBoard.Item { App = "JanOS Protect", Title = "December 2026 security update", Text = "Done. This PC has the newest protection lists, from JanOS and from Microsoft Defender.", When = DateTime.Now, Open = "" }))
+        using (var img = new Bitmap(b.picture.Width, b.picture.Height)) using (var g = Graphics.FromImage(img)) { b.over = true; b.Paint2(); g.Clear(Color.SteelBlue); g.DrawImage(b.picture, 0, 0); img.Save(file, ImageFormat.Png); }
+        return true;
+    }
+
+    void Paint2()
+    {
+        bool dark = Theme.Dark;
+        Color ink = dark ? Color.FromArgb(242, 242, 244) : Color.FromArgb(28, 28, 30), dim = dark ? Color.FromArgb(178, 178, 184) : Color.FromArgb(92, 92, 98);
+        int pad = S(12), w = S(356);
+        using (var bold = new Font("Segoe UI Semibold", S(13.5f), GraphicsUnit.Pixel))
+        using (var small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel))
+        using (var tiny = new Font("Segoe UI", S(11.5f), GraphicsUnit.Pixel))
+        using (var fmt = new StringFormat { Trimming = StringTrimming.EllipsisWord })
+        using (var one = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter })
+        {
+            int th;
+            using (var m = Graphics.FromHwnd(IntPtr.Zero)) { th = Math.Min((int)Math.Ceiling(small.GetHeight(m) * 3), (int)Math.Ceiling(m.MeasureString(item.Text, small, w - S(74), fmt).Height)); }
+            int h = Math.Max(S(64), S(36) + th + S(8));
+            card = new Rectangle(pad, pad, w, h);
+            cross = new Rectangle(pad - S(7), pad - S(7), S(22), S(22));
+            var b = new Bitmap(w + pad * 2, h + pad * 2 + S(4), PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                for (int i = pad; i > 0; i -= Math.Max(1, S(2)))
+                {
+                    var r = RectangleF.Inflate(card, i, i); r.Y += S(3);
+                    using (var p = Theme.Round(r, S(18) + i)) using (var br = new SolidBrush(Color.FromArgb(7, 0, 0, 0))) { g.FillPath(br, p); }
+                }
+                using (var p = Theme.Round(card, S(18)))
+                {
+                    using (var br = new SolidBrush(dark ? Color.FromArgb(246, 48, 48, 52) : Color.FromArgb(246, 250, 250, 252))) { g.FillPath(br, p); }
+                    using (var pen = new Pen(dark ? Color.FromArgb(60, 255, 255, 255) : Color.FromArgb(30, 0, 0, 0))) { g.DrawPath(pen, p); }
+                }
+                string glyph; Color tile;
+                NotificationCenter.AppLook(item, out glyph, out tile);
+                Glyphs.Tile(g, new Rectangle(card.X + S(12), card.Y + (h - S(38)) / 2, S(38), S(38)), tile, glyph);
+                using (var br = new SolidBrush(ink)) { g.DrawString(item.Title, bold, br, new RectangleF(card.X + S(60), card.Y + S(10), w - S(112), S(22)), one); }
+                using (var br = new SolidBrush(dim))
+                {
+                    g.DrawString("now", tiny, br, new PointF(card.Right - S(38), card.Y + S(12)));
+                    g.DrawString(item.Text, small, br, new RectangleF(card.X + S(60), card.Y + S(31), w - S(74), th + S(3)), fmt);
+                }
+                if (over)
+                {
+                    using (var br = new SolidBrush(dark ? Color.FromArgb(96, 96, 102) : Color.FromArgb(228, 228, 233))) { g.FillEllipse(br, cross); }
+                    using (var pen = new Pen(ink, Math.Max(1.4f, S(1.6f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    {
+                        float cx = cross.X + cross.Width / 2f, cy = cross.Y + cross.Height / 2f, k = S(4);
+                        g.DrawLine(pen, cx - k, cy - k, cx + k, cy + k); g.DrawLine(pen, cx + k, cy - k, cx - k, cy + k);
+                    }
+                }
+            }
+            if (picture != null) { picture.Dispose(); }
+            picture = b;
+        }
+    }
+
+    // one under the other, below the menu bar
+    void Place()
+    {
+        int y = Displays.Free(Displays.Main).Top + S(2);
+        foreach (var b in shown) { if (b == this) { break; } y += b.picture.Height - S(12); }
+        row.Go(y, 260);
+        if (!Motion.Reduced) { Motion.Run(step); } else if (Visible) { Put(); }
+    }
+
+    void Appear() { Put(); Show(); Put(); slide.Go(0, 420, true); Motion.Run(step); leave.Start(); }
+
+    void Put()
+    {
+        var area = Displays.Free(Displays.Main);
+        int x = area.Right - picture.Width - S(2) + (int)((picture.Width + S(10)) * slide.Value) + Math.Max(0, moved);
+        Layered.Apply(this, picture, new Point(x, (int)row.Value));
+    }
+
+    void Go() { if (going) { return; } going = true; leave.Stop(); slide.Go(1, 260); Motion.Run(step); }
+
+    void Gone()
+    {
+        shown.Remove(this);
+        leave.Dispose();
+        if (picture != null) { picture.Dispose(); picture = null; }
+        Dispose();
+        foreach (var b in shown) { b.Place(); }
+        Next(false);
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (going) { return; } over = true; leave.Stop(); Paint2(); Put(); }
+
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (going || down) { return; } over = false; Paint2(); Put(); leave.Interval = 2500; leave.Start(); }
+
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { down = true; downX = Cursor.Position.X; moved = 0; } }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!down || going) { return; }
+        moved = Cursor.Position.X - downX;
+        if (moved > S(4)) { Put(); }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (!down || going) { return; }
+        down = false;
+        int m = moved;
+        moved = Math.Max(0, moved);
+        if (cross.Contains(e.Location) || m > S(70)) { Go(); return; }
+        moved = 0;
+        Put();
+        if (m > S(6)) { return; }
+        string o = item.Open ?? "";
+        NoticeBoard.MarkSeen();
+        Go();
+        if (o.StartsWith("settings:", StringComparison.OrdinalIgnoreCase)) { if (settings != null) { settings(o.Substring(9)); } }
+        else if (o.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) { Apps.Open(o); }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; }                // a click does not take the keyboard from the app
+        if (m.Msg == 0x20E)                                                     // two fingers to the right
+        {
+            wheel += (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+            if (Math.Abs(wheel) >= 120) { wheel = 0; Go(); }
+            m.Result = new IntPtr(1);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+}
+
+// The files JanOS Protect took away (protect\quarantine, one note each).
+static class Quarantine
+{
+    public class Kept { public string Id, Name, From, Reason, When; }
+
+    static string Field(string json, string name)
+    {
+        var m = Regex.Match(json, "\"" + name + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        return m.Success ? Regex.Replace(m.Groups[1].Value, @"\\(u[0-9a-fA-F]{4}|.)", x => { string v = x.Groups[1].Value; return v[0] == 'u' ? ((char)Convert.ToInt32(v.Substring(1), 16)).ToString() : v == "n" || v == "r" || v == "t" ? " " : v; }) : "";
+    }
+
+    public static List<Kept> List()
+    {
+        var l = new List<Kept>();
+        string dir = Path.Combine(Path.GetDirectoryName(Prefs.FilePath), @"protect\quarantine");
+        try
+        {
+            if (!Directory.Exists(dir)) { return l; }
+            foreach (string f in Directory.GetFiles(dir, "*.json"))
+            {
+                string id = Path.GetFileNameWithoutExtension(f);
+                if (!Regex.IsMatch(id, @"^\d{14}-[0-9a-f]{8}$") || !File.Exists(Path.Combine(dir, id + ".quarantined"))) { continue; }
+                string j = File.ReadAllText(f);
+                l.Add(new Kept { Id = id, Name = Field(j, "name"), From = Field(j, "from"), Reason = Field(j, "reason"), When = Field(j, "when") });
+            }
+        }
+        catch (Exception ex) { Log.Write("quarantine: " + ex.Message); }
+        return l.OrderByDescending(x => x.When).ToList();
+    }
+}
+
 static class Program
 {
     static MenuBar bar;
     static string settingsPage;
     static string controlView = "main";
     static bool noticesTest;
+    static string protectTest;
+    static string napTest;
+    static int dockTo;
+    static string plug, lockTest, lockLive;
     // -hidden (with -preview): nothing on the screen and no focus taken; for pictures of JanOS Settings while someone uses the PC
     public static bool Hidden, MotionTest, ButtonsTest, KeysTest;   // KeysTest (-keys): a preview that listens to the Windows key too
     static string appsText, filesPlace, lookAt;
@@ -15443,6 +16925,11 @@ static class Program
             else if (args[i] == "-shot" && i + 1 < args.Length) { shot = args[++i]; }
             else if (args[i] == "-menu") { menu = true; }
             else if (args[i] == "-notices") { noticesTest = true; }
+            else if (args[i] == "-nap" && i + 1 < args.Length) { napTest = args[++i]; }
+            else if (args[i] == "-protect" && i + 1 < args.Length) { protectTest = args[++i]; }     // a picture of a job's window, or "banner"
+            else if (args[i] == "-screens" && i + 1 < args.Length) { Displays.Pretend(args[++i]); }      // pretended screens
+            else if (args[i] == "-plug" && i + 1 < args.Length) { plug = args[++i]; }        // other pretended screens a moment later
+            else if (args[i] == "-dockto" && i + 1 < args.Length) { int.TryParse(args[++i], out dockTo); }
             else if (args[i] == "-keys") { KeysTest = true; }
             else if (args[i] == "-buttons") { ButtonsTest = true; }
             else if (args[i] == "-desk") { DeskTest = true; }
@@ -15455,6 +16942,10 @@ static class Program
             else if (args[i] == "-hidden") { Hidden = true; }
             else if (args[i] == "-genie") { genie = GenieTest = true; }
             else if (args[i] == "-motion") { MotionTest = true; }
+            else if (args[i] == "-guard" && i + 2 < args.Length) { return Locker.Guard(args[i + 1], args[i + 2], i + 3 < args.Length); }     // while the lock screen is up
+            else if (args[i] == "-lock" && i + 1 < args.Length) { lockTest = args[++i]; }      // a picture of the lock screen; nothing is locked
+            else if (args[i] == "-pin" && i + 1 < args.Length) { LockData.Pretend(args[++i]); Locker.Testing = true; }      // for a picture of the page with a PIN set
+            else if (args[i] == "-locklive" && i + 1 < args.Length) { lockLive = args[++i]; }
             else if (args[i] == "-restore") { ShowTaskbar(true); return 0; }
             else if (args[i] == "-icons" && i + 1 < args.Length) { return DesktopIcons(args[i + 1] == "show"); }
         }
@@ -15514,9 +17005,11 @@ static class Program
             };
             if (bar.IsHandleCreated) { watch(); } else { bar.HandleCreated += (s, e) => watch(); }
             if (!Hidden) { dock.Show(); }
-            else if (DockBar.PictureFile != null) { dock.TestPicture(); }   // hidden: drawn off-screen for its picture only
+            else if (DockBar.PictureFile != null || Displays.Pretending) { dock.TestPicture(); }   // hidden: drawn off-screen for its picture only
             // windows pour into the Dock as they minimize (a preview only with -genie, for tests)
             if (!Hidden && (preview == 0 || genie)) { bar.HandleCreated += (s, e) => Genie.Start(bar, exe => dock.MinimizeTarget(exe)); if (bar.IsHandleCreated) { Genie.Start(bar, exe => dock.MinimizeTarget(exe)); } }
+            if (preview == 0) { bar.HandleCreated += (s, e) => AppNap.Follow(); if (bar.IsHandleCreated) { AppNap.Follow(); } Application.ApplicationExit += (s, e) => AppNap.Stop(); }
+            else if (napTest != null) { AppNap.Test(napTest); Application.ApplicationExit += (s, e) => AppNap.Stop(); }
             // red, yellow and green buttons on every app's windows (a preview only with -buttons, for tests)
             if (!Hidden && (preview == 0 || ButtonsTest)) { bar.HandleCreated += (s, e) => WindowButtons.Start(bar, scale); if (bar.IsHandleCreated) { WindowButtons.Start(bar, scale); } }
             Application.Run(bar);
@@ -15540,6 +17033,9 @@ static class Program
             else if (step == 1 && menu) { bar.OpenLogoMenu(); }
             else if (step == 1 && controls) { bar.OpenControl(controlView); }
             else if (step == 1 && noticesTest) { bar.ToggleNotices(); }
+            if (step == 1 && lockLive != null) { LockData.Pretend(lockLive); Locker.Testing = true; Locker.Start(bar, bar.UiScale); Locker.Now(); }
+            if (step == 1 && dockTo > 0) { dock.MoveTo(Displays.All[dockTo]); }
+            if (step == 2 && plug != null) { Displays.Pretend(plug); bar.ScreensChanged(); }
             if (step == 1 && appsText != null) { AppsGrid.Test(appsText, bar.UiScale); }
             if (step == 1 && overviewTest) { OverviewWindow.Toggle(bar.UiScale); }
             if (step == 1 && filesPlace != null) { FilesWindow.Open(filesPlace, bar.UiScale); }
@@ -15560,7 +17056,15 @@ static class Program
     {
         try
         {
+            if (lockTest == "facesetup") { FaceSheet.Picture(file, bar.UiScale); return; }
+            if (lockTest != null)
+            {
+                using (var lw = new LockWindow(Displays.Main, bar.UiScale, true)) using (var b = new Bitmap(lw.Width, lw.Height)) { lw.Test(lockTest); lw.CreateControl(); lw.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); b.Save(file, ImageFormat.Png); }
+                return;
+            }
             // Settings open: its own drawing (other windows may be in front of it)
+            if (protectTest != null) { if (protectTest == "banner") { Banner.Picture(file, bar.UiScale); } else { ProtectSheet.Picture(file, protectTest, bar.UiScale); } return; }
+            if (Displays.Pretending && settingsPage == null) { Displays.Shot(file, MenuBar.All, dock); return; }
             if (ControlCenter.Picture(file) || NotificationCenter.Picture(file)) { return; }
             if (AppsGrid.Picture(file) || OverviewWindow.Picture(file) || QuickLook.Picture(file) || FilesWindow.Picture(file)) { return; }
             if (bar.SearchBounds.IsEmpty && SettingsWindow.Picture(file)) { return; }
@@ -15711,7 +17215,7 @@ static class Program
             case "calendar": case "notices": bar.ToggleNotices(); break;
             case "search": bar.ToggleSearch(); break;
             case "desktop": ToggleDesktop(); break;
-            case "lock": Native.LockWorkStation(); break;
+            case "lock": Locker.Now(); break;
             case "display": Native.PostMessage(new IntPtr(0xFFFF), 0x112, new IntPtr(0xF170), new IntPtr(2)); break;   // the display goes off until a key or the mouse
             default: Log.Write("no such part: " + name); break;
         }
@@ -15726,6 +17230,16 @@ static class Program
     static string AppDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\app"); } }
     static readonly string stateFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\state.json");
 
+    public static ProcessStartInfo JanOSCommand(string args)
+    {
+        return new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(AppDir, @"src\janos.ps1") + "\" " + args)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            WindowStyle = ProcessWindowStyle.Hidden, StandardOutputEncoding = Encoding.UTF8
+        };
+    }
+
     // a janos command with no window; done gets its exit code and what it wrote (on a pool thread). It is stopped after
     // two minutes, unless wait is -1 (no limit, for a command that waits for Windows, like windows-update).
     public static void RunHidden(string args, Action<int, string> done, int wait = 120000)
@@ -15736,13 +17250,7 @@ static class Program
             string output = "";
             try
             {
-                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(AppDir, @"src\janos.ps1") + "\" " + args)
-                {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                    WindowStyle = ProcessWindowStyle.Hidden, StandardOutputEncoding = Encoding.UTF8
-                };
-                using (var pr = Process.Start(psi))
+                using (var pr = Process.Start(JanOSCommand(args)))
                 {
                     var err = pr.StandardError.ReadToEndAsync();
                     output = pr.StandardOutput.ReadToEnd();
@@ -15814,4 +17322,1446 @@ static class Program
         catch (Exception ex) { Log.Write("show desktop: " + ex.Message); }
         finally { if (shell != null) { Marshal.ReleaseComObject(shell); } }
     }
+}
+
+// ---------------------------------------------------------------- the lock screen
+// JanOS's own lock screen: the clock over the wallpaper on every screen, opened with a PIN, a finger or a face. It is off
+// until someone turns it on (Settings > Lock Screen), and Windows+L stays Windows' own. It is a window of this program,
+// not Windows' protected screen, so whenever something unexpected happens (five wrong tries, another window that comes to
+// the front, JanOS Desktop ending) Windows' own lock takes over. Signing in to Windows opens this one too.
+
+// The PIN and the numbers that describe a face, encrypted by Windows for this account. The PIN itself is not kept, only
+// a slow hash of it; pictures are never kept.
+static class LockData
+{
+    public static string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\lock.dat");
+    static readonly byte[] purpose = Encoding.ASCII.GetBytes("JanOS lock screen 1");
+    const int Rounds = 300000;
+    static byte[] salt = new byte[0], hash = new byte[0];
+    public static int Digits;
+    public static List<float[]> Faces = new List<float[]>();
+    public static float Straight = 0.5f;     // where the nose is between the eyes when looking straight ahead
+    public static int Side = 1;              // 1: the nose goes to larger numbers when the head turns left, -1: a camera that mirrors
+    static bool loaded;
+
+    // a test's own PIN, in memory only
+    public static void Pretend(string pin) { loaded = true; salt = new byte[16]; hash = Hash(pin, salt); Digits = pin.Length; }
+
+    public static bool HasPin { get { Load(); return hash.Length == 32 && Digits > 0; } }
+    public static bool HasFace { get { Load(); return Faces.Count > 0; } }
+
+    public static void Load()
+    {
+        if (loaded) { return; }
+        loaded = true;
+        if (!File.Exists(FilePath)) { return; }
+        try { Read(System.Security.Cryptography.ProtectedData.Unprotect(File.ReadAllBytes(FilePath), purpose, System.Security.Cryptography.DataProtectionScope.CurrentUser)); }
+        catch (Exception ex) { Log.Write("lock screen: its file cannot be read, so Windows' own lock is used: " + ex.Message); Empty(); }
+    }
+
+    static void Empty() { salt = new byte[0]; hash = new byte[0]; Digits = 0; Faces = new List<float[]>(); Straight = 0.5f; Side = 1; }
+
+    static void Read(byte[] b)
+    {
+        using (var r = new BinaryReader(new MemoryStream(b)))
+        {
+            if (r.ReadInt32() != 1) { throw new InvalidDataException("another version"); }
+            Digits = r.ReadInt32();
+            salt = r.ReadBytes(16);
+            hash = r.ReadBytes(32);
+            Straight = r.ReadSingle();
+            Side = r.ReadInt32();
+            var l = new List<float[]>();
+            for (int n = r.ReadInt32(); n > 0; n--) { var f = new float[r.ReadInt32()]; for (int i = 0; i < f.Length; i++) { f[i] = r.ReadSingle(); } l.Add(f); }
+            Faces = l;
+        }
+    }
+
+    static bool Save()
+    {
+        try
+        {
+            var m = new MemoryStream();
+            var w = new BinaryWriter(m);
+            w.Write(1); w.Write(Digits); w.Write(salt); w.Write(hash); w.Write(Straight); w.Write(Side); w.Write(Faces.Count);
+            foreach (var f in Faces) { w.Write(f.Length); foreach (float v in f) { w.Write(v); } }
+            w.Flush();
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+            File.WriteAllBytes(FilePath, System.Security.Cryptography.ProtectedData.Protect(m.ToArray(), purpose, System.Security.Cryptography.DataProtectionScope.CurrentUser));
+            return true;
+        }
+        catch (Exception ex) { Log.Write("lock screen not saved: " + ex.Message); return false; }
+    }
+
+    // PBKDF2 with SHA-256, done by Windows' own crypto: many times faster than .NET's, so it can count more rounds
+    [DllImport("bcrypt.dll", CharSet = CharSet.Unicode)] static extern int BCryptOpenAlgorithmProvider(out IntPtr alg, string name, string by, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptCloseAlgorithmProvider(IntPtr alg, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptDeriveKeyPBKDF2(IntPtr alg, byte[] secret, int secretSize, byte[] salt, int saltSize, ulong rounds, byte[] key, int keySize, int flags);
+    static byte[] Hash(string pin, byte[] with)
+    {
+        IntPtr alg;
+        if (BCryptOpenAlgorithmProvider(out alg, "SHA256", null, 8) != 0) { throw new InvalidOperationException("Windows' crypto did not open"); }
+        try
+        {
+            var secret = Encoding.UTF8.GetBytes(pin);
+            var key = new byte[32];
+            if (BCryptDeriveKeyPBKDF2(alg, secret, secret.Length, with, with.Length, Rounds, key, key.Length, 0) != 0) { throw new InvalidOperationException("Windows' crypto did not work"); }
+            return key;
+        }
+        finally { BCryptCloseAlgorithmProvider(alg, 0); }
+    }
+
+    public static bool SetPin(string pin)
+    {
+        Load();
+        var s = new byte[16];
+        using (var r = new System.Security.Cryptography.RNGCryptoServiceProvider()) { r.GetBytes(s); }
+        salt = s;
+        hash = Hash(pin, s);
+        Digits = pin.Length;
+        return Save();
+    }
+
+    public static bool Check(string pin)
+    {
+        if (!HasPin || pin == null) { return false; }
+        var h = Hash(pin, salt);
+        int d = 0;
+        for (int i = 0; i < 32; i++) { d |= h[i] ^ hash[i]; }     // takes the same time however much is right
+        return d == 0;
+    }
+
+    public static bool SetFaces(List<float[]> faces, float straight, int side) { Load(); Faces = faces; Straight = straight; Side = side; return Save(); }
+    public static void Erase() { Empty(); loaded = true; try { File.Delete(FilePath); } catch (Exception ex) { Log.Write("lock screen: " + ex.Message); } }
+
+    // why a new PIN is not good enough (null: it is)
+    public static string Weak(string pin)
+    {
+        if (pin.Length < 4 || pin.Length > 12 || !pin.All(c => c >= '0' && c <= '9')) { return "A PIN has 4 to 12 digits."; }
+        if (pin.All(c => c == pin[0])) { return "All digits are the same: too easy to guess."; }
+        bool up = true, down = true;
+        for (int i = 1; i < pin.Length; i++) { if (pin[i] != pin[i - 1] + 1) { up = false; } if (pin[i] != pin[i - 1] - 1) { down = false; } }
+        return up || down ? "Digits in a row like 1234 are too easy to guess." : null;
+    }
+}
+
+// The fingerprint reader, asked through Windows' own biometric service. Windows compares the finger and only says whose
+// it is; JanOS never sees a print. The fingers are the ones added in Windows' sign-in options.
+static class Finger
+{
+    [StructLayout(LayoutKind.Sequential)] struct IDENTITY { public int Type; public int Size; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 68)] public byte[] Data; }
+    [DllImport("winbio.dll")] static extern int WinBioEnumBiometricUnits(uint factor, out IntPtr list, out IntPtr count);
+    [DllImport("winbio.dll")] static extern int WinBioFree(IntPtr p);
+    [DllImport("winbio.dll")] static extern int WinBioGetEnrolledFactors(ref IDENTITY who, out uint factors);
+    [DllImport("winbio.dll")] static extern int WinBioOpenSession(uint factor, uint pool, uint flags, IntPtr units, IntPtr count, IntPtr database, out uint session);
+    [DllImport("winbio.dll")] static extern int WinBioCloseSession(uint session);
+    [DllImport("winbio.dll")] static extern int WinBioCancel(uint session);
+    [DllImport("winbio.dll")] static extern int WinBioIdentify(uint session, out int unit, out IDENTITY who, out byte finger, out int reject);
+
+    static IDENTITY Me()
+    {
+        var id = new IDENTITY { Type = 3, Data = new byte[68] };
+        using (var u = System.Security.Principal.WindowsIdentity.GetCurrent()) { id.Size = u.User.BinaryLength; u.User.GetBinaryForm(id.Data, 0); }
+        return id;
+    }
+
+    public static bool Reader()
+    {
+        IntPtr p = IntPtr.Zero, n;
+        try { return WinBioEnumBiometricUnits(8, out p, out n) == 0 && n.ToInt64() > 0; }
+        catch (Exception) { return false; }
+        finally { if (p != IntPtr.Zero) { WinBioFree(p); } }
+    }
+
+    // whether this account has a finger in Windows
+    public static bool Added()
+    {
+        try { var me = Me(); uint f; return WinBioGetEnrolledFactors(ref me, out f) == 0 && (f & 8) != 0; }
+        catch (Exception) { return false; }
+    }
+
+    static uint session;
+    static int run;
+
+    // waits for a finger on its own thread; said(true): this account's, said(false): someone else's or not known
+    public static void Listen(Action<bool> said)
+    {
+        int mine = Interlocked.Increment(ref run);
+        var t = new Thread(() =>
+        {
+            uint s = 0;
+            int odd = 0;
+            try
+            {
+                int hr = WinBioOpenSession(8, 1, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out s);
+                if (hr != 0) { Log.Write("fingerprint reader: 0x" + hr.ToString("X8", CultureInfo.InvariantCulture)); return; }
+                session = s;
+                var me = Me();
+                while (run == mine && odd < 5)
+                {
+                    int unit, reject;
+                    IDENTITY who;
+                    byte finger;
+                    hr = WinBioIdentify(s, out unit, out who, out finger, out reject);
+                    if (run != mine) { return; }
+                    if (hr == 0) { said(who.Type == 3 && who.Size == me.Size && who.Data.Take(me.Size).SequenceEqual(me.Data.Take(me.Size))); odd = 0; }
+                    else if (hr == unchecked((int)0x80098003) || hr == unchecked((int)0x80098005)) { said(false); odd = 0; }     // not known
+                    else if (hr == unchecked((int)0x80098008)) { continue; }                                                   // a bad reading: again
+                    else { odd++; Log.Write("fingerprint reader: 0x" + hr.ToString("X8", CultureInfo.InvariantCulture)); Thread.Sleep(700); }
+                }
+            }
+            catch (Exception ex) { Log.Write("fingerprint reader: " + ex.Message); }
+            finally { if (s != 0) { try { WinBioCloseSession(s); } catch (Exception) { } if (session == s) { session = 0; } } }
+        });
+        t.IsBackground = true;
+        t.Name = "Fingerprint";
+        t.Start();
+    }
+
+    public static void Stop() { Interlocked.Increment(ref run); uint s = session; if (s != 0) { try { WinBioCancel(s); } catch (Exception) { } } }
+}
+
+// While locked every key comes here and goes nowhere else (Windows keeps only Ctrl+Alt+Del and Windows+L for itself).
+static class LockKeys
+{
+    delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct KEY { public uint Vk, Scan, Flags, Time; public UIntPtr Extra; }
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool PostThreadMessage(uint thread, uint msg, IntPtr w, IntPtr l);
+    static readonly HookProc proc = OnKey;
+    static readonly HashSet<uint> held = new HashSet<uint>();
+    static IntPtr hook;
+    static uint thread;
+    static Action<int> pressed;
+
+    public static bool Start(Action<int> key)
+    {
+        pressed = key;
+        held.Clear();
+        var ready = new ManualResetEvent(false);
+        var t = new Thread(() =>
+        {
+            thread = GetCurrentThreadId();
+            hook = SetWindowsHookEx(13, proc, GetModuleHandle(null), 0);
+            ready.Set();
+            if (hook == IntPtr.Zero) { return; }
+            Application.Run();
+            UnhookWindowsHookEx(hook);
+            hook = IntPtr.Zero;
+        });
+        t.IsBackground = true;
+        t.Priority = ThreadPriority.AboveNormal;
+        t.Name = "Lock screen keys";
+        t.Start();
+        ready.WaitOne(3000);
+        return hook != IntPtr.Zero;
+    }
+
+    public static void Stop() { if (hook != IntPtr.Zero) { PostThreadMessage(thread, 0x12, IntPtr.Zero, IntPtr.Zero); } }
+
+    static IntPtr OnKey(int code, IntPtr w, IntPtr l)
+    {
+        if (code != 0) { return CallNextHookEx(hook, code, w, l); }
+        var k = (KEY)Marshal.PtrToStructure(l, typeof(KEY));
+        // volume and media keys, and the key without meaning JanOS sends to come to the front, go on as always
+        if (k.Vk >= 0xAD && k.Vk <= 0xB3 || k.Vk == 0xE8) { return CallNextHookEx(hook, code, w, l); }
+        int message = w.ToInt32();
+        if (message == 0x100 || message == 0x104)
+        {
+            bool again = !held.Add(k.Vk);
+            if (!again || k.Vk == 8) { pressed((int)k.Vk); }
+            return new IntPtr(1);
+        }
+        // a key that was already down when the screen was locked is let go for Windows too
+        return held.Remove(k.Vk) ? new IntPtr(1) : CallNextHookEx(hook, code, w, l);
+    }
+}
+
+static class Locker
+{
+    static readonly List<LockWindow> windows = new List<LockWindow>();
+    static Control ui;
+    static float scale;
+    static Process guard;
+    static EventWaitHandle opened;
+    static Native.WinEventProc frontProc;
+    static IntPtr frontHook;
+    static System.Windows.Forms.Timer second, idle;
+    static int wrong, wrongFingers, lockedAt, lost;
+    static bool handedOver, forget, checking, windowsLocked;
+    static int handedAt, missedFaces;
+    static string typed = "";
+
+    public static bool Locked { get; private set; }
+    public static bool Chosen { get { return Prefs.Get("lock_janos", "0") == "1"; } }
+    public static bool Ready { get { return (Chosen || Testing) && LockData.HasPin; } }
+    public static bool Testing;     // a preview's -locklive: locks with a pretended PIN, and only notes when Windows would lock
+    public static bool UseFinger { get { return Prefs.Get("lock_finger", "1") != "0"; } }
+    public static bool UseFace { get { return Prefs.Get("lock_face", "1") != "0" && LockData.HasFace && FaceModel.Has; } }
+    public static bool TurnHead { get { return Prefs.Get("lock_turn", "1") != "0"; } }
+
+    public static void Start(Control window, float s)
+    {
+        ui = window;
+        scale = s;
+        SystemEvents.SessionSwitch += OnSession;
+        idle = new System.Windows.Forms.Timer();
+        idle.Tick += (o, e) => WhenIdle();
+        Choices();
+    }
+
+    // every Lock button: JanOS's lock screen when it is on, else Windows' own
+    public static void Now()
+    {
+        if (Locked) { return; }
+        if (!Ready || ui == null) { Native.LockWorkStation(); return; }
+        try { Lock(); }
+        catch (Exception ex) { Log.Write("lock screen: " + ex); Native.LockWorkStation(); if (Locked) { HandOver("it did not open"); } }
+    }
+
+    static void Lock()
+    {
+        string name = @"Local\JanOSUnlock-" + Guid.NewGuid().ToString("N");
+        opened = new EventWaitHandle(false, EventResetMode.ManualReset, name);
+        guard = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "-guard " + Process.GetCurrentProcess().Id + " " + name + (Testing ? " test" : "")) { UseShellExecute = false });
+        if (AppsGrid.IsOpen) { AppsGrid.CloseNow(); }
+        if (OverviewWindow.IsOpen) { OverviewWindow.CloseNow(); }
+        Locked = true;
+        handedOver = false;
+        wrong = wrongFingers = lost = missedFaces = 0;
+        typed = "";
+        lockedAt = Environment.TickCount;
+        HotCorner.FullScreen(true);
+        Cover();
+        Main.Front();
+        if (!LockKeys.Start(vk => Ui(() => Key(vk)))) { HandOver("the keyboard could not be held"); return; }
+        var g = guard;
+        g.EnableRaisingEvents = true;
+        g.Exited += (o, e) => Ui(() => { if (Locked && !handedOver && g == guard) { HandOver("its guard ended"); } });
+        if (g.HasExited) { HandOver("its guard ended"); return; }
+        frontProc = (hook, ev, h, obj, child, thread, time) => { if (Locked && !Mine(h)) { Regain(); } };
+        frontHook = Native.SetWinEventHook(3, 3, IntPtr.Zero, frontProc, 0, 0, 0);
+        second = new System.Windows.Forms.Timer { Interval = 1000 };
+        second.Tick += (o, e) => Second();
+        second.Start();
+        SystemEvents.DisplaySettingsChanged += OnDisplay;
+        if (UseFinger && Finger.Added()) { Finger.Listen(ok => Ui(() => Touched(ok))); }
+        Log.Write("locked with JanOS's lock screen");
+    }
+
+    static LockWindow Main { get { return windows.Count > 0 ? windows[0] : null; } }
+    static void Ui(Action a) { try { ui.BeginInvoke(a); } catch (Exception) { } }
+
+    // one window on every screen; the first has the name, PIN and face
+    static void Cover()
+    {
+        var old = windows.ToList();
+        windows.Clear();
+        var here = Displays.Here;
+        foreach (var s in Displays.All.OrderByDescending(r => r == here)) { windows.Add(new LockWindow(s, scale, windows.Count == 0)); }
+        foreach (var w in windows) { w.Show(); w.OnTop(); }
+        foreach (var w in old) { w.Close(); w.Dispose(); }
+    }
+
+    static void OnDisplay(object s, EventArgs e) { if (Locked) { Cover(); Main.Front(); } }
+
+    static bool Mine(IntPtr h)
+    {
+        if (windows.Any(w => w.IsHandleCreated && w.Handle == h)) { return true; }
+        return false;
+    }
+
+    // another window came to the front: this one comes back, and if it cannot, Windows locks
+    static void Regain()
+    {
+        if (handedOver || !Locked || windows.Count == 0 || windows.Any(w => w.IsDisposed)) { return; }      // disposed: JanOS Desktop is ending, and its guard locks Windows
+        lost++;
+        foreach (var w in windows) { w.OnTop(); }
+        Main.Front();
+        if (lost > 6) { HandOver("other windows keep coming to the front"); }
+    }
+
+    static void Second()
+    {
+        if (Locked && handedOver && !windowsLocked && Environment.TickCount - handedAt > 8000) { handedOver = false; lost = 0; Main.Say(""); Main.Front(); }     // Windows did not lock after all
+        if (!Locked || handedOver || windows.Any(w => w.IsDisposed)) { return; }
+        IntPtr h = Native.GetForegroundWindow();
+        // Windows' own secure screens have no window here (zero): they need nothing from us
+        if (h != IntPtr.Zero && !Mine(h)) { Regain(); if (!Mine(Native.GetForegroundWindow()) && ++lost > 3) { HandOver("another window is in front"); } }
+        else if (lost > 0) { lost--; }
+        foreach (var w in windows) { w.OnTop(); w.Tick(); }
+    }
+
+    // Windows' own lock takes over; signing in there opens this one too
+    static void HandOver(string why)
+    {
+        if (handedOver) { return; }
+        Log.Write("lock screen: Windows' own lock takes over: " + why);
+        Rest();
+        handedOver = true;
+        windowsLocked = false;
+        handedAt = Environment.TickCount;
+        if (Testing) { Log.Write("lock test: Windows would lock now"); handedOver = false; Open("test: " + why); return; }
+        if (Native.LockWorkStation()) { Main.Say("Sign in to Windows to go on"); return; }
+        // Windows does not lock on this PC (a rule of its administrator): this one stays, and waits a minute
+        handedOver = false;
+        blockedUntil = Environment.TickCount + 60000;
+        Main.Say("Wait a minute, then try again");
+    }
+    static int blockedUntil;
+    static bool Blocked { get { return blockedUntil != 0 && blockedUntil - Environment.TickCount > 0; } }
+
+    static void OnSession(object s, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock) { Ui(() => { windowsLocked = true; if (Locked) { Rest(); } }); }
+        else if (e.Reason == SessionSwitchReason.SessionUnlock)
+        {
+            Ui(() =>
+            {
+                windowsLocked = false;
+                if (forget) { forget = false; LockData.Erase(); Prefs.Set("lock_janos", "0"); Log.Write("lock screen: PIN and face removed after signing in to Windows"); }
+                if (Locked) { Open("signed in to Windows"); }
+            });
+        }
+    }
+
+    // a forgotten PIN: Windows checks who it is, then the PIN and face are removed
+    public static void Forget() { forget = true; if (!Native.LockWorkStation()) { forget = false; } }
+
+    static void Rest() { FaceUnlock.Stop(); if (Main != null) { Main.Asleep(); } typed = ""; }
+
+    static void Open(string how)
+    {
+        if (!Locked) { return; }
+        Log.Write("lock screen opened: " + how);
+        Locked = false;
+        opened.Set();
+        LockKeys.Stop();
+        Finger.Stop();
+        FaceUnlock.Stop();
+        SystemEvents.DisplaySettingsChanged -= OnDisplay;
+        if (frontHook != IntPtr.Zero) { Native.UnhookWinEvent(frontHook); frontHook = IntPtr.Zero; }
+        if (second != null) { second.Stop(); second.Dispose(); second = null; }
+        HotCorner.FullScreen(false);
+        guard = null;
+        blockedUntil = 0;
+        typed = "";
+        var gone = windows.ToList();
+        windows.Clear();
+        foreach (var w in gone) { w.FadeOut(); }
+        Choices();
+    }
+
+    // ---- keys, clicks, fingers and faces
+    public static void Key(int vk)
+    {
+        if (!Locked || handedOver) { return; }
+        if (vk == 0x1B) { Rest(); Main.Show2(typed); return; }
+        Wake(true);
+        if (vk >= 0x60 && vk <= 0x69) { vk -= 0x30; }
+        if (vk >= 0x30 && vk <= 0x39 && typed.Length < 12) { typed += (char)vk; Main.Show2(typed); if (typed.Length == LockData.Digits) { Try(); } }
+        else if (vk == 8 && typed.Length > 0) { typed = typed.Substring(0, typed.Length - 1); Main.Show2(typed); }
+        else if (vk == 0x0D && typed.Length > 0) { Try(); }
+    }
+
+    public static void Wake(bool face)
+    {
+        if (!Locked || handedOver) { return; }
+        bool first = Main.WakeUp();
+        // the person who just locked is still in front of the camera: the face counts only from the first key or click on
+        if (face && first && UseFace && Environment.TickCount - lockedAt > 1500) { LookForFace(); }
+    }
+
+    public static void LookForFace()
+    {
+        if (!UseFace || Blocked || handedOver || missedFaces >= 5) { return; }
+        Main.Face(1, "Looking for your face\u2026");
+        FaceUnlock.Start(TurnHead, (state, text) => Ui(() =>
+        {
+            if (!Locked || handedOver) { return; }
+            if (state == 3) { Main.Face(3, "Welcome back"); Open("face"); }
+            else { if (state == 0 && ++missedFaces >= 5) { text = "Face unlock is off now. Enter your PIN"; } Main.Face(state, text); }
+        }));
+    }
+
+    static void Try()
+    {
+        if (Blocked) { typed = ""; Main.Wrong("Wait a minute, then try again"); return; }
+        if (checking) { return; }      // digits typed meanwhile are kept, and checked after it
+        string pin = typed;
+        typed = "";
+        checking = true;
+        // the slow hash is counted away from the screen, so nothing stops moving
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            bool ok = false;
+            try { ok = LockData.Check(pin); } catch (Exception ex) { Log.Write("lock screen: " + ex.Message); }
+            Ui(() =>
+            {
+                checking = false;
+                if (!Locked || handedOver) { return; }
+                if (ok) { Main.Face(3, "Welcome back"); Open("PIN"); return; }
+                wrong++;
+                int left = 5 - wrong;
+                Main.Wrong(left > 0 ? "Wrong PIN. " + left + (left == 1 ? " try left" : " tries left") : "Too many tries");
+                if (left <= 0) { wrong = 0; HandOver("five wrong PINs"); }
+                else if (typed.Length > 0) { Main.Show2(typed); if (typed.Length == LockData.Digits) { Try(); } }
+            });
+        });
+    }
+
+    static void Touched(bool ok)
+    {
+        if (!Locked || handedOver) { return; }
+        if (ok) { Main.WakeUp(); Main.Face(3, "Welcome back"); Open("fingerprint"); return; }
+        Main.WakeUp();
+        if (++wrongFingers >= 5) { Finger.Stop(); Main.Wrong("Fingerprint is off now. Enter your PIN"); }
+        else { Main.Wrong("Finger not recognized"); }
+    }
+
+    public static void WindowsSignIn() { HandOver("chosen"); }
+
+    // ---- locking by itself after a while without keys and mouse; the wait is worked out, nothing is checked in between
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUT { public int cbSize; public uint dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUT l);
+    [DllImport("powrprof.dll")] static extern int CallNtPowerInformation(int level, IntPtr input, int inSize, out uint state, int outSize);
+
+    public static void Choices()
+    {
+        if (idle == null) { return; }
+        idle.Stop();
+        if (Ready && !Locked && Minutes > 0) { idle.Interval = 1000 * 60 * Minutes; WhenIdle(); }
+    }
+    public static int Minutes { get { return Prefs.GetInt("lock_idle", 0, 0, 240); } }
+
+    static void WhenIdle()
+    {
+        idle.Stop();
+        if (!Ready || Locked || Minutes == 0) { return; }
+        var l = new LASTINPUT { cbSize = 8 };
+        GetLastInputInfo(ref l);
+        long still = unchecked((uint)Environment.TickCount - l.dwTime), wait = Minutes * 60000L;
+        uint state;
+        bool video = CallNtPowerInformation(16, IntPtr.Zero, 0, out state, 4) == 0 && (state & 2) != 0;     // a video or a call keeps the display on
+        if (still >= wait && !video) { Now(); return; }
+        idle.Interval = (int)Math.Max(1000, still >= wait ? 60000 : wait - still + 200);
+        idle.Start();
+    }
+
+    // the guard: a second copy of this program that only waits. If JanOS Desktop ends while the screen is locked,
+    // Windows locks.
+    public static int Guard(string pid, string name, bool test)
+    {
+        try
+        {
+            using (var ok = EventWaitHandle.OpenExisting(name))
+            using (var p = Process.GetProcessById(int.Parse(pid, CultureInfo.InvariantCulture)))
+            using (var end = new ManualResetEvent(false))
+            {
+                end.SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(p.Handle, false);
+                if (WaitHandle.WaitAny(new WaitHandle[] { ok, end }) == 0) { return 0; }
+                if (ok.WaitOne(0)) { return 0; }
+            }
+        }
+        catch (Exception) { }
+        if (test) { Log.Write("lock test: the guard would lock Windows now"); } else { Native.LockWorkStation(); }
+        return 1;
+    }
+}
+
+// The lock screen's window on one screen.
+class LockWindow : Form
+{
+    readonly Rectangle screen;
+    readonly float scale;
+    readonly bool main;
+    readonly Bitmap clear, soft;
+    readonly Anim awake = new Anim(0), shake = new Anim(0), gone = new Anim(0), ring = new Anim(0);
+    readonly Font clockFont, dateFont, nameFont, textFont, smallFont, keyFont, iconFont;
+    readonly List<KeyValuePair<Rectangle, int>> hot = new List<KeyValuePair<Rectangle, int>>();
+    Rectangle middle;         // what changes while typing and looking
+    string typed = "", said = "", clock = "";
+    int face;                 // 0 not looking, 1 looking, 2 turn the head, 3 known
+    bool keypad, leaving;
+    Point mouse = new Point(-1, -1), lastMouse;
+    int since = Environment.TickCount, used = Environment.TickCount;
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+
+    public LockWindow(Rectangle screen, float scale, bool main)
+    {
+        this.screen = screen;
+        this.scale = scale;
+        this.main = main;
+        Text = "JanOS Lock Screen";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        DoubleBuffered = true;
+        BackColor = Color.Black;
+        Bounds = Program.Hidden ? new Rectangle(-32000, -32000, screen.Width, screen.Height) : screen;
+        clear = Wallpaper.Strip(screen, screen.Height);
+        soft = Wallpaper.Backdrop(screen, Color.FromArgb(70, 0, 0, 0));
+        // a soft shade behind the clock, so it reads well on a light picture too
+        using (var g = Graphics.FromImage(clear)) using (var shade = new LinearGradientBrush(new Rectangle(0, -1, screen.Width, screen.Height * 45 / 100 + 2), Color.FromArgb(96, 0, 0, 0), Color.FromArgb(0, 0, 0, 0), LinearGradientMode.Vertical)) { g.FillRectangle(shade, 0, 0, screen.Width, screen.Height * 45 / 100); }
+        int foot = Math.Max(1, screen.Height * 18 / 100);
+        using (var g = Graphics.FromImage(clear)) using (var shade = new LinearGradientBrush(new Rectangle(0, screen.Height - foot - 1, screen.Width, foot + 2), Color.FromArgb(0, 0, 0, 0), Color.FromArgb(110, 0, 0, 0), LinearGradientMode.Vertical)) { g.FillRectangle(shade, 0, screen.Height - foot, screen.Width, foot); }
+        clockFont = new Font("Segoe UI Semibold", S(118), GraphicsUnit.Pixel);
+        dateFont = new Font("Segoe UI Semibold", S(25), GraphicsUnit.Pixel);
+        nameFont = new Font("Segoe UI Semibold", S(19), GraphicsUnit.Pixel);
+        textFont = new Font("Segoe UI", S(16), GraphicsUnit.Pixel);
+        smallFont = new Font("Segoe UI", S(14.5f), GraphicsUnit.Pixel);
+        keyFont = new Font("Segoe UI", S(25), GraphicsUnit.Pixel);
+        iconFont = new Font(Glyphs.IconFont, S(17), GraphicsUnit.Pixel);
+        clock = ClockText();
+        lastMouse = Cursor.Position;
+        middle = new Rectangle(0, screen.Height * 29 / 100, screen.Width, screen.Height - screen.Height * 29 / 100);
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x8; return cp; } }
+    protected override void Dispose(bool all)
+    {
+        if (all) { foreach (var d in new IDisposable[] { clear, soft, clockFont, dateFont, nameFont, textFont, smallFont, keyFont, iconFont }) { d.Dispose(); } }
+        base.Dispose(all);
+    }
+    protected override void OnFormClosing(FormClosingEventArgs e) { if (Locker.Locked && e.CloseReason == CloseReason.UserClosing && Owned()) { e.Cancel = true; } base.OnFormClosing(e); }
+    bool Owned() { return Native.GetForegroundWindow() == Handle && Visible && !leaving; }
+
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    public void OnTop() { if (IsHandleCreated && !Program.Hidden) { SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); } }
+    public void Front() { if (!Program.Hidden) { Activate(); WinKey.Front(Handle); } }
+
+    static string ClockText()
+    {
+        string t = DateTime.Now.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, CultureInfo.CurrentCulture);
+        // large clocks go without AM and PM
+        foreach (string d in new[] { CultureInfo.CurrentCulture.DateTimeFormat.AMDesignator, CultureInfo.CurrentCulture.DateTimeFormat.PMDesignator }) { if (d.Length > 0) { t = t.Replace(d, ""); } }
+        return t.Trim();
+    }
+
+    public void Tick()
+    {
+        string c = ClockText();
+        if (c != clock) { clock = c; Invalidate(); }
+        // left alone for a while: only the clock again
+        if (main && awake.Target > 0 && Environment.TickCount - used > 25000) { Locker.Key(0x1B); }
+    }
+
+    // ---- what the others tell it
+    public bool WakeUp()
+    {
+        used = Environment.TickCount;
+        if (awake.Target > 0) { return false; }
+        if (awake.Go(1, 260)) { Motion.Run(Step); } else { awake.Set(1); Invalidate(); }
+        return true;
+    }
+
+    public void Asleep()
+    {
+        typed = said = "";
+        face = 0;
+        keypad = false;
+        if (awake.Go(0, 260)) { Motion.Run(Step); } else { awake.Set(0); Invalidate(); }
+    }
+
+    public void Show2(string t) { typed = t; if (t.Length > 0 && face == 0) { said = ""; } used = Environment.TickCount; Invalidate(middle); }
+    public void Say(string t) { said = t; Invalidate(middle); }
+
+    public void Face(int state, string text)
+    {
+        face = state;
+        if (text != null) { said = text; }
+        used = Environment.TickCount;
+        if (state == 1 || state == 2) { if (!ring.Moving) { ring.Set(0); ring.Go(1, 1300); } Motion.Run(Step); }
+        Invalidate(middle);
+    }
+
+    public void Wrong(string text)
+    {
+        typed = "";
+        said = text;
+        face = 0;
+        shake.Set(1);
+        if (shake.Go(0, 420)) { Motion.Run(Step); }
+        Invalidate(middle);
+    }
+
+    // open: the picture fades away over the desktop
+    public void FadeOut()
+    {
+        leaving = true;
+        if (Motion.Reduced) { Close(); Dispose(); return; }
+        gone.Go(1, 420);
+        Motion.Run(() =>
+        {
+            if (IsDisposed) { return false; }
+            Opacity = Math.Max(0.01, 1 - gone.Value);
+            if (gone.Moving) { return true; }
+            Close();
+            Dispose();
+            return false;
+        });
+    }
+
+    bool Step()
+    {
+        if (IsDisposed || leaving) { return false; }
+        if ((face == 1 || face == 2) && !ring.Moving) { ring.Set(0); ring.Go(1, 1300); }
+        if (awake.Moving) { Invalidate(); } else { Invalidate(middle); }
+        bool more = awake.Moving || shake.Moving || face == 1 || face == 2;
+        if (!more) { Invalidate(); }
+        return more;
+    }
+
+    // ---- the pointer
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        mouse = e.Location;
+        var c = Cursor.Position;
+        bool far = Math.Abs(c.X - lastMouse.X) + Math.Abs(c.Y - lastMouse.Y) > S(24);
+        if (far && Environment.TickCount - since > 2500) { lastMouse = c; Locker.Wake(true); }
+        used = Environment.TickCount;
+        Cursor = hot.Any(h => h.Key.Contains(mouse)) ? Cursors.Hand : Cursors.Default;
+        if (main && awake.Value > 0) { Invalidate(middle); }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (leaving) { return; }
+        int what = awake.Value > 0.5 ? hot.Where(h => h.Key.Contains(e.Location)).Select(h => h.Value).DefaultIfEmpty(-1).First() : -1;
+        if (what < 0) { Locker.Wake(true); }
+        else if (what < 10) { Locker.Key(0x30 + what); }
+        else if (what == 10) { Locker.Key(8); }
+        else if (what == 11) { keypad = !keypad; Invalidate(middle); }
+        else if (what == 12) { Locker.LookForFace(); }
+        else if (what == 13) { Locker.WindowsSignIn(); }
+        else if (what == 14) { Application.SetSuspendState(PowerState.Suspend, false, false); }
+        else if (what == 15) { Locker.Key(0x0D); }
+    }
+
+    // for pictures of a hidden preview
+    public void Test(string what)
+    {
+        if (what == "idle") { return; }
+        awake.Set(1);
+        typed = what == "awake" ? "123" : "";
+        if (what == "keypad") { keypad = true; typed = "12"; }
+        if (what == "face") { face = 1; said = "Looking for your face\u2026"; ring.Set(0.4f); }
+        if (what == "turn") { face = 2; said = "Turn your head to the left"; ring.Set(0.4f); }
+        if (what == "wrong") { said = "Wrong PIN. 3 tries left"; }
+        if (what == "done") { face = 3; said = "Welcome back"; }
+    }
+
+    // ---- drawing
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        double v = Motion.Clamp(awake.Value);
+        g.CompositingMode = CompositingMode.SourceCopy;
+        if (v < 1) { g.DrawImage(clear, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel); }
+        g.CompositingMode = CompositingMode.SourceOver;
+        if (v >= 1) { g.DrawImage(soft, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel); }
+        else if (v > 0) { using (var ia = new ImageAttributes()) { ia.SetColorMatrix(new ColorMatrix { Matrix33 = (float)v }); g.DrawImage(soft, e.ClipRectangle, e.ClipRectangle.X, e.ClipRectangle.Y, e.ClipRectangle.Width, e.ClipRectangle.Height, GraphicsUnit.Pixel, ia); } }
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        int w = Width, h = Height;
+        using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+        {
+            Color ink = Color.FromArgb(242, 255, 255, 255);
+            int top = h * 9 / 100;
+            using (var b = new SolidBrush(ink))
+            {
+                g.DrawString(DateTime.Now.ToString("dddd, d MMMM", CultureInfo.CurrentCulture), dateFont, b, new RectangleF(0, top, w, S(36)), mid);
+                g.DrawString(clock, clockFont, b, new RectangleF(0, top + S(26), w, S(150)), mid);
+            }
+            hot.Clear();
+            if (!main) { return; }
+            if (v < 1)
+            {
+                using (var b = new SolidBrush(Color.FromArgb((int)(200 * (1 - v)), 255, 255, 255)))
+                using (var shade = new SolidBrush(Color.FromArgb((int)(90 * (1 - v)), 0, 0, 0)))
+                {
+                    var r = new RectangleF(0, h - S(74), w, S(30));
+                    g.DrawString("Press a key or click to unlock", textFont, shade, new RectangleF(r.X + 1, r.Y + 1, r.Width, r.Height), mid);
+                    g.DrawString("Press a key or click to unlock", textFont, b, r, mid);
+                }
+            }
+            if (v > 0) { DrawMain(g, v, mid); }
+        }
+    }
+
+    void DrawMain(Graphics g, double v, StringFormat mid)
+    {
+        int w = Width, h = Height, a = (int)(255 * v);
+        int rise = (int)((1 - v) * S(26));
+        int x = w / 2, d = S(92);
+        int by = h - S(58), tall = S(94 + 52 + 36 + 46 + 38) + (keypad ? S(56 * 4 + 12 * 4 + 4) : 0);
+        int y = Math.Min(h * 50 / 100, by - S(10) - tall) + rise;
+        var av = new Rectangle(x - d / 2, y, d, d);
+        DrawFace(g, av);
+        // the ring: it runs while looking, and is green when the face, finger or PIN is right
+        var round = Rectangle.Inflate(av, S(7), S(7));
+        if (face == 1 || face == 2)
+        {
+            using (var p = new Pen(Color.FromArgb(a * 60 / 255, 255, 255, 255), S(3))) { g.DrawEllipse(p, round); }
+            using (var p = new Pen(Color.FromArgb(a, face == 2 ? Color.FromArgb(255, 204, 0) : Color.FromArgb(90, 200, 250)), S(3)) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawArc(p, round, (float)(ring.Value * 360) - 90, 90); }
+        }
+        else if (face == 3) { using (var p = new Pen(Color.FromArgb(52, 199, 89), S(4))) { g.DrawEllipse(p, round); } }
+        using (var white = new SolidBrush(Color.FromArgb(a * 240 / 255, 255, 255, 255)))
+        using (var dim = new SolidBrush(Color.FromArgb(a * 190 / 255, 255, 255, 255)))
+        {
+            g.DrawString(ThisPC.FullName(), nameFont, white, new RectangleF(0, av.Bottom + S(14), w, S(28)), mid);
+            // the PIN: a round field with a dot for each digit
+            int off = shake.Value > 0 ? (int)(Math.Sin(shake.Value * Math.PI * 7) * S(12) * shake.Value) : 0;
+            var field = new Rectangle(x - S(112) + off, av.Bottom + S(52), S(224), S(36));
+            using (var p = Theme.Round(field, field.Height / 2f)) using (var b = new SolidBrush(Color.FromArgb(a * 62 / 255, 255, 255, 255))) using (var edge = new Pen(Color.FromArgb(a * 60 / 255, 255, 255, 255))) { g.FillPath(b, p); g.DrawPath(edge, p); }
+            if (typed.Length == 0) { g.DrawString("Enter PIN", textFont, dim, field, mid); }
+            else
+            {
+                int gap = S(14), start = x + off - (typed.Length - 1) * gap / 2;
+                for (int i = 0; i < typed.Length; i++) { g.FillEllipse(white, start + i * gap - S(4), field.Y + field.Height / 2f - S(4), S(8), S(8)); }
+                Button(g, new Rectangle(field.Right - S(33), field.Y + S(3), S(30), S(30)), "\uE72A", 15, a, mid, true);
+            }
+            string line = said.Length > 0 ? said : Hint();
+            g.DrawString(line, smallFont, dim, new RectangleF(0, field.Bottom + S(10), w, S(24)), mid);
+            int below = field.Bottom + S(44);
+            if (keypad) { below = Keys2(g, x, below, a, white, mid); }
+            // the small buttons under it
+            var row = new List<KeyValuePair<string, int>> { new KeyValuePair<string, int>("\uE75F", 11) };
+            if (Locker.UseFace) { row.Add(new KeyValuePair<string, int>("\uE722", 12)); }
+            int bx = x - (row.Count * S(38) + (row.Count - 1) * S(12)) / 2;
+            foreach (var r in row) { Button(g, new Rectangle(bx, below, S(38), S(38)), r.Key, r.Value, a, mid, false); bx += S(50); }
+            // the bottom: Sleep and Windows' own sign-in
+            foreach (var t in new[] { new KeyValuePair<string, int>("Sleep", 14), new KeyValuePair<string, int>("Use Windows sign-in", 13) })
+            {
+                var r = t.Value == 14 ? new Rectangle(x - S(170), by, S(120), S(32)) : new Rectangle(x - S(20), by, S(190), S(32));
+                hot.Add(new KeyValuePair<Rectangle, int>(r, t.Value));
+                g.DrawString(t.Key, smallFont, r.Contains(mouse) ? white : dim, r, mid);
+            }
+        }
+    }
+
+    static string Hint()
+    {
+        if (fingerThere == null) { fingerThere = Finger.Added(); }
+        bool f = Locker.UseFinger && fingerThere.Value;
+        return f && Locker.UseFace ? "Look at the camera, touch the reader or enter your PIN" : f ? "Touch the fingerprint reader or enter your PIN" : Locker.UseFace ? "Look at the camera or enter your PIN" : "Enter your PIN to unlock";
+    }
+    static bool? fingerThere;
+    public static void Forget() { fingerThere = null; }
+
+    void Button(Graphics g, Rectangle r, string glyph, int what, int a, StringFormat mid, bool small)
+    {
+        hot.Add(new KeyValuePair<Rectangle, int>(r, what));
+        using (var b = new SolidBrush(Color.FromArgb(a * (r.Contains(mouse) ? 90 : small ? 0 : 46) / 255, 255, 255, 255))) { g.FillEllipse(b, r); }
+        using (var b = new SolidBrush(Color.FromArgb(a * 235 / 255, 255, 255, 255))) { g.DrawString(glyph, iconFont, b, new RectangleF(r.X, r.Y + S(1), r.Width, r.Height), mid); }
+    }
+
+    int Keys2(Graphics g, int x, int y, int a, Brush white, StringFormat mid)
+    {
+        int d = S(56), gap = S(12), left = x - (d * 3 + gap * 2) / 2;
+        for (int i = 0; i < 12; i++)
+        {
+            if (i == 9) { continue; }
+            int n = i == 10 ? 0 : i == 11 ? 10 : i + 1;
+            var r = new Rectangle(left + i % 3 * (d + gap), y + i / 3 * (d + gap), d, d);
+            hot.Add(new KeyValuePair<Rectangle, int>(r, n));
+            if (n < 10) { using (var b = new SolidBrush(Color.FromArgb(a * (r.Contains(mouse) ? 100 : 52) / 255, 255, 255, 255))) { g.FillEllipse(b, r); } }
+            if (n < 10) { g.DrawString(n.ToString(CultureInfo.InvariantCulture), keyFont, white, r, mid); } else { g.DrawString("\uE750", iconFont, white, r, mid); }
+        }
+        return y + 4 * (d + gap) + S(4);
+    }
+
+    void DrawFace(Graphics g, Rectangle av)
+    {
+        var pic = ThisPC.PictureImage();
+        if (pic != null)
+        {
+            using (var path = new GraphicsPath())
+            {
+                path.AddEllipse(av);
+                var clip = g.Clip;
+                g.SetClip(path, CombineMode.Intersect);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(pic, av);
+                g.Clip = clip;
+            }
+            return;
+        }
+        string name = Environment.UserName;
+        using (var b = new LinearGradientBrush(av, Color.FromArgb(120, 170, 255), Color.FromArgb(40, 100, 220), LinearGradientMode.ForwardDiagonal)) { g.FillEllipse(b, av); }
+        using (var f = new Font("Segoe UI Semibold", av.Height * 0.42f, GraphicsUnit.Pixel))
+        using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(name.Length > 0 ? name.Substring(0, 1).ToUpperInvariant() : "J", f, Brushes.White, av, mid); }
+    }
+}
+
+// ---------------------------------------------------------------- face unlock with a normal camera
+// Two small networks of the OpenCV Zoo find a face (YuNet, MIT license) and turn it into 128 numbers (SFace, Apache 2.0);
+// Windows' own machine learning runs them on this PC. Nothing is sent anywhere and no picture is kept. A normal camera
+// sees no depth as an infrared one does, so by default the head has to be turned to a side chosen at that moment: on a
+// flat photo the nose does not move between the eyes.
+class CameraFrame { public byte[] Bgra = new byte[4]; public int W = 1, H = 1; }
+class FoundFace
+{
+    public float Score;
+    public RectangleF Box;
+    public PointF[] Points;     // the eye at the picture's left, the other eye, the nose, the mouth's corners
+
+    // Where the nose is, counted in steps along the eyes (x) and from the eyes down to the mouth (y). Turning, tilting or
+    // squeezing a flat picture moves all five points together and leaves these two as they were; on a real head the nose
+    // stands out, so it moves when the head turns.
+    PointF Nose()
+    {
+        float ex = Points[1].X - Points[0].X, ey = Points[1].Y - Points[0].Y;
+        float mx = (Points[3].X + Points[4].X - Points[0].X - Points[1].X) / 2, my = (Points[3].Y + Points[4].Y - Points[0].Y - Points[1].Y) / 2;
+        float nx = Points[2].X - Points[0].X, ny = Points[2].Y - Points[0].Y, d = ex * my - ey * mx;
+        if (Math.Abs(d) < 0.001f) { return new PointF(0.5f, 0.5f); }
+        return new PointF((nx * my - ny * mx) / d, (ex * ny - ey * nx) / d);
+    }
+    public float Turn { get { return Nose().X; } }     // 0.5 straight ahead, more or less when the head turns
+    public float Nod { get { return Nose().Y; } }      // less when it looks up, more when it looks down
+}
+
+static class FaceModel
+{
+    class Part { public string File, Url, Sha; public long Size; }
+    const string Zoo = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/";
+    static readonly Part[] parts = {
+        new Part { File = "face_detection_yunet_2023mar.onnx", Url = Zoo + "face_detection_yunet/face_detection_yunet_2023mar.onnx", Size = 232589, Sha = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4" },
+        new Part { File = "face_recognition_sface_2021dec.onnx", Url = Zoo + "face_recognition_sface/face_recognition_sface_2021dec.onnx", Size = 38696353, Sha = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79" } };
+    public static string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\models");
+    public const string SizeText = "39 MB";
+
+    static string At(Part p) { return Path.Combine(Folder, p.File); }
+    static bool There(Part p) { var f = new FileInfo(At(p)); return f.Exists && f.Length == p.Size; }
+    public static bool Has { get { return FaceEngine.Built && parts.All(There); } }
+
+    static bool Right(string file, Part p)
+    {
+        using (var s = File.OpenRead(file)) using (var h = System.Security.Cryptography.SHA256.Create()) { return BitConverter.ToString(h.ComputeHash(s)).Replace("-", "").Equals(p.Sha, StringComparison.OrdinalIgnoreCase); }
+    }
+    // the file's path, once it is sure to be the right one
+    public static string Checked(int i) { if (!Right(At(parts[i]), parts[i])) { throw new InvalidDataException(parts[i].File + " is not the file JanOS knows"); } return At(parts[i]); }
+
+    // null when both files are there, else what went wrong
+    public static string Download(Action<int> percent)
+    {
+        try
+        {
+            System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;     // TLS 1.2
+            Directory.CreateDirectory(Folder);
+            long all = parts.Sum(p => p.Size), done = 0;
+            foreach (var p in parts)
+            {
+                if (There(p) && Right(At(p), p)) { done += p.Size; continue; }
+                string part = At(p) + ".part";
+                var q = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(p.Url);
+                q.UserAgent = "JanOS";
+                q.Timeout = q.ReadWriteTimeout = 30000;
+                using (var a = q.GetResponse()) using (var from = a.GetResponseStream()) using (var to = File.Create(part))
+                {
+                    var b = new byte[81920];
+                    int n;
+                    long got = 0;
+                    while ((n = from.Read(b, 0, b.Length)) > 0) { got += n; if (got > p.Size) { break; } to.Write(b, 0, n); percent((int)((done + got) * 100 / all)); }
+                }
+                if (!Right(part, p)) { File.Delete(part); return "What came is not the file JanOS knows, so it was not kept."; }
+                File.Delete(At(p));
+                File.Move(part, At(p));
+                done += p.Size;
+            }
+            return null;
+        }
+        catch (Exception ex) { Log.Write("face files: " + ex.Message); return "The files could not be downloaded: " + ex.Message; }
+    }
+
+    public static void Remove() { foreach (var p in parts) { try { File.Delete(At(p)); } catch (Exception ex) { Log.Write("face files: " + ex.Message); } } }
+
+    // ---- the arithmetic (no Windows in it, so the tests can check it)
+    public static float Alike(float[] a, float[] b)
+    {
+        if (a.Length != b.Length) { return 0; }
+        double ab = 0, aa = 0, bb = 0;
+        for (int i = 0; i < a.Length; i++) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; }
+        return aa <= 0 || bb <= 0 ? 0 : (float)(ab / Math.Sqrt(aa * bb));
+    }
+    public static float Alike(float[] a, List<float[]> known) { float best = 0; foreach (var k in known) { best = Math.Max(best, Alike(a, k)); } return best; }
+
+    // the picture fitted into a square of the network's size: blue, green, red, one after the other
+    public static float[] Square(CameraFrame f, int size, out float scale)
+    {
+        scale = Math.Min(size / (float)f.W, size / (float)f.H);
+        var t = new float[3 * size * size];
+        int w = Math.Min(size, (int)(f.W * scale)), h = Math.Min(size, (int)(f.H * scale)), plane = size * size;
+        for (int y = 0; y < h; y++)
+        {
+            float fy = Math.Min(f.H - 1.001f, y / scale);
+            int y0 = (int)fy, y1 = Math.Min(f.H - 1, y0 + 1);
+            float ky = fy - y0;
+            for (int x = 0; x < w; x++)
+            {
+                float fx = Math.Min(f.W - 1.001f, x / scale);
+                int x0 = (int)fx, x1 = Math.Min(f.W - 1, x0 + 1);
+                float kx = fx - x0;
+                int a = (y0 * f.W + x0) * 4, b = (y0 * f.W + x1) * 4, c = (y1 * f.W + x0) * 4, d = (y1 * f.W + x1) * 4, to = y * size + x;
+                for (int k = 0; k < 3; k++) { t[k * plane + to] = (f.Bgra[a + k] * (1 - kx) + f.Bgra[b + k] * kx) * (1 - ky) + (f.Bgra[c + k] * (1 - kx) + f.Bgra[d + k] * kx) * ky; }
+            }
+        }
+        return t;
+    }
+
+    // the finder's answers for one grid (8, 16 or 32 pixels a step) as faces in the picture
+    public static void Read(List<FoundFace> to, int size, int step, float[] cls, float[] obj, float[] box, float[] points, float scale, float least)
+    {
+        int cols = size / step;
+        for (int i = 0; i < cols * cols; i++)
+        {
+            float s = (float)Math.Sqrt(Math.Max(0, Math.Min(1, cls[i])) * Math.Max(0, Math.Min(1, obj[i])));
+            if (s < least) { continue; }
+            int c = i % cols, r = i / cols;
+            float cx = (c + box[i * 4]) * step, cy = (r + box[i * 4 + 1]) * step, w = (float)Math.Exp(box[i * 4 + 2]) * step, h = (float)Math.Exp(box[i * 4 + 3]) * step;
+            var f = new FoundFace { Score = s, Box = new RectangleF((cx - w / 2) / scale, (cy - h / 2) / scale, w / scale, h / scale), Points = new PointF[5] };
+            for (int k = 0; k < 5; k++) { f.Points[k] = new PointF((points[i * 10 + k * 2] + c) * step / scale, (points[i * 10 + k * 2 + 1] + r) * step / scale); }
+            to.Add(f);
+        }
+    }
+
+    // the best of those that lie on each other
+    public static List<FoundFace> Best(List<FoundFace> all)
+    {
+        var keep = new List<FoundFace>();
+        foreach (var f in all.OrderByDescending(x => x.Score))
+        {
+            bool same = false;
+            foreach (var k in keep) { var i = RectangleF.Intersect(f.Box, k.Box); float a = i.Width * i.Height; if (a / (f.Box.Width * f.Box.Height + k.Box.Width * k.Box.Height - a) > 0.3f) { same = true; break; } }
+            if (!same) { keep.Add(f); }
+        }
+        return keep;
+    }
+
+    // where the eyes, nose and mouth belong in the 112 x 112 picture the describing network was taught with
+    static readonly PointF[] Usual = { new PointF(38.2946f, 51.6963f), new PointF(73.5318f, 51.5014f), new PointF(56.0252f, 71.7366f), new PointF(41.5493f, 92.3655f), new PointF(70.7299f, 92.2041f) };
+
+    // turned, scaled and moved so that they are there: red, green, blue
+    public static float[] Aligned(CameraFrame f, PointF[] p)
+    {
+        float mx = p.Average(q => q.X), my = p.Average(q => q.Y), ux = Usual.Average(q => q.X), uy = Usual.Average(q => q.Y);
+        double a = 0, b = 0, n = 0;
+        for (int i = 0; i < 5; i++) { double x = Usual[i].X - ux, y = Usual[i].Y - uy, X = p[i].X - mx, Y = p[i].Y - my; a += x * X + y * Y; b += x * Y - y * X; n += x * x + y * y; }
+        a /= n; b /= n;
+        const int size = 112;
+        var t = new float[3 * size * size];
+        for (int y = 0; y < size; y++) for (int x = 0; x < size; x++)
+        {
+            double fx = a * (x - ux) - b * (y - uy) + mx, fy = b * (x - ux) + a * (y - uy) + my;
+            if (fx < 0 || fy < 0 || fx >= f.W - 1 || fy >= f.H - 1) { continue; }
+            int x0 = (int)fx, y0 = (int)fy, at = (y0 * f.W + x0) * 4, under = at + f.W * 4;
+            double kx = fx - x0, ky = fy - y0;
+            for (int k = 0; k < 3; k++) { t[k * size * size + y * size + x] = (float)((f.Bgra[at + 2 - k] * (1 - kx) + f.Bgra[at + 6 - k] * kx) * (1 - ky) + (f.Bgra[under + 2 - k] * (1 - kx) + f.Bgra[under + 6 - k] * kx) * ky); }
+        }
+        return t;
+    }
+
+    public static bool Dark(CameraFrame f) { long sum = 0; int n = 0; for (int i = 1; i < f.Bgra.Length; i += 4 * 97) { sum += f.Bgra[i]; n++; } return n > 0 && sum / n < 28; }
+}
+
+#if !NOMEDIA
+class FaceEngine : IDisposable
+{
+    public const bool Built = true;
+    readonly Windows.AI.MachineLearning.LearningModelSession finder, describer;
+    readonly string findIn, describeIn;
+
+    public FaceEngine()
+    {
+        finder = Open(FaceModel.Checked(0), out findIn);
+        describer = Open(FaceModel.Checked(1), out describeIn);
+    }
+
+    static Windows.AI.MachineLearning.LearningModelSession Open(string file, out string input)
+    {
+        var m = Windows.AI.MachineLearning.LearningModel.LoadFromFilePath(file);
+        input = m.InputFeatures[0].Name;
+        return new Windows.AI.MachineLearning.LearningModelSession(m, new Windows.AI.MachineLearning.LearningModelDevice(Windows.AI.MachineLearning.LearningModelDeviceKind.Cpu));
+    }
+
+    static Windows.AI.MachineLearning.LearningModelEvaluationResult Ask(Windows.AI.MachineLearning.LearningModelSession s, string input, int size, float[] data)
+    {
+        var b = new Windows.AI.MachineLearning.LearningModelBinding(s);
+        b.Bind(input, Windows.AI.MachineLearning.TensorFloat.CreateFromArray(new long[] { 1, 3, size, size }, data));
+        return s.Evaluate(b, "");
+    }
+    static float[] Out(Windows.AI.MachineLearning.LearningModelEvaluationResult r, string name) { return ((Windows.AI.MachineLearning.TensorFloat)r.Outputs[name]).GetAsVectorView().ToArray(); }
+
+    // the largest face in the picture (null: none)
+    public FoundFace Find(CameraFrame f)
+    {
+        const int size = 640;
+        float scale;
+        var r = Ask(finder, findIn, size, FaceModel.Square(f, size, out scale));
+        var all = new List<FoundFace>();
+        foreach (int step in new[] { 8, 16, 32 }) { FaceModel.Read(all, size, step, Out(r, "cls_" + step), Out(r, "obj_" + step), Out(r, "bbox_" + step), Out(r, "kps_" + step), scale, 0.7f); }
+        return FaceModel.Best(all).OrderByDescending(x => x.Box.Width * x.Box.Height).FirstOrDefault();
+    }
+
+    public float[] Describe(CameraFrame f, FoundFace face)
+    {
+        var r = Ask(describer, describeIn, 112, FaceModel.Aligned(f, face.Points));
+        return ((Windows.AI.MachineLearning.TensorFloat)r.Outputs.First().Value).GetAsVectorView().ToArray();
+    }
+
+    public void Dispose() { finder.Dispose(); describer.Dispose(); }
+}
+
+// The PC's camera, a picture at a time, straight from memory.
+class FaceCamera : IDisposable
+{
+    Windows.Media.Capture.MediaCapture capture;
+    Windows.Media.Capture.Frames.MediaFrameReader reader;
+    readonly object gate = new object();
+    readonly AutoResetEvent fresh = new AutoResetEvent(false);
+    CameraFrame last;
+
+    static T Wait<T>(Windows.Foundation.IAsyncOperation<T> op)
+    {
+        using (var done = new ManualResetEvent(false)) { op.Completed = (o, s) => done.Set(); if (!done.WaitOne(8000)) { throw new TimeoutException("the camera did not answer"); } return op.GetResults(); }
+    }
+    static void Wait(Windows.Foundation.IAsyncAction op)
+    {
+        using (var done = new ManualResetEvent(false)) { op.Completed = (o, s) => done.Set(); if (!done.WaitOne(8000)) { throw new TimeoutException("the camera did not answer"); } op.GetResults(); }
+    }
+
+    public static bool There()
+    {
+        try { return Wait(Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(Windows.Devices.Enumeration.DeviceClass.VideoCapture)).Count > 0; }
+        catch (Exception ex) { Log.Write("camera: " + ex.Message); return false; }
+    }
+
+    public FaceCamera()
+    {
+        try
+        {
+            capture = new Windows.Media.Capture.MediaCapture();
+            Wait(capture.InitializeAsync(new Windows.Media.Capture.MediaCaptureInitializationSettings {
+                StreamingCaptureMode = Windows.Media.Capture.StreamingCaptureMode.Video, MemoryPreference = Windows.Media.Capture.MediaCaptureMemoryPreference.Cpu }));
+            var source = capture.FrameSources.Values.Where(s => s.Info.SourceKind == Windows.Media.Capture.Frames.MediaFrameSourceKind.Color)
+                .OrderByDescending(s => s.Info.MediaStreamType == Windows.Media.Capture.MediaStreamType.VideoPreview).FirstOrDefault();
+            if (source == null) { throw new InvalidOperationException("it has no color picture"); }
+            reader = Wait(capture.CreateFrameReaderAsync(source, "BGRA8"));
+            reader.FrameArrived += OnFrame;
+            var st = Wait(reader.StartAsync());
+            if (st != Windows.Media.Capture.Frames.MediaFrameReaderStartStatus.Success) { throw new InvalidOperationException("it did not start (" + st + ")"); }
+        }
+        catch (Exception) { Dispose(); throw; }
+    }
+
+    void OnFrame(Windows.Media.Capture.Frames.MediaFrameReader r, Windows.Media.Capture.Frames.MediaFrameArrivedEventArgs e)
+    {
+        try
+        {
+            using (var f = r.TryAcquireLatestFrame())
+            {
+                if (f == null || f.VideoMediaFrame == null || f.VideoMediaFrame.SoftwareBitmap == null) { return; }
+                using (var b = f.VideoMediaFrame.SoftwareBitmap)
+                using (var c = b.BitmapPixelFormat == Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8 ? null : Windows.Graphics.Imaging.SoftwareBitmap.Convert(b, Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8))
+                {
+                    var from = c ?? b;
+                    var n = new CameraFrame { W = from.PixelWidth, H = from.PixelHeight };
+                    n.Bgra = new byte[n.W * n.H * 4];
+                    var buf = new Windows.Storage.Streams.Buffer((uint)n.Bgra.Length);
+                    from.CopyToBuffer(buf);
+                    Windows.Storage.Streams.DataReader.FromBuffer(buf).ReadBytes(n.Bgra);
+                    lock (gate) { last = n; }
+                    fresh.Set();
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("camera picture: " + ex.Message); }
+    }
+
+    // the newest picture not seen yet (null: none came in time)
+    public CameraFrame Next(int ms) { if (!fresh.WaitOne(ms)) { return null; } lock (gate) { return last; } }
+
+    public void Dispose()
+    {
+        try { if (reader != null) { reader.FrameArrived -= OnFrame; Wait(reader.StopAsync()); reader.Dispose(); reader = null; } } catch (Exception ex) { Log.Write("camera: " + ex.Message); }
+        try { if (capture != null) { capture.Dispose(); capture = null; } } catch (Exception) { }
+    }
+}
+#else
+class FaceEngine : IDisposable
+{
+    public static readonly bool Built = false;
+    public FoundFace Find(CameraFrame f) { return null; }
+    public float[] Describe(CameraFrame f, FoundFace face) { return new float[0]; }
+    public void Dispose() { }
+}
+class FaceCamera : IDisposable
+{
+    public static bool There() { return false; }
+    public CameraFrame Next(int ms) { return null; }
+    public void Dispose() { }
+}
+#endif
+
+static class FaceUnlock
+{
+    // how alike two descriptions have to be: the network's makers use 0.36 for "the same person"; a lock asks for more
+    public const float Same = 0.50f, SameTurned = 0.38f, Straight = 0.10f, Turned = 0.16f;     // a flat photo moves the nose by less than 0.08
+    static int run;
+    static readonly Random dice = new Random();
+
+    // The decision, picture by picture, without the camera (the tests feed it numbers).
+    public class Judge
+    {
+        readonly bool turn;
+        readonly float middle;
+        readonly int side;         // 1: the nose goes to larger numbers when the head turns left
+        readonly int want;         // 1 left, -1 right
+        int good, turned, other;
+        public int State = 1;      // 1 looking, 2 waiting for the turn, 3 known, 4 someone else
+        public Judge(bool turn, float middle, int side, int want) { this.turn = turn; this.middle = middle; this.side = side; this.want = want; }
+        public string Ask { get { return want > 0 ? "Turn your head to the left" : "Turn your head to the right"; } }
+
+        public int See(bool face, float alike, float nose)
+        {
+            if (State >= 3) { return State; }
+            if (!face) { good = 0; turned = 0; if (State == 2) { State = 1; } return State; }     // gone: from the start again
+            float moved = (nose - middle) * side * want;
+            if (State == 1)
+            {
+                if (alike >= Same && Math.Abs(nose - middle) < Straight) { other = 0; if (++good >= 2) { State = turn ? 2 : 3; } }
+                else { good = 0; if (alike < 0.30f && ++other >= 12) { State = 4; } }
+            }
+            else
+            {
+                if (alike < 0.25f) { State = 1; good = turned = 0; }                             // another face came in
+                else if (moved >= Turned && alike >= SameTurned) { if (++turned >= 2) { State = 3; } }
+                else { turned = 0; }
+            }
+            return State;
+        }
+    }
+
+    // tell(1 or 2, text) while looking, tell(3) when known, tell(0, why) when not
+    public static void Start(bool turn, Action<int, string> tell)
+    {
+        int mine = Interlocked.Increment(ref run);
+        var t = new Thread(() =>
+        {
+            Action<int, string> say = (s, x) => { if (run == mine) { tell(s, x); } };
+            string end = "Face not recognized. Enter your PIN";
+            try
+            {
+                using (var camera = new FaceCamera())
+                using (var engine = new FaceEngine())
+                {
+                    int want;
+                    lock (dice) { want = dice.Next(2) == 0 ? 1 : -1; }
+                    var judge = new Judge(turn, LockData.Straight, LockData.Side, want);
+                    int began = Environment.TickCount, state = 1;
+                    bool dark = false, seen = false;
+                    while (run == mine && Environment.TickCount - began < (state == 2 ? 18000 : 12000))
+                    {
+                        var f = camera.Next(1500);
+                        if (f == null) { continue; }
+                        dark = FaceModel.Dark(f);
+                        var face = engine.Find(f);
+                        bool near = face != null && face.Box.Width >= f.H * 0.12f;
+                        seen |= near;
+                        int now = judge.See(near, near ? FaceModel.Alike(engine.Describe(f, face), LockData.Faces) : 0, near ? face.Turn : 0);
+                        if (now != state) { state = now; if (state == 1) { say(1, "Looking for your face\u2026"); } else if (state == 2) { say(2, judge.Ask); } }
+                        if (state == 3) { say(3, ""); return; }
+                        if (state == 4) { break; }
+                    }
+                    if (!seen) { end = dark ? "Too dark for the camera. Enter your PIN" : "No face seen. Enter your PIN"; }
+                }
+            }
+            catch (Exception ex) { Log.Write("face unlock: " + ex.Message); end = "The camera cannot be used now. Enter your PIN"; }
+            say(0, end);
+        });
+        t.IsBackground = true;
+        t.Name = "Face unlock";
+        t.Start();
+    }
+
+    public static void Stop() { Interlocked.Increment(ref run); }
+}
+
+// Learning a face: the camera's picture in a round window, and a ring that fills while the head turns to each side.
+class FaceSheet : Form
+{
+    readonly float scale;
+    readonly Font head, font;
+    static readonly string[] Asks = { "Look straight at the camera", "Turn your head slowly to the left", "Now slowly to the right", "Look up a little", "Look down a little" };
+    readonly object gate = new object();
+    readonly Anim part = new Anim(0);
+    Bitmap picture;
+    int step;
+    volatile bool stop;
+    string say = "Starting the camera\u2026", hint = "";
+    bool done, failed;
+    Rectangle button;
+    public static bool Run(IWin32Window owner, float scale) { using (var f = new FaceSheet(scale)) { f.ShowDialog(owner); return f.done; } }
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+
+    FaceSheet(float scale)
+    {
+        this.scale = scale;
+        Text = "Set up face unlock";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.CenterParent;
+        ShowInTaskbar = false;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        ClientSize = new Size(S(440), S(520));
+        head = new Font("Segoe UI Semibold", S(19), GraphicsUnit.Pixel);
+        font = new Font("Segoe UI", S(14), GraphicsUnit.Pixel);
+        Shown += (s, e) => { if (!Program.Hidden) { var t = new Thread(Learn) { IsBackground = true, Name = "Face setup" }; t.Start(); } };
+        FormClosed += (s, e) => { stop = true; };
+    }
+
+    // for pictures: how it looks half way
+    public static void Picture(string file, float scale)
+    {
+        using (var f = new FaceSheet(scale)) using (var b = new Bitmap(f.Width, f.Height))
+        {
+            f.say = Asks[2]; f.step = 2; f.part.Set(2);
+            f.picture = new Bitmap(320, 240);
+            using (var g = Graphics.FromImage(f.picture)) using (var l = new LinearGradientBrush(new Rectangle(0, 0, 320, 240), Color.SlateGray, Color.DarkSlateBlue, 60f)) { g.FillRectangle(l, 0, 0, 320, 240); }
+            f.CreateControl();
+            f.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+            b.Save(file, ImageFormat.Png);
+        }
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; return cp; } }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); int round = 2; Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); }
+    protected override bool ProcessCmdKey(ref Message msg, Keys k) { if (k == Keys.Escape || (k == Keys.Enter && (done || failed))) { Close(); return true; } return base.ProcessCmdKey(ref msg, k); }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); if (button.Contains(e.Location)) { Close(); } }
+
+    void Redraw() { try { BeginInvoke(new Action(() => { part.Go(step, 300); Invalidate(); })); } catch (Exception) { } }
+
+    void Learn()
+    {
+        try
+        {
+            using (var camera = new FaceCamera())
+            using (var engine = new FaceEngine())
+            {
+                var faces = new List<float[]>();
+                float middle = 0, level = 0;
+                int side = 1, got = 0, began = Environment.TickCount;
+                var first = new List<float[]>();
+                while (!stop && step < 5)
+                {
+                    var f = camera.Next(1500);
+                    if (f == null) { hint = "The camera sends no picture"; Redraw(); continue; }
+                    Show(f);
+                    say = Asks[step];
+                    var face = engine.Find(f);
+                    if (face == null) { hint = FaceModel.Dark(f) ? "It is too dark here" : "No face to be seen"; Redraw(); continue; }
+                    if (face.Box.Width < f.H * 0.22f) { hint = "Come a little closer"; Redraw(); continue; }
+                    hint = "";
+                    float turn = face.Turn, nod = face.Nod;
+                    bool right = false;
+                    if (step == 0) { right = Math.Abs(turn - 0.5f) < 0.12f; }
+                    else if (step == 1) { right = Math.Abs(turn - middle) >= FaceUnlock.Turned + 0.02f; if (right && got == 0) { side = turn > middle ? 1 : -1; } right = right && (turn - middle) * side > 0; }
+                    else if (step == 2) { right = (turn - middle) * side <= -(FaceUnlock.Turned + 0.02f); }
+                    else { right = (step == 3 ? level - nod : nod - level) >= 0.05f && Math.Abs(turn - middle) < 0.12f; }
+                    if (right)
+                    {
+                        var d = engine.Describe(f, face);
+                        if (faces.Count > 0 && FaceModel.Alike(d, first) < 0.30f) { hint = "Only one person, please"; }
+                        else
+                        {
+                            faces.Add(d);
+                            if (step == 0) { first.Add(d); middle += turn; level += nod; }
+                            if (++got >= (step == 0 ? 5 : 3)) { if (step == 0) { middle /= got; level /= got; } step++; got = 0; began = Environment.TickCount; }
+                            else { Thread.Sleep(120); }
+                        }
+                    }
+                    // up and down only make it better: not needed when they do not come
+                    else if (step >= 3 && Environment.TickCount - began > 7000) { step++; got = 0; began = Environment.TickCount; }
+                    Redraw();
+                }
+                if (stop) { return; }
+                done = LockData.SetFaces(faces, middle, side);
+                failed = !done;
+                say = done ? "Your face is set up" : "It could not be saved";
+                hint = done ? "The lock screen knows you now. Your PIN always works too." : "";
+            }
+        }
+        catch (Exception ex) { Log.Write("face setup: " + ex.Message); failed = true; say = "The camera cannot be used"; hint = "Is another app using it, or is camera access off in Windows?"; }
+        Redraw();
+    }
+
+    // like a mirror
+    void Show(CameraFrame f)
+    {
+        var b = new Bitmap(f.W / 2, f.H / 2, PixelFormat.Format32bppRgb);
+        var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+        var row = new int[b.Width];
+        for (int y = 0; y < b.Height; y++)
+        {
+            for (int x = 0; x < b.Width; x++) { int at = (y * 2 * f.W + (b.Width - 1 - x) * 2) * 4; row[x] = f.Bgra[at] | (f.Bgra[at + 1] << 8) | (f.Bgra[at + 2] << 16); }
+            Marshal.Copy(row, 0, new IntPtr(d.Scan0.ToInt64() + y * d.Stride), row.Length);
+        }
+        b.UnlockBits(d);
+        lock (gate) { if (picture != null) { picture.Dispose(); } picture = b; }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        g.Clear(Theme.Dark ? Color.FromArgb(36, 36, 40) : Color.FromArgb(246, 246, 248));
+        Color ink = Theme.Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30), dim = Color.FromArgb(140, 140, 146);
+        int d = S(260), x = (Width - d) / 2, y = S(50);
+        var round = new Rectangle(x, y, d, d);
+        using (var p = new GraphicsPath())
+        {
+            p.AddEllipse(round);
+            var clip = g.Clip;
+            g.SetClip(p);
+            lock (gate)
+            {
+                if (picture == null) { g.Clear(Color.FromArgb(20, 20, 24)); }
+                else { float k = d / (float)picture.Height; float w = picture.Width * k; g.DrawImage(picture, x + (d - w) / 2, y, w, d); }
+            }
+            g.Clip = clip;
+        }
+        // small lines around it, green as far as it has got
+        const int lines = 72;
+        float full = done ? lines : part.Value / 5f * lines;
+        for (int i = 0; i < lines; i++)
+        {
+            double a = i * Math.PI * 2 / lines - Math.PI / 2, r1 = d / 2 + S(10), r2 = d / 2 + (i < full ? S(26) : S(20));
+            float cx = x + d / 2f, cy = y + d / 2f;
+            using (var p = new Pen(i < full ? Color.FromArgb(52, 199, 89) : Color.FromArgb(90, dim), S(3)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            { g.DrawLine(p, cx + (float)(Math.Cos(a) * r1), cy + (float)(Math.Sin(a) * r1), cx + (float)(Math.Cos(a) * r2), cy + (float)(Math.Sin(a) * r2)); }
+        }
+        using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        using (var b = new SolidBrush(ink)) using (var b2 = new SolidBrush(dim))
+        {
+            g.DrawString(say, head, b, new RectangleF(S(20), y + d + S(42), Width - S(40), S(32)), mid);
+            g.DrawString(hint, font, b2, new RectangleF(S(30), y + d + S(76), Width - S(60), S(44)), mid);
+            button = new Rectangle((Width - S(150)) / 2, Height - S(56), S(150), S(36));
+            using (var p = Theme.Round(button, S(9))) using (var f = new SolidBrush(done ? Color.FromArgb(0, 122, 255) : Color.FromArgb(60, dim))) { g.FillPath(f, p); }
+            using (var t = new SolidBrush(done ? Color.White : ink)) { g.DrawString(done ? "Done" : failed ? "Close" : "Cancel", font, t, button, mid); }
+        }
+    }
+
+    protected override void Dispose(bool all) { if (all) { stop = true; head.Dispose(); font.Dispose(); lock (gate) { if (picture != null) { picture.Dispose(); picture = null; } } } base.Dispose(all); }
 }

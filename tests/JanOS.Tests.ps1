@@ -132,7 +132,7 @@ Describe 'JanOS Protect' {
         $rules.Version | Should -BeOfType [version]
         $f = Join-Path $Temp $ProtectTestName
         [IO.File]::WriteAllText($f, $ProtectTestText, (New-Object Text.ASCIIEncoding))
-        Find-ProtectMatch $f $rules | Should -Be 'JanOS.Protect.TestFile'
+        (Get-ProtectVerdict $f $rules).Why | Should -Be 'JanOS.Protect.TestFile'
     }
     It 'refuses a malformed list' {
         { ConvertFrom-ProtectRules '{"version":"1.0","signatures":[{"name":"x","sha256":"nothex"}]}' } | Should -Throw
@@ -141,7 +141,7 @@ Describe 'JanOS Protect' {
     It 'does not read files that cannot run' {
         $f = Join-Path $Temp 'notes.txt'
         [IO.File]::WriteAllText($f, $ProtectTestText, (New-Object Text.ASCIIEncoding))
-        Find-ProtectMatch $f (ConvertFrom-ProtectRules ([IO.File]::ReadAllText((Join-Path $Root 'rules\protect-rules.json')))) | Should -BeNullOrEmpty
+        (Get-ProtectVerdict $f (ConvertFrom-ProtectRules ([IO.File]::ReadAllText((Join-Path $Root 'rules\protect-rules.json'))))).Kind | Should -Be 'skipped'
     }
     It 'warns about disguised programs' {
         Get-SuspiciousReason 'C:\x\invoice.pdf.exe' | Should -Not -BeNullOrEmpty
@@ -200,7 +200,7 @@ Describe 'notices for Notification Center' {
         ($line -split "`t").Count | Should -Be 5
         ($line -split "`t")[1] | Should -Be 'JanOS Protect'
         ($line -split "`t")[3] | Should -Be 'a b  c'
-        ($line -split "`t")[4] | Should -Be 'settings:privacy'
+        ($line -split "`t")[4] | Should -Be 'settings:protect'
         1..61 | ForEach-Object { Add-JanOSNotice 'Windows updates installed' "$_" }
         $all = @(Get-Content -LiteralPath $file)
         $all.Count | Should -BeLessOrEqual 60
@@ -214,6 +214,206 @@ Describe 'privacy report' {
         $t = Get-Date '2026-12-01 10:00'
         ConvertFrom-FileTimeValue $t.ToFileTime() | Should -Be $t
         ConvertFrom-FileTimeValue 0 | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Protect rules' {
+    BeforeAll {
+        # what a rule with this body says about a text
+        function Test-Rule([string]$Body, [string]$Data) { $r = ConvertFrom-YaraRules "rule t { $Body }"; [bool](Test-YaraTree $r[0].Condition $r[0].Strings $Data $Data.Length) }
+    }
+
+    It 'reads texts, bytes, regexes and conditions like YARA' {
+        Test-Rule 'strings: $a = "Evil" condition: $a' 'so evil' | Should -BeFalse
+        Test-Rule 'strings: $a = "Evil" nocase condition: $a' 'so evil' | Should -BeTrue
+        Test-Rule 'strings: $a = "ab" wide condition: $a' "xa`0b`0" | Should -BeTrue
+        Test-Rule 'strings: $a = "cat" fullword condition: $a' 'concatenate' | Should -BeFalse
+        Test-Rule 'strings: $a = { 41 ?? 43 [1-2] ( 45 | 46 ) } condition: $a' 'xAbCddF' | Should -BeTrue
+        Test-Rule 'strings: $a = { 4? 31 } condition: $a at 1' 'xA1' | Should -BeTrue
+        Test-Rule 'strings: $a = /a[0-9]{3}z/i condition: #a > 1' 'A123z a456Z' | Should -BeTrue
+        Test-Rule 'strings: $a = "1" $b = "2" $c = "3" condition: 2 of ($a, $b, $c)' '1..3' | Should -BeTrue
+        Test-Rule 'strings: $a1 = "1" $a2 = "2" condition: all of ($a*) and not filesize > 1KB' '1..3' | Should -BeFalse
+        Test-Rule 'condition: uint16(0) == 0x5A4D and (filesize < 10 or false)' 'MZ..' | Should -BeTrue
+        Test-Rule 'condition: uint32(2) == 1' 'MZ' | Should -BeFalse
+    }
+
+    It 'refuses a list with a rule it does not understand' {
+        { ConvertFrom-YaraRules 'rule a { condition: pe.is_dll() }' } | Should -Throw
+        { ConvertFrom-YaraRules 'rule a { condition: $missing }' } | Should -Throw
+        { ConvertFrom-YaraRules 'rule a { condition: true } nonsense' } | Should -Throw
+        { ConvertFrom-ProtectRules '{"version":"1.0","signatures":[],"yara":["rule a { condition: }"]}' } | Should -Throw
+    }
+
+    It 'looks into archives, also one inside another, and stops at a zip bomb' {
+        Add-Type -AssemblyName System.IO.Compression
+        function New-Zip([hashtable]$Files) {
+            $m = New-Object IO.MemoryStream
+            $z = New-Object IO.Compression.ZipArchive $m, ([IO.Compression.ZipArchiveMode]::Create), $true
+            foreach ($k in $Files.Keys) { $s = $z.CreateEntry($k).Open(); $s.Write($Files[$k], 0, $Files[$k].Length); $s.Dispose() }
+            $z.Dispose()
+            return , $m.ToArray()
+        }
+        $rules = ConvertFrom-ProtectRules ([IO.File]::ReadAllText((Join-Path $Root 'rules\protect-rules.json')))
+        $sample = [Text.Encoding]::ASCII.GetBytes((@('JANOS', 'PROTECT', 'SYNTHETIC', 'SAMPLE', '1') -join '-'))
+        $f = Join-Path $Temp 'archive.zip'
+        [IO.File]::WriteAllBytes($f, (New-Zip @{ 'readme.txt' = $sample; 'ok.cmd' = [byte[]](1, 2, 3) }))
+        (Get-ProtectVerdict $f $rules).Kind | Should -Be 'clean'
+        [IO.File]::WriteAllBytes($f, (New-Zip @{ 'inner.zip' = (New-Zip @{ 'a.cmd' = $sample }) }))
+        (Get-ProtectVerdict $f $rules).Kind | Should -Be 'malware'
+        [IO.File]::WriteAllBytes($f, (New-Zip @{ 'zeros.exe' = (New-Object byte[] 30MB) }))
+        $v = Get-ProtectVerdict $f $rules
+        $v.Kind | Should -Be 'suspicious'
+        $v.Why | Should -Match 'zip bomb'
+        [IO.File]::WriteAllText($f, 'this is not a zip')
+        (Get-ProtectVerdict $f $rules).Kind | Should -Be 'clean'
+    }
+
+    It 'knows who signed a program' {
+        (Get-ProtectTrust (Join-Path $env:SystemRoot 'System32\notepad.exe')).Level | Should -Be 'trusted'
+        $f = Join-Path $Temp 'unsigned.exe'
+        [IO.File]::WriteAllText($f, 'MZ')
+        (Get-ProtectTrust $f).Level | Should -Be 'unsigned'
+        Set-Content -LiteralPath $f -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3"
+        (Get-ProtectTrust $f).FromInternet | Should -BeTrue
+        (Get-ProtectVerdict $f (ConvertFrom-ProtectRules '{"version":"1.0","signatures":[]}')).Trust | Should -Be 'unsigned'
+    }
+}
+
+Describe 'Protect quarantine' {
+    BeforeAll { function Show-JanOSToast { return $true } }
+
+    It 'moves a bad file away, locked, and puts it back the same' {
+        function Show-JanOSToast { return $true }
+        $rules = ConvertFrom-ProtectRules ([IO.File]::ReadAllText((Join-Path $Root 'rules\protect-rules.json')))
+        $f = Join-Path $Temp 'q1.cmd'
+        [IO.File]::WriteAllText($f, $ProtectTestText, (New-Object Text.ASCIIEncoding))
+        $hash = Get-FileSha256 $f
+        Invoke-ProtectFile $f $rules | Should -Be 'blocked'
+        Test-Path -LiteralPath $f | Should -BeFalse
+        $q = @(Get-ProtectQuarantine)
+        $q.Count | Should -Be 1
+        $q[0].sha256 | Should -Be $hash
+        $q[0].from | Should -Be $f
+        $data = Join-Path $ProtectVault "$($q[0].id).quarantined"
+        @((Get-Item -LiteralPath $data).GetAccessControl().Access | Where-Object { $_.AccessControlType -eq 'Deny' }).Count | Should -Be 1
+        Restore-ProtectQuarantine $q[0].id | Should -Be $f
+        Get-FileSha256 $f | Should -Be $hash
+        @((Get-Item -LiteralPath $f).GetAccessControl().Access | Where-Object { $_.AccessControlType -eq 'Deny' }).Count | Should -Be 0
+        @(Get-ProtectQuarantine).Count | Should -Be 0
+        Invoke-ProtectFile $f $rules | Should -Be 'clean' -Because 'a file put back is allowed'
+        Remove-Item -LiteralPath $ProtectAllowFile
+    }
+
+    It 'does not overwrite, does not put back a changed file, and deletes only what is asked' {
+        $f = Join-Path $Temp 'q2.txt'
+        [IO.File]::WriteAllText($f, 'one')
+        $id = Add-ProtectQuarantine $f 'test'
+        [IO.File]::WriteAllText($f, 'another')
+        $to = Restore-ProtectQuarantine $id
+        $to | Should -Be (Join-Path $Temp 'q2 (2).txt')
+        [IO.File]::ReadAllText($f) | Should -Be 'another'
+        $id = Add-ProtectQuarantine $f 'test'
+        [IO.File]::AppendAllText((Join-Path $ProtectVault "$id.quarantined"), 'x')
+        { Restore-ProtectQuarantine $id } | Should -Throw
+        @(Get-ProtectQuarantine).Count | Should -Be 1
+        { Remove-ProtectQuarantine '..\..\state' } | Should -Throw
+        Remove-ProtectQuarantine $id
+        @(Get-ProtectQuarantine).Count | Should -Be 0
+        Remove-Item -LiteralPath $ProtectAllowFile
+    }
+
+    It 'writes everything down, and sees when a line was changed or removed' {
+        Write-ProtectAudit 'test' 'C:\a.exe' '' 'one'
+        Write-ProtectAudit 'test' 'C:\b.exe' '' 'two'
+        Write-ProtectAudit 'test' 'C:\c.exe' '' 'three'
+        $text = [IO.File]::ReadAllText($ProtectAudit)
+        $text | Should -Match '"action":"quarantined"'
+        $text | Should -Match '"action":"deleted"'
+        (Get-Item -LiteralPath $ProtectAudit).IsReadOnly | Should -BeTrue
+        (Test-ProtectAudit).Ok | Should -BeTrue
+        (Get-Item -LiteralPath $ProtectAudit).IsReadOnly = $false
+        [IO.File]::WriteAllText($ProtectAudit, $text.Replace('b.exe', 'x.exe'))
+        (Test-ProtectAudit).Ok | Should -BeFalse
+        [IO.File]::WriteAllLines($ProtectAudit, [string[]]@($text.TrimEnd() -split "`n" | Where-Object { $_ -notmatch 'b\.exe' }))
+        (Test-ProtectAudit).Ok | Should -BeFalse
+        [IO.File]::WriteAllText($ProtectAudit, $text)
+        (Test-ProtectAudit).Ok | Should -BeTrue
+    }
+}
+
+Describe 'Protect updates' {
+    BeforeAll {
+        # keys that live only in memory, for these tests
+        $script:Key = New-Object Security.Cryptography.ECDsaCng 256
+        $script:Key.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+        $script:TestPublic = $script:Key.Key.Export([Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+        function Get-Signed([string]$Json, $With = $script:Key) { "janos-protect-signature-v1`n$([Convert]::ToBase64String($With.SignData((Get-ProtectSignedBytes $Json))))`n" }
+        function Get-TestList([string]$Version) { [IO.File]::ReadAllText((Join-Path $Root 'rules\protect-rules.json')) -replace '"version": "[^"]+"', "`"version`": `"$Version`"" }
+    }
+
+    It 'accepts only a list signed with the right key' {
+        $json = Get-TestList '2030.1.1'
+        $sig = Get-Signed $json
+        Test-ProtectSignature $json $sig $TestPublic | Should -BeTrue
+        Test-ProtectSignature $json.Replace("`r`n", "`n").Replace("`n", "`r`n") $sig $TestPublic | Should -BeTrue -Because 'line ends do not count'
+        Test-ProtectSignature $json.Replace('EICAR', 'OTHER') $sig $TestPublic | Should -BeFalse
+        $other = New-Object Security.Cryptography.ECDsaCng 256
+        $other.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+        Test-ProtectSignature $json (Get-Signed $json $other) $TestPublic | Should -BeFalse
+        Test-ProtectSignature $json '' $TestPublic | Should -BeFalse
+        Test-ProtectSignature $json "janos-protect-signature-v1`nnot base64!" $TestPublic | Should -BeFalse
+        Test-ProtectSignature $json $sig $null | Should -BeFalse
+    }
+
+    It 'updates, refuses an old or a bad one, and rolls back when the swap goes wrong' {
+        function Get-ProtectPublicKey { return , $script:TestPublic }
+        $have = (Get-ProtectRules).Version
+        $one = Get-TestList '2030.1.1'
+        [void](Install-ProtectBundle $one (Get-Signed $one) $have)
+        (Get-ProtectRules).Version | Should -Be ([version]'2030.1.1')
+        { Install-ProtectBundle $one (Get-Signed $one) ([version]'2030.1.1') } | Should -Throw
+        $two = Get-TestList '2030.2.1'
+        { Install-ProtectBundle $two (Get-Signed $one) ([version]'2030.1.1') } | Should -Throw
+        $useless = '{"version":"2030.3.1","signatures":[]}'
+        { Install-ProtectBundle $useless (Get-Signed $useless) ([version]'2030.1.1') } | Should -Throw
+        (Get-ProtectRules).Version | Should -Be ([version]'2030.1.1')
+        # the disk writes something else than what came
+        { Install-ProtectBundle $two (Get-Signed $two) ([version]'2030.1.1') { [IO.File]::AppendAllText($ProtectRulesFile, 'broken') } } | Should -Throw
+        (Read-SignedRules $ProtectRulesFile $TestPublic).Version | Should -Be ([version]'2030.1.1')
+        Test-Path -LiteralPath (Join-Path $ProtectDir 'rules.new.json') | Should -BeFalse
+        [void](Install-ProtectBundle $two (Get-Signed $two) ([version]'2030.1.1'))
+        (Get-ProtectRules).Version | Should -Be ([version]'2030.2.1')
+        # damaged later: the one before it is used
+        [IO.File]::AppendAllText($ProtectRulesFile, 'broken')
+        (Get-ProtectRules).Version | Should -Be ([version]'2030.1.1')
+        [IO.File]::ReadAllText($ProtectAudit) | Should -Match 'update rolled back'
+        Remove-Item -Path (Join-Path $ProtectDir 'rules*.json*')
+    }
+
+    It 'reads a feed, and changes nothing in a dry run' {
+        function Get-ProtectPublicKey { return , $script:TestPublic }
+        $json = Get-TestList '2031.1.1'
+        $served = @{ json = $json; sig = Get-Signed $json }
+        $read = { param($Url) if ($Url.EndsWith('.sig')) { $served.sig } else { $served.json } }
+        $script:DryRunMode = $true
+        try { (Invoke-ProtectRulesUpdate $read).State | Should -Be 'current' } finally { $script:DryRunMode = $false }
+        Test-Path -LiteralPath $ProtectRulesFile | Should -BeFalse
+        (Invoke-ProtectRulesUpdate $read).State | Should -Be 'updated'
+        (Invoke-ProtectRulesUpdate $read).State | Should -Be 'current'
+        (Invoke-ProtectRulesUpdate { throw 'no internet' }).State | Should -Be 'failed'
+        Remove-Item -Path (Join-Path $ProtectDir 'rules*.json*')
+        Set-ProtectFeed 'http://example.com/list.json' | Should -Be 1
+        function Get-ProtectPublicKey { return $null }
+        (Invoke-ProtectRulesUpdate $read).State | Should -Be 'nokey'
+    }
+
+    It 'has a task for every month that Windows can read' {
+        $x = [xml](Get-ProtectMonthlyXml)
+        @($x.Task.Triggers.CalendarTrigger.ScheduleByMonth.Months.ChildNodes).Count | Should -Be 12
+        $x.Task.Triggers.CalendarTrigger.ScheduleByMonth.DaysOfMonth.Day | Should -Be '15'
+        $x.Task.Actions.Exec.Arguments | Should -Match 'protect monthly -Quiet$'
+        $x.Task.Principals.Principal.RunLevel | Should -Be 'LeastPrivilege'
+        $x.OuterXml | Should -Not -Match '\{[A-Z]+\}'
     }
 }
 
@@ -334,6 +534,52 @@ Describe 'native shield' {
     }
 }
 
+Describe 'speed settings' {
+    It 'notes every value from before, and puts exactly those back' {
+        $key = 'HKCU:\Software\JanOS-Tests-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $saved = $OptimizeTweaks
+        try {
+            New-Item -Path $key -Force | Out-Null
+            Set-ItemProperty -Path $key -Name 'Had' -Value 7 -Type DWord
+            $script:OptimizeTweaks = @(
+                @{ Path = $key; Name = 'Had'; Value = 0; Type = 'DWord'; Text = 'a' },
+                @{ Path = "$key\New"; Name = 'HadNot'; Value = '1'; Type = 'String'; Text = 'b' })
+            Enable-Optimize
+            Enable-Optimize        # an update runs it again: the values from before stay the first ones
+            (Get-ItemProperty $key).Had | Should -Be 0
+            (Get-ItemProperty "$key\New").HadNot | Should -Be '1'
+            (Read-State $UserStateFile)['OptimizeStart'] | Should -Match 'GB of memory in use, \d+ processes'
+            Set-Optimize 'off' | Out-Null
+            (Get-ItemProperty $key).Had | Should -Be 7
+            (Get-ItemProperty "$key\New").PSObject.Properties.Name | Should -Not -Contain 'HadNot'
+            $s = Read-State $UserStateFile
+            $s['Optimize'] | Should -BeNullOrEmpty
+            $s['OptimizeOff'] | Should -BeTrue          # the next update of JanOS leaves it off
+        } finally { $script:OptimizeTweaks = $saved; Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'changes only settings of your account, never Defender, updates or services' {
+        foreach ($t in $OptimizeTweaks) {
+            $t.Path | Should -Match '^HKCU:\\'
+            "$($t.Path)$($t.Name)" | Should -Not -Match 'Defender|WindowsUpdate|Services|Policies'
+        }
+    }
+}
+
+Describe 'installer on a clean PC' {
+    It 'gives Windows 10 JanOS Desktop, and Windows 11 the Mac desktop' {
+        foreach ($case in @{ Build = '19045'; Has = 'install JanOS Desktop'; Not = 'install the Mac desktop' }, @{ Build = '22631'; Has = 'install the Mac desktop'; Not = 'install JanOS Desktop' }) {
+            $env:JANOS_TEST_BUILD = $case.Build
+            try { $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'src\install.ps1') -DryRun -Yes -Language en 2>&1 | Out-String } finally { $env:JANOS_TEST_BUILD = $null }
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $plan = $out.Substring($out.IndexOf('JanOS will'))
+            $plan | Should -Match $case.Has
+            $plan | Should -Not -Match $case.Not
+            $plan | Should -Match 'make Windows lighter'
+        }
+    }
+}
+
 Describe 'program builder' {
     It 'keeps -BeforeReplace third, so a stop step given by position still runs before a running program is replaced' {
         $names = @((Get-Command Build-JanOSProgram).ScriptBlock.Ast.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
@@ -413,6 +659,124 @@ Describe 'JanOS Desktop' {
         & $wait { (Test-Path -LiteralPath (Join-Path $to 'b.txt')) -and -not (Test-Path -LiteralPath (Join-Path $from 'b.txt')) } | Should -BeTrue -Because 'moved'
     }
 
+    It 'reads how a job of JanOS Protect is getting on' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $type = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('ProtectJob')
+        $job = [Activator]::CreateInstance($type, @('scan'))
+        $read = { param($Line) $type.GetMethod('Read').Invoke($job, [object[]]@(, [string[]]$Line.Split("`t"))) }
+        $get = { param($Name) $type.GetField($Name).GetValue($job) }
+        & $read "phase`tfiles`tChecking your files"
+        & $get 'Percent' | Should -Be -1
+        & $read "p`t42`tsetup.exe"
+        & $read "n`t946`t0`t1"
+        & $read "item`tbad`tx.exe`tSample`t20260101000000-0a1b2c3d"
+        & $read "nonsense"
+        & $get 'Percent' | Should -Be 42
+        & $get 'Checked' | Should -Be 946
+        & $get 'Odd' | Should -Be 1
+        & $read "done`tbad`tThreats were found`t1 moved"
+        & $get 'Title' | Should -Be 'Threats were found'
+        $type.GetProperty('Items').GetValue($job, $null).Count | Should -Be 1
+    }
+
+    It 'knows which screen is which, also after one is plugged in or out' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        Add-Type -AssemblyName System.Drawing
+        $type = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('Displays')
+        # the main screen, a taller one at its right that begins higher, a small one at its left
+        $type.GetMethod('Pretend').Invoke($null, @('0,0,1536,864;1536,-100,1280,1024;-1200,0,1200,800'))
+        $all = $type.GetProperty('All').GetValue($null, $null)
+        $all.Count | Should -Be 3
+        $at = { param($X, $Y) $type.GetMethod('At').Invoke($null, @([Drawing.Point]::new($X, $Y))) }
+        (& $at 10 10).X | Should -Be 0
+        (& $at 1536 -50).X | Should -Be 1536
+        (& $at -300 850).X | Should -Be -1200 -Because 'the nearest one, for a point on none'
+        $again = $type.GetMethods() | Where-Object { $_.Name -eq 'Again' -and $_.GetParameters().Count -eq 2 }
+        $again.Invoke($null, @($all, [Drawing.Rectangle]::new(1536, 0, 1920, 1080))).X | Should -Be 1536 -Because 'the screen that is there now'
+        $again.Invoke($null, @($all, [Drawing.Rectangle]::new(9000, 0, 800, 600))).X | Should -Be 0 -Because 'a screen that is gone: the main one'
+        # hot corners only where the pointer stops: not where another screen goes on
+        $corner = { param($Screen, $I) $type.GetMethod('Corner').Invoke($null, @($all, $all[$Screen], $I)) }
+        & $corner 0 0 | Should -BeFalse -Because 'the left screen goes on there'
+        & $corner 0 1 | Should -BeFalse
+        & $corner 1 1 | Should -BeTrue
+        & $corner 2 0 | Should -BeTrue
+        & $corner 2 2 | Should -BeTrue
+    }
+
+    It 'keeps a PIN only as a hash, encrypted, and refuses easy ones' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $bytes = [IO.File]::ReadAllBytes($exe)
+        $type = [Reflection.Assembly]::Load($bytes).GetType('LockData')
+        [string]$file = Join-Path $Temp 'lock.dat'
+        $type.GetField('FilePath').SetValue($null, $file)
+        foreach ($bad in '123', '1111', '1234', '9876', '12a4', '1234567890123') { $type.GetMethod('Weak').Invoke($null, @($bad)) | Should -Not -BeNullOrEmpty -Because $bad }
+        $type.GetMethod('Weak').Invoke($null, @('2580')) | Should -BeNullOrEmpty
+        $type.GetMethod('Check').Invoke($null, @('')) | Should -BeFalse -Because 'no PIN yet: nothing opens'
+        $type.GetMethod('SetPin').Invoke($null, @('802514')) | Should -BeTrue
+        [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file)) | Should -Not -Match '802514'
+        # read again by a program that starts new
+        $type = [Reflection.Assembly]::Load($bytes).GetType('LockData')
+        $type.GetField('FilePath').SetValue($null, $file)
+        $type.GetProperty('HasPin').GetValue($null, $null) | Should -BeTrue
+        $type.GetMethod('Check').Invoke($null, @('802514')) | Should -BeTrue
+        $type.GetMethod('Check').Invoke($null, @('802515')) | Should -BeFalse
+        # a file that was tampered with counts as no PIN: Windows' own lock is used then
+        [IO.File]::WriteAllBytes($file, (New-Object byte[] 300))
+        $type = [Reflection.Assembly]::Load($bytes).GetType('LockData')
+        $type.GetField('FilePath').SetValue($null, $file)
+        $type.GetProperty('HasPin').GetValue($null, $null) | Should -BeFalse
+        $type.GetMethod('Check').Invoke($null, @('802514')) | Should -BeFalse
+    }
+
+    It 'opens for the right face only, and not for a photo of it' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        Add-Type -AssemblyName System.Drawing
+        $asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+        $judge = $asm.GetType('FaceUnlock+Judge')
+        $see = { param($J, $Alike, $Nose, $Times = 1) for ($k = 0; $k -lt $Times; $k++) { $r = $judge.GetMethod('See').Invoke($J, @($true, [single]$Alike, [single]$Nose)) }; $r }
+        # without the head turn: two good pictures in a row
+        $j = [Activator]::CreateInstance($judge, @($false, [single]0.5, 1, 1))
+        & $see $j 0.7 0.5 | Should -Be 1
+        & $see $j 0.7 0.5 | Should -Be 3
+        # someone else is never let in
+        $j = [Activator]::CreateInstance($judge, @($false, [single]0.5, 1, 1))
+        & $see $j 0.45 0.5 11 | Should -Be 1
+        & $see $j 0.1 0.5 12 | Should -Be 4
+        & $see $j 0.9 0.5 | Should -Be 4
+        # with it: straight, then to the side asked for; the other side or no turn does not count
+        $j = [Activator]::CreateInstance($judge, @($true, [single]0.5, 1, 1))
+        & $see $j 0.7 0.5 2 | Should -Be 2
+        & $see $j 0.7 0.57 20 | Should -Be 2
+        & $see $j 0.7 0.25 5 | Should -Be 2
+        & $see $j 0.6 0.7 2 | Should -Be 3
+        # someone else for the turn
+        $j = [Activator]::CreateInstance($judge, @($true, [single]0.5, 1, 1))
+        & $see $j 0.7 0.5 2 | Should -Be 2
+        & $see $j 0.1 0.7 5 | Should -Not -Be 3
+
+        # five points of a head, seen by a camera 40 cm away: the nose 2.6 cm out (a head) or flat (a photo of one)
+        $turn = {
+            param([double]$Degrees, [double]$Out)
+            $a = $Degrees * [Math]::PI / 180
+            $points = foreach ($p in @(-3.2, -3.4, 0), @(3.2, -3.4, 0), @(0, 0.2, $Out), @(-2.5, 3.8, 0), @(2.5, 3.8, 0)) {
+                $x = $p[0] * [Math]::Cos($a) + $p[2] * [Math]::Sin($a)
+                $z = 40 - ($p[2] * [Math]::Cos($a) - $p[0] * [Math]::Sin($a))
+                New-Object Drawing.PointF ([single](320 + 600 * $x / $z)), ([single](240 + 600 * $p[1] / $z))
+            }
+            $f = [Activator]::CreateInstance($asm.GetType('FoundFace'))
+            $f.GetType().GetField('Points').SetValue($f, [Drawing.PointF[]]$points)
+            $f.GetType().GetProperty('Turn').GetValue($f, $null)
+        }
+        & $turn 0 2.6 | Should -BeGreaterThan 0.49
+        & $turn 0 2.6 | Should -BeLessThan 0.51
+        [Math]::Abs((& $turn 25 2.6) - 0.5) | Should -BeGreaterThan 0.16
+        foreach ($d in -60, -40, -20, 20, 40, 60) { [Math]::Abs((& $turn $d 0) - 0.5) | Should -BeLessThan 0.08 -Because "a photo turned $d degrees" }
+    }
+
     It 'keeps its settings in desktop.txt' {
         Get-JanOSDesktopSetting 'glass' | Should -BeNullOrEmpty
         Set-JanOSDesktopSetting 'glass' '40'
@@ -489,7 +853,7 @@ Describe 'setup wizard' {
     It 'leaves out only parts the installer knows' {
         $cs = Get-Content -LiteralPath (Join-Path $Root 'setup\JanOSSetup.cs') -Raw
         $names = [regex]::Matches([regex]::Match($cs, 'PartNames = \{([^}]+)\}').Groups[1].Value, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value }
-        @($names).Count | Should -Be 8
+        @($names).Count | Should -Be 9
         $t = $null; $e = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'src\install.ps1'), [ref]$t, [ref]$e)
         $params = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })

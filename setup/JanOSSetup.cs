@@ -95,7 +95,7 @@ class SetupForm : Form
     // The GitHub repository of JanOS (owner/name), as in src\common.ps1. Change it if you publish JanOS under another name.
     const string Repo = "janarmel23-gif/JanOS";
     const int PageLanguage = 0, PageWelcome = 1, PageParts = 2, PageReady = 3, PageWork = 4, PageDone = 5;
-    static readonly string[] PartNames = { "Desktop", "Icons", "SignIn", "BootLogo", "FastStartup", "RestorePoint", "Protect", "UpdateNotice" };
+    static readonly string[] PartNames = { "Desktop", "Icons", "SignIn", "BootLogo", "FastStartup", "RestorePoint", "Optimize", "Protect", "UpdateNotice" };
 
     Language lang = Languages.English;
     int page;
@@ -194,7 +194,7 @@ class SetupForm : Form
         pages[PageWelcome].Controls.AddRange(new Control[] { welcomeText, installedText, modeInstall, modeUninstall });
 
         // 2. parts
-        int[] rows = { 0, 24, 48, 106, 130, 154, 178, 202 };
+        int[] rows = { 0, 24, 48, 106, 130, 154, 178, 202, 226 };
         for (int i = 0; i < PartNames.Length; i++)
         {
             var c = new CheckBox();
@@ -205,15 +205,14 @@ class SetupForm : Form
             parts[PartNames[i]] = c;
             pages[PageParts].Controls.Add(c);
         }
-        // the Mac desktop is made for Windows 11 22H2; the Mac-style sign-in screen needs 24H2 or newer
-        if (build > 0 && build < 22621 && !desktopInstalled) { parts["Desktop"].Checked = false; }
+        // the Mac-style sign-in screen needs Windows 11 24H2 or newer
         if (build > 0 && build < 26100) { parts["SignIn"].Checked = false; parts["SignIn"].Enabled = false; }
         parts["Desktop"].CheckedChanged += delegate { DesktopChanged(); };
         lookLabel.SetBounds(18, 77, 76, 22);
         lookLabel.TextAlign = ContentAlignment.MiddleLeft;
         lookBox.SetBounds(96, 76, 250, 24);
         lookBox.DropDownStyle = ComboBoxStyle.DropDownList;
-        credit.SetBounds(0, 232, 440, 78);
+        credit.SetBounds(0, 254, 440, 58);
         credit.ForeColor = SystemColors.GrayText;
         pages[PageParts].Controls.AddRange(new Control[] { lookLabel, lookBox, credit });
         DesktopChanged();
@@ -276,12 +275,13 @@ class SetupForm : Form
         installedText.Text = T("installed");
         modeInstall.Text = T("mode_install");
         modeUninstall.Text = T("mode_uninstall");
-        parts["Desktop"].Text = T("part_desktop");
+        parts["Desktop"].Text = T(OwnDesktop ? "part_janosdesk" : "part_desktop");
         parts["Icons"].Text = T("part_icons");
         parts["SignIn"].Text = T("part_signin");
         parts["BootLogo"].Text = T("part_bootlogo");
         parts["FastStartup"].Text = T("part_fast");
         parts["RestorePoint"].Text = T("part_restore");
+        parts["Optimize"].Text = T("part_optimize");
         parts["Protect"].Text = T("part_protect");
         parts["UpdateNotice"].Text = T("part_update");
         lookLabel.Text = T("look");
@@ -289,7 +289,7 @@ class SetupForm : Form
         lookBox.Items.Clear();
         lookBox.Items.AddRange(new object[] { T(desktopInstalled ? "look_keep" : "look_auto"), T("look_tahoe"), T("look_fast") });
         lookBox.SelectedIndex = look;
-        credit.Text = T("credit") + (build > 0 && build < 22621 ? "\n" + T("win10") : "");
+        credit.Text = T(OwnDesktop ? "win10" : "credit");
         restart.Text = T("restart");
         openLog.Text = T("log");
         back.Text = T("back");
@@ -297,9 +297,12 @@ class SetupForm : Form
         Go(page);
     }
 
+    // the Mac desktop is made for Windows 11 22H2 and newer: before that, the desktop is JanOS's own
+    bool OwnDesktop { get { return build > 0 && build < 22621 && !desktopInstalled; } }
+
     void DesktopChanged()
     {
-        bool on = parts["Desktop"].Checked;
+        bool on = parts["Desktop"].Checked && !OwnDesktop;       // icons, sign-in and looks belong to the Mac desktop
         parts["Icons"].Enabled = on;
         parts["SignIn"].Enabled = on && !(build > 0 && build < 26100);
         lookLabel.Enabled = lookBox.Enabled = on;
@@ -328,7 +331,7 @@ class SetupForm : Form
         foreach (var n in PartNames)
         {
             if (parts[n].Checked && parts[n].Enabled) { b.Append("• ").Append(parts[n].Text).Append('\n'); }
-            if (n == "SignIn" && parts["Desktop"].Checked) { b.Append("• ").Append(T("look")).Append(' ').Append(lookBox.Text).Append('\n'); }
+            if (n == "SignIn" && parts["Desktop"].Checked && !OwnDesktop) { b.Append("• ").Append(T("look")).Append(' ').Append(lookBox.Text).Append('\n'); }
         }
         return b.ToString();
     }
@@ -370,7 +373,7 @@ class SetupForm : Form
             if (parts[n].Checked && parts[n].Enabled) { include.Add(n); } else { b.Append(" -Skip").Append(n); }
         }
         if (include.Count > 0) { b.Append(" -Include ").Append(string.Join(",", include.ToArray())); }
-        if (!parts["Desktop"].Checked) { }
+        if (!parts["Desktop"].Checked || OwnDesktop) { }
         else if (lookBox.SelectedIndex == 1) { b.Append(" -Look Tahoe"); }
         else if (lookBox.SelectedIndex == 2) { b.Append(" -Look Fast"); }
         else if (desktopInstalled) { b.Append(" -Look Keep"); }

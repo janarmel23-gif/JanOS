@@ -53,7 +53,9 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | Files: sidebar, icons and list, search, sort, rename, copy, move, drag and drop, Trash with Put Back, Quick Look, Applications, Recents | Done (first version). Next: columns, gallery, tabs |
 | Right-click menus like a Mac's, on the desktop and in Files: Open With, Compress, Duplicate, Make Alias, Quick Look, Share, seven tag colors, Quick Actions (Rotate, Markup, Create PDF, Convert Image), Copy To, Move To, Common, Launch With, Screen Capture; Control-click as a choice | Done. Limits: Shift + right click or Show More Options gives Windows' own menu; other apps keep their own menus; tags are JanOS's own list, so a file moved by another app loses them; no Import from iPhone, Trim or Remove Background |
 | Overview: all windows live, side by side (Windows+Tab); hot corners | Done. Limit: Windows' virtual desktop switching has no public API; JanOS uses Win+Ctrl+arrows |
-| Widgets on the desktop, multiple monitors | Next |
+| Several screens: menu bar on each, a Dock that comes to the screen in use, Apps, Overview, Search and windows on that screen, hot corners at the outer corners, full screen on one screen only, plugging in and out, Extend or Mirror | Done, **tested only with pretended screens** (the author's PC has one). Limit: on a screen with another scale Windows enlarges the bars, so they are a little softer |
+| JanOS Lock Screen: PIN, fingerprint, face with a normal camera; locks by itself when inactive; Windows' own lock takes over after five wrong PINs or when anything interferes | Done, off until chosen. Limits: an ordinary window, not Windows' protected screen; a normal camera has no depth, so a head turn is asked for; fingerprint needs a finger added in Windows |
+| Widgets on the desktop | Next |
 
 ### JanOS Settings
 | Page | Status |
@@ -62,7 +64,7 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | Wi-Fi, Bluetooth, Network, Battery, Accessibility, Displays (with Night Shift), Wallpaper, Notifications, Sound, Focus, Privacy & Security, Lock Screen, Users & Accounts, Keyboard, Mouse, About, Storage, Date & Time, Language & Region, Login Items | Done: inside the window, no jump to Windows Settings |
 | Adding a Windows display language, Windows account name and picture, other users | Limit: done in Windows' own screens (JanOS links to them) |
 | Power Mode on a PC that is not on Windows' Balanced plan | Limit: Windows applies it only with that plan; the page says so |
-| Password, PIN and Windows Hello | Limit: kept in Windows' own secure screens (JanOS never handles passwords) |
+| Windows' password, PIN and Windows Hello | Limit: kept in Windows' own secure screens (JanOS never handles them; its lock screen has its own PIN) |
 | Animated: pages slide and fade in (direction follows back/forward), the sidebar highlight glides, switches slide, scrolling glides, loading rows shimmer, dialogs drop in like sheets | Done |
 | Search finds settings inside pages (about 60), opens the page and highlights the setting | Done |
 | Apps (installed apps from Windows' list, Uninstall runs each app's own uninstaller) | Done |
@@ -76,7 +78,17 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 |---|---|
 | JanOS Protect: event-driven watcher, Defender's scanner on new programs, disguised files (also in ZIPs), harmful scripts and shortcuts, sign-in programs, hosts file, USB drives, check and allow a file, daily scan, page in Settings | Built and tested, **not yet running on the author's PC**: Defender's rule "Use advanced protection against ransomware" blocked the new native shield there on 2026-12-23, so the previous shield runs. USB drives not tested. Limit: Microsoft Defender does the real detecting; JanOS's own list has only the test file |
 | Shield dashboard in Settings (Defender, firewall, last scan, history) | Next |
-| Quarantine view | Next. Defender's quarantine is handled through Defender only |
+| Quarantine (list, put back, delete), audit log, archives, YARA-like rules | Done. Defender's own quarantine is handled through Defender only |
+| Animated windows for scan, update, test, status and Defender's quick scan; no command window | Done |
+| Signed signature updates with rollback; monthly security update task | Done and tested with a test key. Next: make JanOS's own key and publish the first signed list |
+| Notices as banners at the top right | Done |
+
+### Speed
+| Feature | Status |
+|---|---|
+| Speed settings on every PC at install, with before and now | Done. Limit: it cuts background work, the hardware stays as fast as it is |
+| App Nap for minimized apps | Done |
+| Windows 10: JanOS Desktop at install | Installer path tested as a dry run (build 19045). **Not run on a real Windows 10 PC yet** |
 
 ### Updates and install
 | Feature | Status |
@@ -112,3 +124,6 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | 2026-12-23 | All 32 Settings pages, Control Center, notices, Search, Overview drawn | five faults found and fixed (hidden network adapters, endless loading rows, memory size, highlighted search result, button color under another window) |
 | 2026-12-23 | New JanOS Protect: dry scan of 2250 programs, 3 shield tests | no false alarm, tests pass; its start on this PC was blocked by Defender's ransomware rule |
 | 2026-12-23 | New JanOS Protect again, with its search patterns in plain text | 3 shield tests pass; blocked by the same Defender rule, so the patterns are not the cause; the simple watch took over by itself, then the previous shield was put back |
+| 2026-12-23 | Several screens, drawn with two and three pretended screens: Dock at the bottom and side, a screen taken away, screens rearranged | works; no second screen was there to try it for real |
+| 2026-12-23 | Face files (YuNet, SFace) in Windows' machine learning on two sample photos: small, dark, tilted, turned | same person 0.64-0.96, two people 0.11 (0.50 needed); first photo check could be fooled by a turned photo of a tilted face, fixed: a photo now moves the nose by at most 0.07 (0.16 needed) |
+| 2026-12-23 | JanOS Lock Screen on the real screen with a test PIN: Windows key, wrong PIN, right PIN; program ended while locked | held, opened with the right PIN, and the guard would have locked Windows. Camera: pictures arrive, but it was dark, so no real face was learned yet; fingerprint: no finger was added in Windows to try |
