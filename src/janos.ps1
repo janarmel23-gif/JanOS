@@ -1,6 +1,6 @@
 # The janos command (janos.cmd). After install it works in any new terminal window. "janos help" lists everything.
 param([Parameter(Position = 0)][string]$Command = 'help', [Parameter(Position = 1)][string]$Value = '', [Parameter(Position = 2)][string]$Value2 = '',
-    [Parameter(Position = 3)][string]$Value3 = '', [switch]$Yes, [switch]$Notify, [switch]$Quiet, [switch]$DryRun)
+    [Parameter(Position = 3)][string]$Value3 = '', [switch]$Yes, [switch]$Notify, [switch]$Quiet, [switch]$Progress, [switch]$DryRun)
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'images.ps1')
 . (Join-Path $PSScriptRoot 'features.ps1')
@@ -156,6 +156,9 @@ function Show-Help {
     Write-Host '  janos sound <file.wav>|off|play    a startup sound at sign-in'
     Write-Host '  janos keys mac|off                 Mac shortcuts: Alt+C/V/X/Z/A/S/F/W/T/N/P/R/Q (PowerToys)'
     Write-Host '  janos protect [status]|on|off|scan|update|test   JanOS Protect, the malware shield'
+    Write-Host '  janos protect check|allow <file>                 look at one file now | leave a file you trust alone'
+    Write-Host '  janos protect quarantine [restore|delete <id>]   the files that were moved away | put one back | delete it'
+    Write-Host '  janos protect monthly | schedule on|off          the monthly security update: now | by itself'
     Write-Host '  janos protect folders on|off|allow <app.exe>      private folders (apps you allow only)'
     Write-Host '  janos privacy                      which apps used the camera, microphone, location, screen'
     Write-Host '  janos watch add <url> ["text"]     a notice when a web page changes; also list, remove <n>'
@@ -187,7 +190,7 @@ switch ($Command.ToLower()) {
     'keys' {
         switch ($Value.ToLower()) { 'mac' { $code = Set-MacKeys $true } 'off' { $code = Set-MacKeys $false } default { Write-Host 'Use: janos keys mac   or   janos keys off'; $code = 1 } }
     }
-    'protect' { $code = Invoke-Protect $Value $Value2 $Value3 -Quiet:$Quiet }
+    'protect' { $code = Invoke-Protect $Value $Value2 $Value3 -Quiet:$Quiet -Progress:$Progress }
     'glass' { $code = Set-Glass $Value }
     'icons' { $code = Set-DesktopIconSize $Value }
     'privacy' { $code = Show-PrivacyReport }

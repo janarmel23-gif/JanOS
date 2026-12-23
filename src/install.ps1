@@ -52,23 +52,28 @@ $skip = @{ Desktop = [bool]$SkipDesktop; Optimize = [bool]$SkipOptimize; Protect
 if ($Yes -and $state['Skips']) { foreach ($n in @($state['Skips'])) { if ($skip.ContainsKey([string]$n)) { $skip[[string]$n] = $true } } }
 $included = @($Include -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($n in $included) { foreach ($k in @($skip.Keys)) { if ($k -eq $n) { $skip[$k] = $false } } }
-$plan = [ordered]@{ Optimize = $false; Desktop = $false; InstallDesktop = $false; Protect = $false; UpdateNotice = $false; Sound = $null; Look = 'Keep'; Icons = $false; BootLogo = $false; Spinner = $true; FastStartup = -not $skip.FastStartup; SignIn = $false }
+$plan = [ordered]@{ Optimize = $false; Desktop = $false; InstallDesktop = $false; JanOSDesktop = $false; Protect = $false; UpdateNotice = $false; Sound = $null; Look = 'Keep'; Icons = $false; BootLogo = $false; Spinner = $true; FastStartup = -not $skip.FastStartup; SignIn = $false }
 
 $hasDesktop = Test-MacDesktop
 if (-not $skip.Desktop) {
     # -UpdateDesktop (janos update, when a new official release of the desktop is out): its installer runs again
     if ($hasDesktop) { $plan.Desktop = $true; $plan.InstallDesktop = [bool]$UpdateDesktop; Write-Log (Get-Text 'desktop_have') 'Green' }
+    elseif ((Get-DesktopChoice) -eq 'janos') { $plan.JanOSDesktop = $true }
     else {
-        Write-Host (Get-Text 'desktop_what')
-        Write-Host (Get-Text 'desktop_credit')
-        if ($win.DesktopSupported) { $plan.InstallDesktop = Confirm-Choice (Get-Text 'q_desktop') $true }
-        else {
-            Write-Host (Get-Text 'desktop_old' $win.Name) -ForegroundColor Yellow
-            # -Include Desktop (JanOSSetup.exe with the Mac desktop ticked) answers yes
-            $plan.InstallDesktop = Confirm-Choice (Get-Text 'q_desktop_try') ($included -contains 'Desktop')
+        # the Mac desktop is made for Windows 11; on Windows 10 JanOS's own desktop comes first
+        if (-not $win.DesktopSupported) { $plan.JanOSDesktop = Confirm-Choice (Get-Text 'q_janosdesk') $true }
+        if (-not $plan.JanOSDesktop) {
+            Write-Host (Get-Text 'desktop_what')
+            Write-Host (Get-Text 'desktop_credit')
+            if ($win.DesktopSupported) { $plan.InstallDesktop = Confirm-Choice (Get-Text 'q_desktop') $true }
+            else {
+                Write-Host (Get-Text 'desktop_old' $win.Name) -ForegroundColor Yellow
+                $plan.InstallDesktop = Confirm-Choice (Get-Text 'q_desktop_try') $false
+            }
         }
+        if ($win.DesktopSupported -and -not $plan.InstallDesktop) { $plan.JanOSDesktop = Confirm-Choice (Get-Text 'q_janosdesk') $true }
         $plan.Desktop = $plan.InstallDesktop
-        if (-not $plan.InstallDesktop) { $skip.Desktop = $true }
+        if (-not $plan.InstallDesktop -and -not $plan.JanOSDesktop) { $skip.Desktop = $true }
     }
 }
 if ($plan.Desktop) {
@@ -121,9 +126,9 @@ if (-not $skip.BootLogo) {
 $plan.RestorePoint = -not $skip.RestorePoint
 
 # the extras: malware shield, update notice, startup sound
+# speed settings (janos optimize): on every PC, unless you left them out or turned them off
+$plan.Optimize = -not $skip.Optimize -and -not $state['OptimizeOff']
 if (-not $skip.Protect) {
-    # speed settings (janos optimize): on by default on a low-end PC (4 cores or fewer, or under 8 GB), kept once on
-    $plan.Optimize = -not $skip.Optimize -and ([bool]$state['Optimize'] -or (Get-DefaultLook) -eq 'Fast')
     if ($state['Protect']) { $plan.Protect = $true }
     else {
         Write-Host ''
@@ -146,6 +151,7 @@ Write-Host ''
 Write-Host (Get-Text 'will') -ForegroundColor White
 if ($plan.RestorePoint) { Write-Host ('  - ' + (Get-Text 'will_restore')) }
 if ($plan.InstallDesktop) { Write-Host ('  - ' + (Get-Text 'will_desktop')) }
+if ($plan.JanOSDesktop) { Write-Host ('  - ' + (Get-Text 'will_janosdesk')) }
 if ($plan.Desktop) { Write-Host ('  - ' + (Get-Text 'will_taskbar')) }
 if ($plan.Look -ne 'Keep') { Write-Host ('  - ' + (Get-Text 'will_look' $plan.Look)) }
 if ($plan.Icons) { Write-Host ('  - ' + (Get-Text 'will_icons')) }
@@ -164,7 +170,7 @@ Write-Host ('  - ' + (Get-Text 'will_janos'))
 Write-Host (Get-Text 'admin_once')
 if (-not (Confirm-Choice (Get-Text 'q_start') $true)) { Write-Log (Get-Text 'cancelled'); exit 0 }
 # the steps below, for JanOSSetup.exe's progress bar (2 = the administrator part and the janos command)
-$janosDesk = (Get-DesktopChoice) -eq 'janos'
+$janosDesk = $plan.JanOSDesktop -or (Get-DesktopChoice) -eq 'janos'
 Add-SetupStep (2 + [int]$janosDesk + [int][bool]$plan.InstallDesktop + [int][bool]$plan.Desktop + [int][bool]$plan.Icons + [int][bool]$plan.BootLogo +
     [int][bool]$plan.Optimize + [int][bool]$plan.Protect + [int][bool]$plan.UpdateNotice + [int][bool]$plan.Sound)
 
@@ -302,7 +308,7 @@ Invoke-Step (Get-Text 'step_janos') {
         if ($PackageDir.TrimEnd('\') -ne $AppDir.TrimEnd('\')) {
             New-Item -ItemType Directory -Force (Join-Path $AppDir 'src'), (Join-Path $AppDir 'assets') | Out-Null
             New-Item -ItemType Directory -Force (Join-Path $AppDir 'rules') | Out-Null
-            foreach ($f in 'install.cmd', 'uninstall.cmd', 'janos.cmd', 'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.md', 'rules\protect-rules.json') {
+            foreach ($f in 'install.cmd', 'uninstall.cmd', 'janos.cmd', 'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.md', 'rules\protect-rules.json', 'rules\protect-key.txt') {
                 $from = Join-Path $PackageDir $f
                 if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination (Join-Path $AppDir $f) -Force }
             }
@@ -327,6 +333,7 @@ Invoke-Step (Get-Text 'step_janos') {
 # this JanOS (only if its source changed), and started again
 if ($janosDesk) {
     Invoke-Step 'JanOS Desktop' {
+        if ((Get-DesktopChoice) -ne 'janos') { if (Set-DesktopChoice 'janos') { throw 'JanOS Desktop did not start (janos doctor)' }; $state = Read-State $UserStateFile; return }
         if (-not (Install-JanOSDesktop)) { throw 'JanOS Desktop could not be built' }
         if (-not $script:DryRunMode) {
             Stop-MacDesktop

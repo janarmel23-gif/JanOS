@@ -151,8 +151,31 @@ function Unregister-JanOSTask {
 }
 
 # ---------------------------------------------------------------- notifications
+# JanOS keeps its own notices in notices.txt too, for Notification Center in JanOS Desktop (newest last, at most 40):
+# time (ticks) TAB app TAB title TAB text TAB what a click opens.
+function Add-JanOSNotice {
+    param([string]$Title, [string]$Text)
+    try {
+        $app = 'JanOS'; $open = 'settings:update'
+        if ($Title -match 'Protect') { $app = 'JanOS Protect'; $open = 'settings:protect' }
+        elseif ($Title -match 'Windows update') { $app = 'Windows Update'; $open = 'settings:winupdate' }
+        elseif ($Title -match 'page you watch') { $app = 'Page Watch'; $open = '' }
+        $file = Join-Path $UserDir 'notices.txt'
+        if (-not (Test-Path $UserDir)) { [void](New-Item -ItemType Directory -Path $UserDir -Force) }
+        $clean = { param($s) ([string]$s) -replace "[`t`r`n]", ' ' }
+        $line = "{0}`t{1}`t{2}`t{3}`t{4}" -f (Get-Date).Ticks, $app, (& $clean $Title), (& $clean $Text), $open
+        $lines = @(); if (Test-Path $file) { $lines = @(Get-Content -LiteralPath $file -Encoding UTF8 | Where-Object { $_ }) }
+        $lines = @($lines) + $line
+        if ($lines.Count -gt 60) { $lines = $lines[($lines.Count - 40)..($lines.Count - 1)] }
+        [IO.File]::WriteAllLines($file, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
+    } catch { Write-Verbose "notice not kept: $($_.Exception.Message)" }
+}
+
 function Show-JanOSToast {
     param([string]$Title, [string]$Text)
+    Add-JanOSNotice $Title $Text
+    # JanOS Desktop shows its own banner for a new line in notices.txt (unless banners=0)
+    if ((Test-JanOSDesktopRunning) -and (Get-JanOSDesktopSetting 'banners') -ne '0') { return $true }
     try {
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
         $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
@@ -894,13 +917,13 @@ function Restart-JanOSDesktop {
     return 1
 }
 
-# The Windows parts JanOS Desktop's Now Playing is built against (Windows' media controls, Windows 10 1809 and newer).
+# The Windows parts JanOS Desktop's Now Playing and Share are built against (Windows' media controls and share sheet, Windows 10 1809 and newer).
 function Get-JanOSDesktopReferenceList {
     $csc = Get-CSharpCompiler
     if (-not $csc) { return @() }
     $fw = Split-Path $csc
     $wm = Join-Path $env:WINDIR 'System32\WinMetadata'
-    $refs = @((Join-Path $fw 'System.Runtime.dll'), (Join-Path $fw 'System.Runtime.InteropServices.WindowsRuntime.dll'), (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Devices.winmd'))
+    $refs = @((Join-Path $fw 'System.Runtime.dll'), (Join-Path $fw 'System.Runtime.InteropServices.WindowsRuntime.dll'), (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Devices.winmd'), (Join-Path $wm 'Windows.ApplicationModel.winmd'), (Join-Path $wm 'Windows.Storage.winmd'), (Join-Path $wm 'Windows.Graphics.winmd'), (Join-Path $wm 'Windows.AI.winmd'))
     if (@($refs | Where-Object { -not (Test-Path -LiteralPath $_) }).Count) { return @() }
     return $refs
 }
@@ -1320,6 +1343,17 @@ function New-JanOSReport {
 }
 
 # ---------------------------------------------------------------- uninstall of the extras
+# What the lock screen knows about you (the PIN's hash, the numbers of your face) and the face files go with JanOS.
+function Remove-LockScreenData {
+    $own = @(Get-ChildItem -Path (Join-Path $UserDir 'lock.dat*') -File -Force -ErrorAction SilentlyContinue)
+    $models = Join-Path $UserDir 'models'
+    if (-not $own.Count -and -not (Test-Path -LiteralPath $models)) { return }
+    Invoke-Change 'remove the PIN and face of the JanOS lock screen' {
+        foreach ($f in $own) { Remove-Item -LiteralPath $f.FullName -Force }
+        if (Test-Path -LiteralPath $models) { Get-ChildItem -LiteralPath $models -Filter '*.onnx*' -File | Remove-Item -Force; if (-not (Get-ChildItem -LiteralPath $models -Force)) { Remove-Item -LiteralPath $models } }
+    }
+}
+
 function Remove-JanOSExtras {
     $state = Read-State $UserStateFile
     foreach ($n in $TaskNames.Values) {
@@ -1338,6 +1372,7 @@ function Remove-JanOSExtras {
             }
         }
     }
+    Remove-LockScreenData
     [void](Set-AppearanceMode 'off')
     if ($state['MacKeys']) {
         [void](Set-MacKeys $false)
@@ -1602,15 +1637,30 @@ $OptimizeTweaks = @(
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338389Enabled'; Value = 0; Type = 'DWord'; Text = 'stop Windows tips and suggestions running in the background' },
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SystemPaneSuggestionsEnabled'; Value = 0; Type = 'DWord'; Text = '' },
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SoftLandingEnabled'; Value = 0; Type = 'DWord'; Text = '' },
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-310093Enabled'; Value = 0; Type = 'DWord'; Text = '' },
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338388Enabled'; Value = 0; Type = 'DWord'; Text = '' },
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SilentInstalledAppsEnabled'; Value = 0; Type = 'DWord'; Text = 'stop Windows installing suggested apps by itself' },
+    @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings'; Name = 'IsDynamicSearchBoxEnabled'; Value = 0; Type = 'DWord'; Text = 'no daily pictures and news in the search box' },
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'EnableTransparency'; Value = 0; Type = 'DWord'; Text = 'turn off Windows transparency (less work for the graphics chip)' },
     @{ Path = 'HKCU:\Control Panel\Desktop\WindowMetrics'; Name = 'MinAnimate'; Value = '0'; Type = 'String'; Text = 'open, minimize and maximize windows without the slow animation' },
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarAnimations'; Value = 0; Type = 'DWord'; Text = '' },
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search'; Name = 'BingSearchEnabled'; Value = 0; Type = 'DWord'; Text = 'no web results in Windows search (less work in the background)' }
 )
 
-# janos optimize on, and the installer on a low-end PC: applies $OptimizeTweaks, noting the values from before
+# how busy this PC is, in one line: what "before" and "now" compare
+function Get-PCLoad {
+    $parts = @()
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($os) { $parts += [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0} of {1:0.0} GB of memory in use', ($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB, $os.TotalVisibleMemorySize / 1MB) }
+    $parts += "$(@(Get-Process).Count) processes"
+    return ($parts -join ', ')
+}
+
+# janos optimize on, and the installer: applies $OptimizeTweaks, noting the values from before
 function Enable-Optimize {
     $state = Read-State $UserStateFile
+    if (-not $state['OptimizeStart']) { $state['OptimizeStart'] = "$(Get-PCLoad) ($((Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)))" }
+    $state.Remove('OptimizeOff') | Out-Null
     $before = @{}
     if ($state['OptimizeBefore']) { foreach ($p in $state['OptimizeBefore'].PSObject.Properties) { $before[$p.Name] = $p.Value } }
     foreach ($t in $OptimizeTweaks) {
@@ -1622,7 +1672,8 @@ function Enable-Optimize {
     $state['OptimizeBefore'] = [pscustomobject]$before
     $state['Optimize'] = $true
     Save-State $state $UserStateFile
-    if ($state['Protect']) { [void](Build-ProtectWatcher) }
+    # the small native shield, when this JanOS has a newer one; building it stops the one that runs
+    if ($state['Protect'] -and (Test-ProtectWatchRunning)) { [void](Build-ProtectWatcher); if (-not (Test-ProtectWatchRunning)) { Restart-ProtectShield } }
 }
 
 function Get-ProcessMemoryMB {
@@ -1656,7 +1707,8 @@ function Set-Optimize {
                     if ($null -eq $p.Value) { Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue }
                     elseif ($t) { Set-ItemProperty -Path $path -Name $name -Value $p.Value -Type $t.Type }
                 }
-                foreach ($k in 'OptimizeBefore', 'Optimize') { $state.Remove($k) | Out-Null }
+                foreach ($k in 'OptimizeBefore', 'Optimize', 'OptimizeStart') { $state.Remove($k) | Out-Null }
+                $state['OptimizeOff'] = $true           # an update of JanOS does not turn it on again
                 Save-State $state $UserStateFile
                 Write-Log 'Back as before.' 'Green'
             }
@@ -1675,7 +1727,8 @@ function Set-Optimize {
             $shield = Get-ProcessMemoryMB @('JanOSProtect')
             if ($null -ne $shield) { Write-Row 'JanOS Protect' "$shield MB of memory" $null }
             $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-            if ($os) { Write-Row 'PC memory' ('{0:0.0} of {1:0.0} GB in use' -f (($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB), ($os.TotalVisibleMemorySize / 1MB)) $null }
+            if ($state['OptimizeStart']) { Write-Row 'Before' $state['OptimizeStart'] $null; Write-Row 'Now' (Get-PCLoad) $null }
+            elseif ($os) { Write-Row 'PC memory' ('{0:0.0} of {1:0.0} GB in use' -f (($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB), ($os.TotalVisibleMemorySize / 1MB)) $null }
             Write-Host ''
             return 0
         }

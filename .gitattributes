@@ -5,6 +5,9 @@
 *.md  text eol=lf
 *.yml text eol=lf
 *.json text eol=lf
+*.sig text eol=lf
+*.xml text eol=lf
+rules/protect-key.txt text eol=lf
 *.png binary
 
 # Not part of the release package (git archive)
@@ -14,3 +17,4 @@
 docs           export-ignore
 PSScriptAnalyzerSettings.psd1 export-ignore
 tests          export-ignore
+tools          export-ignore

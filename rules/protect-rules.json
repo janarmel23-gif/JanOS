@@ -1,11 +1,58 @@
 {
-    "version": "2026.12.1",
-    "published": "2026-12-16",
-    "about": "JanOS Protect signatures: SHA-256 of known bad files. A file that matches is moved to the Recycle Bin. Add entries with a source you trust (for example MalwareBazaar), raise version, push to main: every PC with JanOS Protect picks it up within a day.",
+    "version": "2026.12.3",
+    "published": "2026-12-23",
+    "about": "JanOS Protect's list: SHA-256 of known bad files, and YARA rules (severity malware: the file goes to the quarantine; anything else: a warning). Add entries with a source you trust (for example MalwareBazaar), raise version, sign it with tools/protect-sign.ps1, push both files to main: every PC with JanOS Protect picks it up within a day.",
     "signatures": [
         {
             "name": "JanOS.Protect.TestFile",
             "sha256": "7C0DE9C7376420DAE9111E60829D44AF7F82A63B4D6DD362AEDFC3C34277B254"
+        },
+        {
+            "name": "EICAR.Test.File",
+            "sha256": "275A021BBFB6489E54D471899F7DB9D1663FC695EC2FE2A2C4538AABF651FD0F"
         }
+    ],
+    "yara": [
+        "rule JanOS_Synthetic_Sample {",
+        "  meta:",
+        "    description = \"JanOS's own harmless sample for tests\"",
+        "    severity = \"malware\"",
+        "  strings:",
+        "    $a = \"JANOS-PROTECT-SYNTHETIC-SAMPLE-1\" ascii wide",
+        "  condition:",
+        "    filesize < 4KB and $a",
+        "}",
+        "rule Script_Turns_Off_Defender {",
+        "  meta:",
+        "    description = \"a script that switches Microsoft Defender off\"",
+        "    severity = \"warning\"",
+        "  strings:",
+        "    $cmd = /set-mppreference[^\\r\\n]{0,200}-disable(realtime|behavior|ioav|script)\\w{0,20}\\s+(\\$true|1)/ nocase",
+        "  condition:",
+        "    filesize < 1MB and uint16(0) != 0x5A4D and $cmd",
+        "}",
+        "rule Script_Deletes_Backups {",
+        "  meta:",
+        "    description = \"a script that deletes Windows' backups\"",
+        "    severity = \"warning\"",
+        "  strings:",
+        "    $a = /vssadmin(\\.exe)?\\s+delete\\s+shadows/ nocase",
+        "    $b = /wmic\\s+shadowcopy\\s+delete/ nocase",
+        "  condition:",
+        "    filesize < 1MB and uint16(0) != 0x5A4D and any of them",
+        "}",
+        "rule Script_Runs_From_Internet {",
+        "  meta:",
+        "    description = \"it runs something straight from the internet\"",
+        "    severity = \"warning\"",
+        "    only = \"outside\"",
+        "  strings:",
+        "    $a = /\\b(iex|invoke-expression)\\b[^\\r\\n]{0,160}(downloadstring|invoke-webrequest|invoke-restmethod|\\birm\\b|\\biwr\\b)/ nocase",
+        "    $b = /(downloadstring|invoke-webrequest|invoke-restmethod|\\birm\\b|\\biwr\\b)[^\\r\\n]{0,200}\\|\\s*(iex|invoke-expression)\\b/ nocase",
+        "    $c = /mshta(\\.exe)?[\\s\\x22\\x27]+https?:/ nocase",
+        "    $d = /powershell[^\\r\\n]{0,200}\\s[-\\/]e(nc|ncodedcommand)?\\s+[a-z0-9+\\/=]{80,}/ nocase",
+        "  condition:",
+        "    filesize < 1MB and uint16(0) != 0x5A4D and any of them",
+        "}"
     ]
 }

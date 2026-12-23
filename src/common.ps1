@@ -110,7 +110,6 @@ function Test-NewerBuild {
     if (-not $b.Success) { return $true }
     return ([long]$a.Value -gt [long]$b.Value)
 }
-$DesktopCredit = "The Mac desktop is separate software by renzyxx, free for personal, non-commercial use under its own license."
 
 # Names of earlier JanOS versions in state.json, read under their new names.
 $StateRenames = @{ "$($DesktopName)SettingsBefore" = 'DesktopSettingsBefore'; "$($DesktopName)InstalledByJanOS" = 'DesktopInstalledByJanOS' }

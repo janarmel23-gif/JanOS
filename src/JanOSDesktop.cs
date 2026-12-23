@@ -13,7 +13,9 @@
 //                                       a test: both in the middle of the screen for <s> seconds, without taking any
 //                                       screen space or hiding the taskbar; -shot saves a picture of them (only of
 //                                       them), -menu opens the JanOS menu first, -search opens Search or Ask with <text>,
-//                                       -timer starts a timer of <s> seconds
+//                                       -timer starts a timer of <s> seconds, -apps [text] the Apps grid, -overview
+//                                       Overview, -files <folder> Files (-look <file> with a Quick Look), -keys also
+//                                       listens to the Windows key
 //   JanOSDesktop.exe -after <pid>       waits for that process to end first (how it restarts itself)
 //   JanOSDesktop.exe -restore           only gives the Windows taskbar back (after it was stopped without quitting)
 //   JanOSDesktop.exe -icons show|hide   only shows or hides the Windows desktop icons (the Mac desktop draws its own)
@@ -78,7 +80,6 @@ static class Native
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SendMessageText(IntPtr h, uint msg, IntPtr w, string l);
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint key);
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
@@ -114,6 +115,62 @@ static class Native
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
     public static extern void SHCreateItemFromParsingName(string path, IntPtr bindContext, [MarshalAs(UnmanagedType.LPStruct)] Guid riid,
         [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory item);
+}
+
+// which app a window belongs to, for Store apps (their windows all come from the same few Windows programs)
+static class AppId
+{
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int n);
+        [PreserveSig] int GetAt(int i, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant v);
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PropertyKey { public Guid Fmt; public int Pid; }
+    [StructLayout(LayoutKind.Sequential)] struct PropVariant { public ushort Vt; public ushort R1, R2, R3; public IntPtr P, P2; }
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
+    [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr h, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetApplicationUserModelId(IntPtr process, ref int length, StringBuilder id);
+    static readonly Dictionary<string, string> byExe = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    // the id a window carries (the frames of Store apps do), or null
+    public static string OfWindow(IntPtr h)
+    {
+        IPropertyStore store = null;
+        try
+        {
+            var iid = typeof(IPropertyStore).GUID;
+            if (SHGetPropertyStoreForWindow(h, ref iid, out store) != 0 || store == null) { return null; }
+            var key = new PropertyKey { Fmt = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Pid = 5 };
+            PropVariant v;
+            if (store.GetValue(ref key, out v) != 0) { return null; }
+            string id = v.Vt == 31 ? Marshal.PtrToStringUni(v.P) : null;
+            PropVariantClear(ref v);
+            return string.IsNullOrEmpty(id) ? null : id;
+        }
+        catch (Exception) { return null; }
+        finally { if (store != null) { Marshal.ReleaseComObject(store); } }
+    }
+
+    // the id of a program that came as a Store package, or null
+    public static string OfProgram(string exe, uint pid)
+    {
+        if (exe.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) < 0 && exe.IndexOf(@"\SystemApps\", StringComparison.OrdinalIgnoreCase) < 0) { return null; }
+        string id;
+        if (byExe.TryGetValue(exe, out id)) { return id; }
+        IntPtr p = Native.OpenProcess(0x1000, false, pid);
+        if (p == IntPtr.Zero) { return null; }
+        try
+        {
+            int n = 512;
+            var sb = new StringBuilder(n);
+            id = GetApplicationUserModelId(p, ref n, sb) == 0 ? sb.ToString() : null;
+        }
+        finally { Native.CloseHandle(p); }
+        byExe[exe] = id;
+        return id;
+    }
 }
 
 static class Log
@@ -185,6 +242,22 @@ static class Theme
         p.CloseFigure();
         return p;
     }
+
+    // a rounded square whose corners flow into its sides (a superellipse): the shape of the Dock's icons
+    public static GraphicsPath Squircle(RectangleF r)
+    {
+        const int n = 144;
+        var pts = new PointF[n];
+        float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+        for (int i = 0; i < n; i++)
+        {
+            double a = i * 2 * Math.PI / n, c = Math.Cos(a), s = Math.Sin(a);
+            pts[i] = new PointF(cx + (float)(Math.Sign(c) * Math.Pow(Math.Abs(c), 0.4) * r.Width / 2), cy + (float)(Math.Sign(s) * Math.Pow(Math.Abs(s), 0.4) * r.Height / 2));
+        }
+        var p = new GraphicsPath();
+        p.AddPolygon(pts);
+        return p;
+    }
 }
 
 // Menus drawn in the JanOS colors: rounded highlight in the accent color, thin lines between groups.
@@ -236,6 +309,7 @@ static class Menus
         m.ShowCheckMargin = false;
         m.Font = new Font("Segoe UI", 9.75f);
         m.Padding = new Padding(2, 5, 2, 5);
+        m.HandleCreated += (s, e) => { int round = 2; Native.DwmSetWindowAttribute(m.Handle, 33, ref round, 4); };   // Windows 11: round corners
         return m;
     }
     public static ToolStripMenuItem Add(ContextMenuStrip m, string text, Action act, string keys = null)
@@ -248,6 +322,31 @@ static class Menus
         return item;
     }
     public static void Line(ContextMenuStrip m) { m.Items.Add(new ToolStripSeparator()); }
+    public static ContextMenuStrip Sub(ContextMenuStrip m, string text)
+    {
+        var sub = New();
+        var item = new ToolStripMenuItem(text) { Padding = new Padding(8, 3, 8, 3), DropDown = sub };
+        m.Items.Add(item);
+        m.Disposed += (s, e) => sub.Dispose();
+        return sub;
+    }
+    // a menu is thrown away some time after it closed: a click in one of its submenus is still being worked on then
+    public static void Once(ContextMenuStrip m)
+    {
+        m.Closed += (s, e) =>
+        {
+            var t = new System.Windows.Forms.Timer { Interval = 5000 };
+            t.Tick += (a, b) => { if (m.IsDisposed || !m.Visible) { t.Dispose(); m.Dispose(); } };
+            t.Start();
+        };
+    }
+    // what takes a moment to find out is asked only when the menu opens
+    public static void Fill(ContextMenuStrip sub, Action fill)
+    {
+        bool done = false;
+        sub.Items.Add(new ToolStripMenuItem("\u2026"));
+        sub.Opening += (s, e) => { if (done) { return; } done = true; sub.Items.Clear(); fill(); e.Cancel = sub.Items.Count == 0; };
+    }
 }
 
 static class Apps
@@ -280,7 +379,7 @@ static class Apps
         string n;
         if (names.TryGetValue(exe, out n)) { return n; }
         n = null;
-        if (Path.GetFileName(exe).Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)) { n = "File Explorer"; }
+        if (Path.GetFileName(exe).Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)) { n = FilesWindow.On ? "Files" : "File Explorer"; return n; }
         else
         {
             try
@@ -301,7 +400,14 @@ static class Apps
         isApp = false;
         uint pid;
         Native.GetWindowThreadProcessId(h, out pid);
-        if (pid == Self) { return null; }
+        if (pid == Self)
+        {
+            // JanOS's own windows with a place in the Dock; the menu bar, the Dock and panels keep the name that was there
+            string own = OwnKey(h);
+            if (own == null) { return null; }
+            isApp = true;
+            return own == DockList.SettingsApp ? "JanOS Settings" : "Files";
+        }
         string exe = ExeOfPid(pid);
         string file = exe == null ? "" : Path.GetFileName(exe).ToLowerInvariant();
         string cls = ClassOf(h);
@@ -321,7 +427,35 @@ static class Apps
         return Native.GetWindowTextLength(h) > 0;
     }
 
-    // every app window, front to back, with the program it belongs to (File Explorer: its folder windows only)
+    public static readonly string Explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+
+    // JanOS's own windows that count as apps: Files stands where File Explorer does, JanOS Settings where Settings does
+    static string OwnKey(IntPtr h)
+    {
+        var f = Control.FromHandle(h);
+        return f is FilesWindow ? Explorer : (f is SettingsWindow ? DockList.SettingsApp : null);
+    }
+
+    // what a window belongs to: a program's path, or shell:AppsFolder\<id> for a Store app; null when it is not an app's
+    public static string KeyOf(IntPtr h, string exe, uint pid)
+    {
+        if (pid == Self) { return OwnKey(h); }
+        if (exe == null) { return null; }
+        string file = Path.GetFileName(exe);
+        string id = file.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase) ? AppId.OfWindow(h) : AppId.OfProgram(exe, pid);
+        if (id != null && id.IndexOf('!') > 0) { return @"shell:AppsFolder\" + id; }
+        if (file.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) && ClassOf(h) != "CabinetWClass") { return null; }
+        return exe;
+    }
+
+    public static string KeyOf(IntPtr h)
+    {
+        uint pid;
+        Native.GetWindowThreadProcessId(h, out pid);
+        return KeyOf(h, pid == Self ? null : ExeOfPid(pid), pid);
+    }
+
+    // every app window, front to back, with the app it belongs to (File Explorer: its folder windows only)
     public static List<KeyValuePair<string, IntPtr>> Windows()
     {
         var list = new List<KeyValuePair<string, IntPtr>>();
@@ -331,29 +465,37 @@ static class Apps
             if (!IsAppWindow(h)) { return true; }
             uint pid;
             Native.GetWindowThreadProcessId(h, out pid);
-            if (pid == Self) { return true; }
             string exe;
-            if (!exes.TryGetValue(pid, out exe)) { exe = ExeOfPid(pid); exes[pid] = exe; }
-            if (exe == null) { return true; }
-            if (Path.GetFileName(exe).Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) && ClassOf(h) != "CabinetWClass") { return true; }
-            list.Add(new KeyValuePair<string, IntPtr>(exe, h));
+            if (!exes.TryGetValue(pid, out exe)) { exe = pid == Self ? null : ExeOfPid(pid); exes[pid] = exe; }
+            string key = KeyOf(h, exe, pid);
+            if (key == null) { return true; }
+            list.Add(new KeyValuePair<string, IntPtr>(key, h));
             return true;
         }, IntPtr.Zero);
         return list;
     }
 
-    public static bool IsNotApp(string exe) { return notApps.Contains(Path.GetFileName(exe)); }
+    public static bool IsNotApp(string exe) { return !exe.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) && notApps.Contains(Path.GetFileName(exe)); }
 
     public static void Bring(IntPtr h)
     {
-        if (Native.IsIconic(h)) { Native.ShowWindow(h, 9); }
+        if (Native.IsIconic(h))
+        {
+            if (Genie.Restore(h, WinKey.Front)) { return; }      // out of the Dock, and then to the front
+            Native.ShowWindow(h, 9);
+        }
         Native.SetForegroundWindow(h);
     }
+
+    public static void Minimize(IntPtr h) { if (!Genie.Minimize(h)) { Native.ShowWindow(h, 6); } }
 
     public static void Open(string path, string args = null)
     {
         try
         {
+            if (path.StartsWith("janos:", StringComparison.OrdinalIgnoreCase)) { Program.Part(path.Substring(6)); return; }
+            // a Windows Settings page JanOS opens on purpose stays open (it is not sent to JanOS Settings)
+            if (path.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase)) { WinSettings.AllowUntil = DateTime.Now.AddSeconds(20); }
             if (path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase)) { Process.Start("explorer.exe", "\"" + path + "\""); }
             else
             {
@@ -403,17 +545,23 @@ static class Icons
         Bitmap b;
         string key = path + "|" + size;
         if (cache.TryGetValue(key, out b)) { return b; }
-        b = FromShell(path, size) ?? FromAssociated(path) ?? Blank(size);
+        b = Raw(path, size);
         cache[key] = b;
         return b;
     }
+
+    // a new picture each time, for the caller alone (any thread)
+    public static Bitmap Raw(string path, int size) { return FromShell(path, size, 0x4) ?? FromAssociated(path) ?? Blank(size); }
+
+    // a file's thumbnail (what is in it), or its icon when Windows has none
+    public static Bitmap Thumbnail(string path, int size) { return FromShell(path, size, 0) ?? Raw(path, size); }
 
     public static void Forget(string path)
     {
         foreach (string k in cache.Keys.Where(k => k.StartsWith(path + "|", StringComparison.OrdinalIgnoreCase)).ToList()) { cache.Remove(k); }
     }
 
-    static Bitmap FromShell(string path, int size)
+    static Bitmap FromShell(string path, int size, int flags)
     {
         Native.IShellItemImageFactory f = null;
         IntPtr hbm = IntPtr.Zero;
@@ -421,7 +569,7 @@ static class Icons
         {
             string parse = path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) ? path : Path.GetFullPath(Environment.ExpandEnvironmentVariables(path));
             Native.SHCreateItemFromParsingName(parse, IntPtr.Zero, typeof(Native.IShellItemImageFactory).GUID, out f);
-            if (f.GetImage(new Native.SIZE { cx = size, cy = size }, 0x4, out hbm) != 0 || hbm == IntPtr.Zero) { return null; }
+            if (f.GetImage(new Native.SIZE { cx = size, cy = size }, flags, out hbm) != 0 || hbm == IntPtr.Zero) { return null; }
             return FromHBitmap(hbm);
         }
         catch (Exception) { return null; }
@@ -445,15 +593,30 @@ static class Icons
         var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
         var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
         var row = new byte[stride];
-        bool anyAlpha = false;
+        bool anyAlpha = false, straight = false;
         for (int y = 0; y < h; y++)
         {
             Marshal.Copy(new IntPtr(ds.dsBm.bmBits.ToInt64() + (long)(bottomUp ? h - 1 - y : y) * stride), row, 0, stride);
             for (int x = 3; x < stride && !anyAlpha; x += 4) { if (row[x] != 0) { anyAlpha = true; } }
+            // a color brighter than its alpha: this picture is not multiplied by its alpha (Windows gives both kinds)
+            for (int x = 0; x + 3 < stride && !straight; x += 4) { byte a = row[x + 3]; if (a != 0 && (row[x] > a || row[x + 1] > a || row[x + 2] > a)) { straight = true; } }
             Marshal.Copy(row, 0, new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), Math.Min(stride, data.Stride));
         }
         bmp.UnlockBits(data);
         if (!anyAlpha) { bmp.Dispose(); return Image.FromHbitmap(hbm); }
+        if (straight)
+        {
+            data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
+            var line = new byte[w * 4];
+            for (int y = 0; y < h; y++)
+            {
+                var at = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
+                Marshal.Copy(at, line, 0, line.Length);
+                for (int x = 0; x < line.Length; x += 4) { int a = line[x + 3]; for (int c = 0; c < 3; c++) { line[x + c] = (byte)((line[x + c] * a + 127) / 255); } }
+                Marshal.Copy(line, 0, at, line.Length);
+            }
+            bmp.UnlockBits(data);
+        }
         return bmp;
     }
 
@@ -481,7 +644,214 @@ static class Icons
     }
 }
 
-// A strip of the screen kept for JanOS Desktop: maximized windows stop at the menu bar and above the Dock.
+// ---------------------------------------------------------------- several screens
+// Where the screens are, the main one first. Every part of JanOS Desktop asks here, so a screen that is plugged in, taken
+// away or turned works the same everywhere. A preview's -screens "x,y,w,h;x,y,w,h" pretends others, for tests.
+static class Displays
+{
+    static List<Rectangle> pretend;
+    public static bool Pretending { get { return pretend != null; } }
+
+    public static void Pretend(string list)
+    {
+        pretend = new List<Rectangle>();
+        foreach (string one in list.Split(';'))
+        {
+            var n = one.Split(',').Select(x => int.Parse(x.Trim(), CultureInfo.InvariantCulture)).ToArray();
+            pretend.Add(new Rectangle(n[0], n[1], n[2], n[3]));
+        }
+    }
+
+    public static List<Rectangle> All
+    {
+        get { return pretend != null ? pretend.ToList() : Screen.AllScreens.OrderByDescending(s => s.Primary).Select(s => s.Bounds).Distinct().ToList(); }
+    }
+    public static Rectangle Main { get { return pretend != null ? pretend[0] : Screen.PrimaryScreen.Bounds; } }
+    public static bool Several { get { return All.Count > 1; } }
+
+    // the screen a point is on, or the nearest one
+    public static Rectangle At(Point p) { return Near(All, p); }
+    public static Rectangle Near(List<Rectangle> all, Point p)
+    {
+        return all.OrderBy(r =>
+        {
+            long dx = p.X < r.Left ? r.Left - p.X : p.X >= r.Right ? p.X - r.Right + 1 : 0, dy = p.Y < r.Top ? r.Top - p.Y : p.Y >= r.Bottom ? p.Y - r.Bottom + 1 : 0;
+            return dx * dx + dy * dy;
+        }).First();
+    }
+    // the screen someone is working on: where the pointer is
+    public static Rectangle Here { get { return At(Cursor.Position); } }
+
+    // the part of a screen apps can use
+    public static Rectangle Free(Rectangle screen) { return pretend != null ? screen : Screen.FromRectangle(screen).WorkingArea; }
+
+    // after the screens changed: the same screen if it is still there, the one that is there now, or the main one
+    public static Rectangle Again(Rectangle was) { return Again(All, was); }
+    public static Rectangle Again(List<Rectangle> all, Rectangle was)
+    {
+        if (all.Contains(was)) { return was; }
+        var best = all[0];
+        long most = 0;
+        foreach (var r in all) { var i = Rectangle.Intersect(r, was); long a = (long)i.Width * i.Height; if (a > most) { most = a; best = r; } }
+        return best;
+    }
+
+    // a side of a screen that no other screen touches at this point: the pointer stops there
+    static bool Open(List<Rectangle> all, Point outside) { return !all.Any(r => r.Contains(outside)); }
+
+    // the corners (0 top left, 1 top right, 2 bottom left, 3 bottom right) where the pointer stops both ways
+    public static bool Corner(List<Rectangle> all, Rectangle s, int i)
+    {
+        int x = i % 2 == 0 ? s.Left : s.Right - 1, y = i < 2 ? s.Top : s.Bottom - 1;
+        return Open(all, new Point(i % 2 == 0 ? x - 1 : x + 1, y)) && Open(all, new Point(x, i < 2 ? y - 1 : y + 1));
+    }
+
+    // whether an app fills this whole screen (a video, a game, a presentation): the app in front, or the one seen in
+    // the screen's middle, which stays there while another screen is used
+    public static bool Covered(Rectangle screen)
+    {
+        return Fills(Native.GetForegroundWindow(), screen) || Fills(GetAncestor(WindowFromPoint(new Point(screen.X + screen.Width / 2, screen.Y + screen.Height / 2)), 2), screen);
+    }
+
+    static bool Fills(IntPtr h, Rectangle screen)
+    {
+        Native.RECT r;
+        uint pid;
+        if (h == IntPtr.Zero || !Native.GetWindowRect(h, out r)) { return false; }
+        GetWindowThreadProcessId(h, out pid);
+        if (pid == self) { return false; }
+        var s = new StringBuilder(64);
+        GetClassName(h, s, 64);
+        string c = s.ToString();
+        if (c == "Progman" || c == "WorkerW" || c == "XamlExplorerHostIslandWindow") { return false; }
+        return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom).Contains(screen);
+    }
+    static readonly uint self = (uint)Process.GetCurrentProcess().Id;
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, int kind);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+
+    // ---- each screen can have its own wallpaper
+    [ComImport, Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD")] class DesktopWallpaperClass { }
+    [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDesktopWallpaper
+    {
+        [PreserveSig] int SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor, [MarshalAs(UnmanagedType.LPWStr)] string file);
+        [PreserveSig] int GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor, [MarshalAs(UnmanagedType.LPWStr)] out string file);
+        [PreserveSig] int GetMonitorDevicePathAt(uint i, [MarshalAs(UnmanagedType.LPWStr)] out string monitor);
+        [PreserveSig] int GetMonitorDevicePathCount(out uint n);
+        [PreserveSig] int GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitor, out Native.RECT r);
+    }
+
+    // the picture on one screen; null when there is one for all
+    public static string Picture(Rectangle screen)
+    {
+        if (pretend != null || !Several) { return null; }
+        IDesktopWallpaper w = null;
+        try
+        {
+            w = (IDesktopWallpaper)new DesktopWallpaperClass();
+            uint n;
+            if (w.GetMonitorDevicePathCount(out n) != 0) { return null; }
+            var there = new List<KeyValuePair<Rectangle, string>>();
+            for (uint i = 0; i < n; i++)
+            {
+                string id;
+                Native.RECT r;
+                if (w.GetMonitorDevicePathAt(i, out id) == 0 && w.GetMonitorRECT(id, out r) == 0) { there.Add(new KeyValuePair<Rectangle, string>(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom), id)); }
+            }
+            // the same place, or (screens with different scales are counted differently) the same position in the row
+            string mine = there.Where(t => t.Key == screen).Select(t => t.Value).FirstOrDefault();
+            var all = All;
+            if (mine == null && there.Count == all.Count) { mine = there.OrderBy(t => t.Key.X).ThenBy(t => t.Key.Y).ElementAt(all.OrderBy(r => r.X).ThenBy(r => r.Y).ToList().IndexOf(screen)).Value; }
+            string file;
+            return mine != null && w.GetWallpaper(mine, out file) == 0 && !string.IsNullOrEmpty(file) ? file : null;
+        }
+        catch (Exception ex) { Log.Write("wallpaper of a screen: " + ex.Message); return null; }
+        finally { if (w != null) { Marshal.ReleaseComObject(w); } }
+    }
+
+    // show the same on all screens, or go on from one to the next
+    [DllImport("user32.dll")] static extern int SetDisplayConfig(uint paths, IntPtr p, uint modes, IntPtr m, uint flags);
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint paths, [Out] byte[] p, ref uint modes, [Out] byte[] m, out int topology);
+    public static bool Arrange(bool mirror) { return SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, 0x80 | (mirror ? 2u : 4u)) == 0; }
+    // 1 one screen only, 2 mirrored, 4 extended, 8 the other screen only
+    public static int Arrangement()
+    {
+        uint p, m;
+        int t;
+        if (GetDisplayConfigBufferSizes(4, out p, out m) != 0) { return 1; }
+        return QueryDisplayConfig(4, ref p, new byte[p * 72], ref m, new byte[m * 64], out t) == 0 ? t : 1;
+    }
+
+    // for tests: how the pretended screens look, one picture
+    public static void Shot(string file, List<MenuBar> bars, DockBar dock)
+    {
+        var all = All;
+        var v = all.Aggregate(Rectangle.Union);
+        using (var img = new Bitmap(v.Width, v.Height)) using (var g = Graphics.FromImage(img))
+        {
+            g.Clear(Color.Black);
+            foreach (var s in all) { using (var w = Wallpaper.Strip(s, s.Height)) { g.DrawImageUnscaled(w, s.X - v.X, s.Y - v.Y); } }
+            foreach (var b in bars) { using (var one = new Bitmap(b.Width, b.Height)) { b.DrawToBitmap(one, new Rectangle(Point.Empty, one.Size)); g.DrawImageUnscaled(one, b.Place.X - v.X, b.Place.Y - v.Y); } }
+            if (dock.Last != null) { g.DrawImageUnscaled(dock.Last, dock.LastAt.X - v.X, dock.LastAt.Y - v.Y); }
+            img.Save(file, ImageFormat.Png);
+        }
+    }
+}
+
+// A thin line at the edge of every screen without the Dock: the pointer held there for a moment brings the Dock over.
+class DockEdge : Form
+{
+    static readonly List<DockEdge> lines = new List<DockEdge>();
+    readonly Rectangle screen;
+    readonly System.Windows.Forms.Timer hold = new System.Windows.Forms.Timer { Interval = 350 };
+
+    public static void Set(Rectangle home, string edge, bool on)
+    {
+        foreach (var l in lines) { l.hold.Dispose(); l.Dispose(); }
+        lines.Clear();
+        if (!on || Program.Hidden) { return; }
+        foreach (var s in Displays.All.Where(x => x != home))
+        {
+            var l = new DockEdge(s);
+            lines.Add(l);
+            l.Show();
+            using (var b = new Bitmap(edge == "bottom" ? s.Width : 2, edge == "bottom" ? 2 : s.Height, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(b)) { g.Clear(Color.FromArgb(1, 0, 0, 0)); }
+                Layered.Apply(l, b, edge == "bottom" ? new Point(s.Left, s.Bottom - 2) : new Point(edge == "left" ? s.Left : s.Right - 2, s.Top));
+            }
+        }
+    }
+
+    DockEdge(Rectangle screen)
+    {
+        this.screen = screen;
+        Text = "JanOS Dock Edge";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        hold.Tick += (s, e) =>
+        {
+            hold.Stop();
+            // still there, nothing being dragged, and no video or game filling that screen
+            if (!Bounds.Contains(Cursor.Position) || Control.MouseButtons != MouseButtons.None || Displays.Covered(screen) || DockBar.Current == null) { return; }
+            var to = screen;
+            DockBar.Current.BeginInvoke(new Action(() => DockBar.Current.MoveTo(to)));
+        };
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x8; return cp; } }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hold.Stop(); hold.Start(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hold.Stop(); }
+}
+
+// A strip of a screen kept for JanOS Desktop: maximized windows stop at the menu bar and above the Dock.
 class AppBar
 {
     readonly Form form;
@@ -492,7 +862,9 @@ class AppBar
     public readonly uint Message = Native.RegisterWindowMessage("JanOSDesktopAppBar");
     public Rectangle Rect;
 
-    public AppBar(Form form, uint edge, int size) { this.form = form; this.edge = edge; this.size = size; Register(); }
+    public Rectangle Screen;        // the screen it is on
+
+    public AppBar(Form form, uint edge, int size, Rectangle screen) { this.form = form; this.edge = edge; this.size = size; Screen = screen; Register(); }
 
     public void Register()
     {
@@ -508,7 +880,25 @@ class AppBar
     public void Place()
     {
         if (!on) { return; }
-        var s = Screen.PrimaryScreen.Bounds;
+        // Explorer counts in real pixels; Windows shows this program a screen with another scale in its own measure.
+        // So the strip is asked for in real pixels, and kept here in this program's.
+        var s = Screen;
+        double k = 1;
+        IntPtr was = IntPtr.Zero;
+        try
+        {
+            var r = new Native.RECT { Left = Screen.Left, Top = Screen.Top, Right = Screen.Right, Bottom = Screen.Bottom };
+            IntPtr mon = MonitorFromRect(ref r, 2);
+            was = SetThreadDpiAwarenessContext(new IntPtr(-3));
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (was != IntPtr.Zero && GetMonitorInfo(mon, ref info))
+            {
+                s = Rectangle.FromLTRB(info.rcMonitor.Left, info.rcMonitor.Top, info.rcMonitor.Right, info.rcMonitor.Bottom);
+                k = (edge == 1 || edge == 3 ? s.Height / (double)Screen.Height : s.Width / (double)Screen.Width);
+            }
+        }
+        catch (EntryPointNotFoundException) { }      // Windows 10 before 1607
+        int size = (int)Math.Round(this.size * k);
         var a = Data();
         a.uEdge = edge;
         a.rc.Left = s.Left; a.rc.Right = s.Right; a.rc.Top = s.Top; a.rc.Bottom = s.Bottom;
@@ -522,8 +912,17 @@ class AppBar
         else if (edge == 2) { a.rc.Left = a.rc.Right - size; }
         else { a.rc.Top = a.rc.Bottom - size; }
         Native.SHAppBarMessage(3, ref a);
-        Rect = Rectangle.FromLTRB(a.rc.Left, a.rc.Top, a.rc.Right, a.rc.Bottom);
+        if (was != IntPtr.Zero) { SetThreadDpiAwarenessContext(was); }
+        Rect = k == 1 && s == Screen ? Rectangle.FromLTRB(a.rc.Left, a.rc.Top, a.rc.Right, a.rc.Bottom)
+            : Rectangle.FromLTRB(Back(a.rc.Left, s.Left, Screen.Left, k), Back(a.rc.Top, s.Top, Screen.Top, k), Back(a.rc.Right, s.Left, Screen.Left, k), Back(a.rc.Bottom, s.Top, Screen.Top, k));
     }
+
+    static int Back(int real, int realStart, int start, double k) { return start + (int)Math.Round((real - realStart) / k); }
+
+    [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public Native.RECT rcMonitor, rcWork; public uint dwFlags; }
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromRect(ref Native.RECT r, int flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr mon, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
     public void Remove()
     {
@@ -567,7 +966,7 @@ static class Wallpaper
             {
                 var sb = new StringBuilder(1024);
                 Native.SystemParametersInfo(0x73, (uint)sb.Capacity, sb, 0);
-                string path = sb.ToString();
+                string path = Displays.Picture(screen) ?? sb.ToString();
                 if (path.Length == 0 || !File.Exists(path)) { return bmp; }
                 string style = "10";
                 bool tile = false;
@@ -589,6 +988,12 @@ static class Wallpaper
                     RectangleF d;
                     if (style == "2") { d = new RectangleF(0, 0, sw, sh); }                                   // stretch
                     else if (style == "0") { d = new RectangleF((sw - iw) / 2, (sh - ih) / 2, iw, ih); }      // center
+                    else if (style == "22" && Displays.Several)                                                // one picture across all screens
+                    {
+                        var whole = Displays.All.Aggregate(Rectangle.Union);
+                        float f = Math.Max(whole.Width / iw, whole.Height / ih);
+                        d = new RectangleF((whole.Width - iw * f) / 2 + whole.X - screen.X, (whole.Height - ih * f) / 2 + whole.Y - screen.Y, iw * f, ih * f);
+                    }
                     else
                     {
                         float f = style == "6" ? Math.Min(sw / iw, sh / ih) : Math.Max(sw / iw, sh / ih);   // fit, or fill
@@ -610,6 +1015,78 @@ static class Wallpaper
             catch (Exception ex) { Log.Write("wallpaper: " + ex.Message); }
         }
         return bmp;
+    }
+
+    // The whole wallpaper, small and blurred: what shows through frosted glass (the Dock, the Apps grid, Overview).
+    // Made once for each screen and kept until the wallpaper or the screens change (about 200 KB).
+    static readonly Dictionary<Rectangle, Bitmap> softs = new Dictionary<Rectangle, Bitmap>();
+    public static void Forget() { softs.Clear(); }
+
+    public static Bitmap Soft(Rectangle screen)
+    {
+        Bitmap soft;
+        if (softs.TryGetValue(screen, out soft)) { return soft; }
+        int w = Math.Max(16, screen.Width / 8), h = Math.Max(16, screen.Height / 8);
+        var b = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+        using (var full = Strip(screen, screen.Height))
+        using (var g = Graphics.FromImage(b))
+        using (var wrap = new ImageAttributes())
+        {
+            wrap.SetWrapMode(WrapMode.TileFlipXY);
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.DrawImage(full, new Rectangle(0, 0, w, h), 0, 0, full.Width, full.Height, GraphicsUnit.Pixel, wrap);
+        }
+        Blur(b, 4);
+        softs[screen] = b;
+        return b;
+    }
+
+    // three passes of a box blur: close to a real (Gaussian) one, in a few milliseconds
+    static void Blur(Bitmap b, int radius)
+    {
+        int w = b.Width, h = b.Height;
+        var px = new int[w * h];
+        var to = new int[w * h];
+        var data = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppRgb);
+        Marshal.Copy(data.Scan0, px, 0, px.Length);
+        for (int pass = 0; pass < 3; pass++) { Box(px, to, w, h, radius, 1, w); Box(to, px, h, w, radius, w, 1); }
+        Marshal.Copy(px, 0, data.Scan0, px.Length);
+        b.UnlockBits(data);
+    }
+
+    // one direction: "length" pixels in a line, "lines" of them; the steps between pixels and between lines
+    static void Box(int[] from, int[] to, int length, int lines, int radius, int step, int lineStep)
+    {
+        int n = radius * 2 + 1;
+        for (int l = 0; l < lines; l++)
+        {
+            int start = l * lineStep, r = 0, g = 0, bl = 0;
+            for (int i = -radius; i <= radius; i++) { int c = from[start + Math.Max(0, Math.Min(length - 1, i)) * step]; r += (c >> 16) & 255; g += (c >> 8) & 255; bl += c & 255; }
+            for (int i = 0; i < length; i++)
+            {
+                to[start + i * step] = ((r / n) << 16) | ((g / n) << 8) | (bl / n);
+                int a = from[start + Math.Min(length - 1, i + radius + 1) * step], o = from[start + Math.Max(0, i - radius) * step];
+                r += ((a >> 16) & 255) - ((o >> 16) & 255); g += ((a >> 8) & 255) - ((o >> 8) & 255); bl += (a & 255) - (o & 255);
+            }
+        }
+    }
+
+    // a full-screen picture of it, darker or lighter: the background of the Apps grid and Overview
+    public static Bitmap Backdrop(Rectangle screen, Color veil)
+    {
+        var b = new Bitmap(screen.Width, screen.Height, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(b))
+        using (var wrap = new ImageAttributes())
+        using (var v = new SolidBrush(veil))
+        {
+            wrap.SetWrapMode(WrapMode.TileFlipXY);
+            var s = Soft(screen);
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.DrawImage(s, new Rectangle(0, 0, b.Width, b.Height), 0, 0, s.Width, s.Height, GraphicsUnit.Pixel, wrap);
+            g.FillRectangle(v, 0, 0, b.Width, b.Height);
+        }
+        return b;
     }
 
     // the picture, or Windows' own converted copy of it (Windows shows AVIF, HEIC and others .NET cannot read)
@@ -830,6 +1307,447 @@ static class Layered
     }
 }
 
+// ---------------------------------------------------------------- icons as rounded tiles
+// Every icon in the Dock and the Apps grid is one rounded square of the same size (dock_icons=windows: Windows' own
+// icons as they are). JanOS draws its own pictures for its own parts and for the apps that come with Windows; every
+// other app keeps its own icon: a square icon fills the tile, any other shape sits on a plain one.
+static class Tiles
+{
+    static readonly Dictionary<string, Bitmap> made = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> asked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    static readonly System.Collections.Concurrent.BlockingCollection<Action> jobs = new System.Collections.Concurrent.BlockingCollection<Action>();
+    static Thread worker;
+    public static bool TrashFull;
+
+    public static bool On { get { return !Prefs.Get("dock_icons", "mac").Equals("windows", StringComparison.OrdinalIgnoreCase); } }
+
+    // the shell's pictures are read on one background thread of the kind the shell wants (single-threaded apartment)
+    public static void Work(Action job)
+    {
+        lock (made)
+        {
+            if (worker == null)
+            {
+                worker = new Thread(() =>
+                {
+                    foreach (var j in jobs.GetConsumingEnumerable()) { try { j(); } catch (Exception ex) { Log.Write("pictures: " + ex.Message); } }
+                });
+                worker.IsBackground = true;
+                worker.Priority = ThreadPriority.BelowNormal;
+                worker.SetApartmentState(ApartmentState.STA);
+                worker.Start();
+            }
+        }
+        jobs.Add(job);
+    }
+
+    static string Key(string path, int size)
+    {
+        string kind = Kind(path);
+        return (On ? "m|" : "w|") + path + "|" + size + (kind == "calendar" ? "|" + DateTime.Today.ToString("yyyyMMdd", CultureInfo.InvariantCulture) : "") + (kind == "trash" && TrashFull ? "|full" : "");
+    }
+
+    // the picture if it is made already, else null
+    public static Bitmap Ready(string path, int size) { Bitmap b; lock (made) { return made.TryGetValue(Key(path, size), out b) ? b : null; } }
+
+    public static Bitmap Get(string path, int size)
+    {
+        var b = Ready(path, size);
+        if (b != null) { return b; }
+        b = Make(path, size);
+        lock (made) { made[Key(path, size)] = b; }
+        return b;
+    }
+
+    // makes it in the background; done runs there
+    public static void Later(string path, int size, Action done)
+    {
+        string key = Key(path, size);
+        lock (made) { if (made.ContainsKey(key) || !asked.Add(key)) { return; } }
+        Work(() =>
+        {
+            try { Get(path, size); }
+            finally { lock (made) { asked.Remove(key); } }
+            if (done != null) { done(); }
+        });
+    }
+
+    // pictures of other sizes are let go (the Dock's size changed)
+    public static void KeepSizes(params int[] sizes)
+    {
+        lock (made) { foreach (string k in made.Keys.Where(k => !sizes.Any(s => k.IndexOf("|" + s, StringComparison.Ordinal) > 0)).ToList()) { made.Remove(k); } }
+    }
+
+    // what JanOS draws by itself, or "" for an app's own icon
+    public static string Kind(string path)
+    {
+        string p = (path ?? "").ToLowerInvariant();
+        if (p.StartsWith("janos:")) { return p.Substring(6); }
+        if (p.EndsWith("\\explorer.exe") || p.EndsWith("microsoft.windows.explorer")) { return "files"; }
+        if (p == "shell:downloads") { return "downloads"; }
+        if (p == "shell:recyclebinfolder") { return "trash"; }
+        if (!p.StartsWith("shell:appsfolder\\")) { return ""; }
+        foreach (var k in Known) { if (p.IndexOf(k[0], StringComparison.Ordinal) >= 0) { return k[1]; } }
+        return "";
+    }
+
+    static readonly string[][] Known = {
+        new[] { "immersivecontrolpanel_", "settings" }, new[] { "microsoft.windowsstore_", "store" }, new[] { "microsoft.windows.photos_", "photos" },
+        new[] { "onedrive.photos_", "photos" }, new[] { "microsoft.windowscamera_", "camera" }, new[] { "microsoft.zunemusic_", "music" },
+        new[] { "microsoft.zunevideo_", "movies" }, new[] { "microsoft.todos_", "reminders" }, new[] { "microsoftstickynotes_", "notes" },
+        new[] { "onenote.memorypreview", "notes" }, new[] { "outlookforwindows_", "mail" }, new[] { "windowscommunicationsapps_", "mail" },
+        new[] { "microsoft.windowsalarms_", "clock" }, new[] { "microsoft.windowscalculator_", "calculator" }, new[] { "microsoft.windowsterminal_", "terminal" },
+        new[] { "microsoft.windowsnotepad_", "text" }, new[] { "sechealthui_", "shield" }, new[] { "windowssoundrecorder_", "voice" },
+        new[] { "microsoft.screensketch_", "screenshot" }, new[] { "microsoft.windowsmaps_", "maps" }, new[] { "microsoft.bingweather_", "weather" },
+        new[] { "microsoft.people_", "contacts" } };
+
+    static Color C(int rgb) { return Color.FromArgb(255, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF); }
+
+    static Bitmap Make(string path, int size)
+    {
+        string kind = Kind(path);
+        if (!On && !path.StartsWith("janos:", StringComparison.OrdinalIgnoreCase)) { return Icons.Raw(path, size); }
+        var bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAlias;
+            float m = size * 0.045f;
+            var r = new RectangleF(m, m * 0.8f, size - m * 2, size - m * 2);
+            if (kind == "downloads") { Folder(g, r, "\uE896"); return bmp; }
+            if (kind == "trash") { Trash(g, r); return bmp; }
+            // a soft shadow under the tile
+            for (int i = 3; i > 0; i--)
+            {
+                float o = m * 0.28f * i;
+                using (var p = Theme.Squircle(new RectangleF(r.X - o * 0.5f, r.Y + o * 0.6f, r.Width + o, r.Height + o * 0.6f)))
+                using (var b = new SolidBrush(Color.FromArgb(18, 0, 0, 0))) { g.FillPath(b, p); }
+            }
+            if (kind.Length > 0 && Draw(g, r, kind)) { Edge(g, r); return bmp; }
+            using (var icon = Icons.Raw(path, Math.Max(48, size))) { FromIcon(g, r, icon); }
+            Edge(g, r);
+        }
+        return bmp;
+    }
+
+    // a thin light line at the top of the tile's edge, so it stands out on any background
+    static void Edge(Graphics g, RectangleF r)
+    {
+        using (var p = Theme.Squircle(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1)))
+        using (var b = new LinearGradientBrush(r, Color.FromArgb(70, 255, 255, 255), Color.FromArgb(14, 255, 255, 255), LinearGradientMode.Vertical))
+        using (var pen = new Pen(b, Math.Max(1f, r.Width / 90f))) { g.DrawPath(pen, p); }
+    }
+
+    static void Plate(Graphics g, RectangleF r, Color top, Color bottom)
+    {
+        using (var p = Theme.Squircle(r))
+        using (var b = new LinearGradientBrush(new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2), top, bottom, LinearGradientMode.Vertical)) { g.FillPath(b, p); }
+    }
+
+    static void Glyph(Graphics g, RectangleF r, string symbol, Color c, float part)
+    {
+        using (var f = new Font(Glyphs.IconFont, r.Height * part, GraphicsUnit.Pixel))
+        using (var b = new SolidBrush(c))
+        using (var fmt = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            g.DrawString(symbol, f, b, new RectangleF(r.X, r.Y + r.Height * 0.015f, r.Width, r.Height), fmt);
+        }
+    }
+
+    // an app's own icon on the tile
+    static void FromIcon(Graphics g, RectangleF r, Bitmap icon)
+    {
+        Rectangle box;
+        double fill, light;
+        Color top, bottom;
+        Look(icon, out box, out fill, out light, out top, out bottom);
+        float ratio = box.Height == 0 ? 0 : box.Width / (float)box.Height;
+        if (fill > 0.9 && ratio > 0.92f && ratio < 1.08f)
+        {
+            // already a full square: it fills the tile (its own edge color shows where its corners were cut)
+            Plate(g, r, top, bottom);
+            using (var full = new Bitmap((int)Math.Ceiling(r.Width) + 2, (int)Math.Ceiling(r.Height) + 2, PixelFormat.Format32bppPArgb))
+            {
+                using (var fg = Graphics.FromImage(full))
+                {
+                    fg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    fg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    fg.DrawImage(icon, new RectangleF(0, 0, r.Width, r.Height), box, GraphicsUnit.Pixel);
+                }
+                using (var t = new TextureBrush(full, WrapMode.Clamp))
+                using (var p = Theme.Squircle(r)) { t.TranslateTransform(r.X, r.Y); g.FillPath(t, p); }
+            }
+            return;
+        }
+        if (light > 212) { Plate(g, r, C(0x4A4A50), C(0x2A2A2E)); } else { Plate(g, r, Color.White, C(0xE4E5EA)); }
+        if (box.Width == 0) { return; }
+        float k = Math.Min(r.Width * 0.74f / box.Width, r.Height * 0.74f / box.Height), w = box.Width * k, h = box.Height * k;
+        g.DrawImage(icon, new RectangleF(r.X + (r.Width - w) / 2, r.Y + (r.Height - h) / 2, w, h), box, GraphicsUnit.Pixel);
+    }
+
+    // where the icon's picture is, how much of that box it fills, how light it is, and its colors at the top and bottom
+    static void Look(Bitmap icon, out Rectangle box, out double fill, out double light, out Color top, out Color bottom)
+    {
+        int w = icon.Width, h = icon.Height, x0 = w, y0 = h, x1 = -1, y1 = -1, solid = 0;
+        double sum = 0;
+        int n = 0;
+        var px = new int[w * h];
+        var data = icon.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        for (int y = 0; y < h; y++) { Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), px, y * w, w); }
+        icon.UnlockBits(data);
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int c = px[y * w + x], a = (c >> 24) & 0xFF;
+                if (a < 24) { continue; }
+                if (x < x0) { x0 = x; } if (x > x1) { x1 = x; } if (y < y0) { y0 = y; } if (y > y1) { y1 = y; }
+                if (a > 200) { solid++; sum += 0.2126 * ((c >> 16) & 0xFF) + 0.7152 * ((c >> 8) & 0xFF) + 0.0722 * (c & 0xFF); n++; }
+            }
+        }
+        box = x1 < 0 ? Rectangle.Empty : Rectangle.FromLTRB(x0, y0, x1 + 1, y1 + 1);
+        fill = box.IsEmpty ? 0 : solid / (double)(box.Width * box.Height);
+        light = n == 0 ? 0 : sum / n;
+        top = bottom = Color.White;
+        if (!box.IsEmpty)
+        {
+            int mid = box.X + box.Width / 2, inset = Math.Max(1, box.Height / 16);
+            top = Color.FromArgb(255, Color.FromArgb(px[(box.Y + inset) * w + mid]));
+            bottom = Color.FromArgb(255, Color.FromArgb(px[(box.Bottom - 1 - inset) * w + mid]));
+        }
+    }
+
+    // ---- JanOS's own pictures (drawn here; no other company's icon is copied)
+    static bool Draw(Graphics g, RectangleF r, string kind)
+    {
+        float u = r.Width / 100f;
+        Func<float, float, float, float, RectangleF> At = (x, y, w, h) => new RectangleF(r.X + x * u, r.Y + y * u, w * u, h * u);
+        switch (kind)
+        {
+            case "files":
+                Plate(g, r, C(0x6FD3FF), C(0x0A6CF0));
+                using (var p = Theme.Round(At(20, 27, 32, 20), 5 * u)) using (var b = new SolidBrush(C(0xCBE9FF))) { g.FillPath(b, p); }
+                using (var p = Theme.Round(At(20, 33, 60, 42), 6 * u)) using (var b = new SolidBrush(C(0xCBE9FF))) { g.FillPath(b, p); }
+                using (var p = Theme.Round(At(20, 41, 60, 34), 6 * u)) using (var b = new LinearGradientBrush(At(20, 40, 60, 36), Color.White, C(0xE6F4FF), LinearGradientMode.Vertical)) { g.FillPath(b, p); }
+                using (var pen = new Pen(C(0x2E8CF5), 4 * u) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawLine(pen, r.X + 42 * u, r.Y + 62 * u, r.X + 58 * u, r.Y + 62 * u); }
+                return true;
+            case "apps":
+                Plate(g, r, C(0xF4F5F8), C(0xCDD0D8));
+                int[] dots = { 0xFF5F57, 0xFF9F0A, 0xFFD60A, 0x30D158, 0x40C8E0, 0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F };
+                for (int i = 0; i < 9; i++)
+                {
+                    var d = At(21 + (i % 3) * 21, 21 + (i / 3) * 21, 16, 16);
+                    using (var p = Theme.Round(d, 4.6f * u)) using (var b = new LinearGradientBrush(new RectangleF(d.X, d.Y - 1, d.Width, d.Height + 2), Glyphs.Lighter(C(dots[i]), 0.25f), C(dots[i]), LinearGradientMode.Vertical)) { g.FillPath(b, p); }
+                }
+                return true;
+            case "calendar":
+                Plate(g, r, Color.White, C(0xF0F0F3));
+                using (var fmt = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                using (var f1 = new Font("Segoe UI Semibold", 17 * u, GraphicsUnit.Pixel))
+                using (var f2 = new Font("Segoe UI", 52 * u, GraphicsUnit.Pixel))
+                using (var red = new SolidBrush(C(0xFF3B30)))
+                using (var ink = new SolidBrush(C(0x1C1C1E)))
+                {
+                    g.DrawString(DateTime.Today.ToString("MMM", CultureInfo.CurrentCulture).TrimEnd('.').ToUpper(CultureInfo.CurrentCulture), f1, red, At(0, 11, 100, 20), fmt);
+                    g.DrawString(DateTime.Today.Day.ToString(CultureInfo.CurrentCulture), f2, ink, At(0, 28, 100, 62), fmt);
+                }
+                return true;
+            case "reminders":
+                Plate(g, r, Color.White, C(0xEFEFF3));
+                int[] rows = { 0x0A84FF, 0xFF3B30, 0xFF9F0A };
+                for (int i = 0; i < 3; i++)
+                {
+                    float y = 27 + i * 23;
+                    using (var pen = new Pen(C(rows[i]), 3 * u)) { g.DrawEllipse(pen, At(17, y - 6, 12, 12)); }
+                    using (var b = new SolidBrush(C(rows[i]))) { g.FillEllipse(b, At(20, y - 3, 6, 6)); }
+                    using (var pen = new Pen(C(0xC4C4CC), 3.4f * u) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawLine(pen, r.X + 39 * u, r.Y + y * u, r.X + (i == 1 ? 72 : 82) * u, r.Y + y * u); }
+                }
+                return true;
+            case "notes":
+                Plate(g, r, Color.White, C(0xF3F2EC));
+                Band(g, r, 0.28f, C(0xFFD94A), C(0xFFC21A));
+                for (int i = 0; i < 3; i++) { using (var pen = new Pen(C(0xC9C8C2), 2.6f * u) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawLine(pen, r.X + 18 * u, r.Y + (45 + i * 16) * u, r.X + (i == 2 ? 58 : 82) * u, r.Y + (45 + i * 16) * u); } }
+                return true;
+            case "photos":
+                Plate(g, r, C(0xFFC48A), C(0xFF6B8B));
+                using (var clip = Theme.Squircle(r))
+                {
+                    var old = g.Clip;
+                    using (var sun = new SolidBrush(C(0xFFF3C4))) { g.FillEllipse(sun, At(56, 20, 22, 22)); }
+                    // hills are filled shapes cut by the tile's own shape
+                    using (var hill = new GraphicsPath())
+                    {
+                        hill.AddPolygon(new[] { P(r, u, 0, 74), P(r, u, 30, 38), P(r, u, 62, 78), P(r, u, 62, 101), P(r, u, 0, 101) });
+                        FillIn(g, clip, hill, C(0x7A4DD8));
+                    }
+                    using (var hill = new GraphicsPath())
+                    {
+                        hill.AddPolygon(new[] { P(r, u, 26, 101), P(r, u, 68, 50), P(r, u, 101, 84), P(r, u, 101, 101) });
+                        FillIn(g, clip, hill, C(0x4B2FB0));
+                    }
+                    g.Clip = old;
+                }
+                return true;
+            case "camera":
+                Plate(g, r, C(0xE9EAEE), C(0xB9BCC5));
+                Dot(g, At(23, 23, 54, 54), C(0x3A3A40));
+                Dot(g, At(30, 30, 40, 40), C(0x121216));
+                Dot(g, At(37, 37, 26, 26), C(0x1F3F7A));
+                Dot(g, At(41, 40, 9, 9), Color.FromArgb(200, 255, 255, 255));
+                Dot(g, At(76, 16, 7, 7), C(0x30D158));
+                return true;
+            case "clock":
+                Plate(g, r, C(0x3A3A3E), C(0x121214));
+                Dot(g, At(14, 14, 72, 72), Color.White);
+                for (int i = 0; i < 12; i++)
+                {
+                    double a = i * Math.PI / 6;
+                    using (var pen = new Pen(C(0x3A3A3E), (i % 3 == 0 ? 3 : 1.8f) * u)) { g.DrawLine(pen, P(r, u, 50 + 28 * (float)Math.Sin(a), 50 - 28 * (float)Math.Cos(a)), P(r, u, 50 + 32 * (float)Math.Sin(a), 50 - 32 * (float)Math.Cos(a))); }
+                }
+                using (var pen = new Pen(C(0x121214), 4 * u) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawLine(pen, P(r, u, 50, 50), P(r, u, 37, 37)); g.DrawLine(pen, P(r, u, 50, 50), P(r, u, 67, 32)); }
+                using (var pen = new Pen(C(0xFF9F0A), 2 * u)) { g.DrawLine(pen, P(r, u, 48, 42), P(r, u, 56, 74)); }
+                Dot(g, At(47, 47, 6, 6), C(0xFF9F0A));
+                return true;
+            case "calculator":
+                Plate(g, r, C(0x4A4A50), C(0x1E1E22));
+                using (var p = Theme.Round(At(20, 17, 60, 16), 4 * u)) using (var b = new SolidBrush(C(0xD9E4D2))) { g.FillPath(b, p); }
+                for (int i = 0; i < 12; i++) { Dot(g, At(20 + (i % 4) * 16, 41 + (i / 4) * 15, 12, 12), i % 4 == 3 ? C(0xFF9F0A) : C(0x9A9AA2)); }
+                return true;
+            case "terminal":
+                Plate(g, r, C(0x4A4A50), C(0x0E0E10));
+                using (var pen = new Pen(Color.White, 5 * u) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                {
+                    g.DrawLines(pen, new[] { P(r, u, 22, 30), P(r, u, 36, 42), P(r, u, 22, 54) });
+                    g.DrawLine(pen, P(r, u, 43, 56), P(r, u, 60, 56));
+                }
+                return true;
+            case "text":
+                Plate(g, r, Color.White, C(0xE9EAEE));
+                for (int i = 0; i < 5; i++) { using (var pen = new Pen(C(0xB9BCC5), 3 * u) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawLine(pen, r.X + 20 * u, r.Y + (24 + i * 13) * u, r.X + (i == 4 ? 48 : 78) * u, r.Y + (24 + i * 13) * u); } }
+                using (var pen = new Pen(C(0x0A84FF), 8 * u) { StartCap = LineCap.Triangle, EndCap = LineCap.Round }) { g.DrawLine(pen, P(r, u, 56, 78), P(r, u, 80, 50)); }
+                return true;
+            case "settings": Plate(g, r, C(0xB4B6BE), C(0x64666E)); Glyph(g, r, "\uE713", Color.White, 0.62f); return true;
+            case "store": Plate(g, r, C(0x35C4FF), C(0x0A64F0)); Glyph(g, r, "\uE719", Color.White, 0.54f); return true;
+            case "mail": Plate(g, r, C(0x5AC8FA), C(0x0A6CF0)); Glyph(g, r, "\uE715", Color.White, 0.58f); return true;
+            case "music": Plate(g, r, C(0xFF6A7E), C(0xFA2348)); Glyph(g, r, "\uE8D6", Color.White, 0.54f); return true;
+            case "movies": Plate(g, r, C(0x4A4A50), C(0x121214)); Glyph(g, r, "\uE8B2", Color.White, 0.54f); return true;
+            case "voice": Plate(g, r, C(0x3A3A3E), C(0x121214)); Glyph(g, r, "\uE720", C(0xFF453A), 0.54f); return true;
+            case "screenshot": Plate(g, r, C(0xF4F5F8), C(0xCDD0D8)); Glyph(g, r, "\uE8C6", C(0x3A3A40), 0.52f); return true;
+            case "shield": Plate(g, r, C(0x5BE07D), C(0x1FA548)); Glyph(g, r, "\uEA18", Color.White, 0.58f); return true;
+            case "maps": Plate(g, r, C(0x7BE08F), C(0x2FA8E0)); Glyph(g, r, "\uE707", Color.White, 0.56f); return true;
+            case "weather": Plate(g, r, C(0x5AB8FF), C(0x1E6FE0)); Dot(g, At(24, 20, 34, 34), C(0xFFD60A)); Dot(g, At(28, 46, 28, 28), Color.White); Dot(g, At(44, 38, 34, 34), Color.White); using (var p = Theme.Round(At(30, 56, 50, 18), 9 * u)) { g.FillPath(Brushes.White, p); } return true;
+            case "contacts": Plate(g, r, C(0xE8D9C4), C(0xC2A988)); Glyph(g, r, "\uE77B", C(0x6B5438), 0.56f); return true;
+            case "overview": Plate(g, r, C(0x7D7AFF), C(0x3634A3)); foreach (var q in new[] { At(18, 24, 38, 26), At(60, 24, 22, 26), At(18, 55, 22, 22), At(44, 55, 38, 22) }) { using (var p = Theme.Round(q, 4 * u)) using (var b = new SolidBrush(Color.FromArgb(235, 255, 255, 255))) { g.FillPath(b, p); } } return true;
+        }
+        return false;
+    }
+
+    static PointF P(RectangleF r, float u, float x, float y) { return new PointF(r.X + x * u, r.Y + y * u); }
+    static void Dot(Graphics g, RectangleF r, Color c) { using (var b = new SolidBrush(c)) { g.FillEllipse(b, r); } }
+
+    static void FillIn(Graphics g, GraphicsPath tile, GraphicsPath shape, Color c)
+    {
+        var old = g.Clip;
+        g.SetClip(tile, CombineMode.Intersect);
+        using (var b = new SolidBrush(c)) { g.FillPath(b, shape); }
+        g.Clip = old;
+    }
+
+    // the top part of a tile in another color
+    static void Band(Graphics g, RectangleF r, float part, Color top, Color bottom)
+    {
+        var band = new RectangleF(r.X, r.Y, r.Width, r.Height * part);
+        var old = g.Clip;
+        g.SetClip(band, CombineMode.Intersect);
+        Plate(g, r, top, bottom);
+        g.Clip = old;
+    }
+
+    // a blue folder with a mark on its front (the Downloads folder: an arrow in a ring)
+    static void Folder(Graphics g, RectangleF r, string mark)
+    {
+        float u = r.Width / 100f;
+        using (var p = Theme.Round(new RectangleF(r.X + 3 * u, r.Y + 12 * u, 44 * u, 30 * u), 8 * u)) using (var b = new SolidBrush(C(0x2A93E0))) { g.FillPath(b, p); }
+        using (var p = Theme.Round(new RectangleF(r.X + 3 * u, r.Y + 20 * u, 94 * u, 66 * u), 9 * u)) using (var b = new SolidBrush(C(0x2A93E0))) { g.FillPath(b, p); }
+        var front = new RectangleF(r.X + 3 * u, r.Y + 29 * u, 94 * u, 58 * u);
+        using (var p = Theme.Round(front, 9 * u)) using (var b = new LinearGradientBrush(new RectangleF(front.X, front.Y - 1, front.Width, front.Height + 2), C(0x7CCBFA), C(0x43A9EE), LinearGradientMode.Vertical)) { g.FillPath(b, p); }
+        if (mark == "\uE896")
+        {
+            using (var pen = new Pen(C(0x1C74BC), 4.4f * u) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                g.DrawEllipse(pen, r.X + 34 * u, r.Y + 42 * u, 32 * u, 32 * u);
+                g.DrawLine(pen, P(r, u, 50, 50), P(r, u, 50, 65));
+                g.DrawLines(pen, new[] { P(r, u, 44, 60), P(r, u, 50, 66), P(r, u, 56, 60) });
+            }
+        }
+        else if (mark != null)
+        {
+            using (var f = new Font(Glyphs.IconFont, 34 * u, GraphicsUnit.Pixel))
+            using (var b = new SolidBrush(C(0x1C74BC)))
+            using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(mark, f, b, new RectangleF(front.X, front.Y + 2 * u, front.Width, front.Height), fmt); }
+        }
+    }
+
+    static readonly string[][] marks = {
+        new[] { "Downloads", "\uE896" }, new[] { "Documents", "\uE8A5" }, new[] { "Desktop", "\uE7F4" }, new[] { "Music", "\uE8D6" }, new[] { "Pictures", "\uE8B9" }, new[] { "Videos", "\uE8B2" },
+        new[] { "Contacts", "\uE77B" }, new[] { "Favorites", "\uE734" }, new[] { "Links", "\uE71B" }, new[] { "Saved Games", "\uE7FC" }, new[] { "Searches", "\uE721" }, new[] { "3D Objects", "\uF158" } };
+
+    // a folder's picture in Files: JanOS's blue folder, with a mark for the user's own folders; a folder that has an
+    // icon of its own (its desktop.ini names one) keeps it. Null: not drawn here, ask Windows. Any thread.
+    public static Bitmap FolderPicture(string path, int size)
+    {
+        if (!On) { return null; }
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), name = Path.GetFileName(path), mark = null;
+        if (string.IsNullOrEmpty(name)) { return null; }
+        if (string.Equals(Path.GetDirectoryName(path), home, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var m in marks) { if (m[0].Equals(name, StringComparison.OrdinalIgnoreCase)) { mark = m[1]; } }
+        }
+        try
+        {
+            string ini = Path.Combine(path, "desktop.ini");
+            if (mark == null && File.Exists(ini) && Regex.IsMatch(File.ReadAllText(ini), @"^\s*Icon(Resource|File)\s*=", RegexOptions.Multiline | RegexOptions.IgnoreCase)) { return null; }
+        }
+        catch (Exception) { }
+        var bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAlias;
+            Folder(g, new RectangleF(size * 0.02f, size * 0.02f, size * 0.96f, size * 0.96f), mark);
+        }
+        return bmp;
+    }
+
+    // a glass bin; crumpled paper shows at its top when it is not empty
+    static void Trash(Graphics g, RectangleF r)
+    {
+        float u = r.Width / 100f;
+        if (TrashFull)
+        {
+            foreach (var q in new[] { new RectangleF(26, 4, 24, 22), new RectangleF(44, 1, 26, 24), new RectangleF(58, 7, 18, 18) })
+            {
+                using (var p = Theme.Round(new RectangleF(r.X + q.X * u, r.Y + q.Y * u, q.Width * u, q.Height * u), 6 * u))
+                using (var b = new LinearGradientBrush(new RectangleF(r.X, r.Y - 1, r.Width, 28 * u), Color.White, C(0xC4C6CE), LinearGradientMode.ForwardDiagonal)) { g.FillPath(b, p); }
+            }
+        }
+        using (var bin = new GraphicsPath())
+        {
+            bin.AddPolygon(new[] { P(r, u, 14, 16), P(r, u, 86, 16), P(r, u, 77, 97), P(r, u, 23, 97) });
+            using (var b = new LinearGradientBrush(new RectangleF(r.X + 12 * u, r.Y, 76 * u, r.Height), Color.FromArgb(225, 238, 240, 245), Color.FromArgb(200, 168, 172, 182), LinearGradientMode.Horizontal)) { g.FillPath(b, bin); }
+        }
+        using (var pen = new Pen(Color.FromArgb(120, 110, 114, 124), 2.2f * u))
+        {
+            for (int i = 0; i < 5; i++) { float x = 28 + i * 11, t = 32 + i * 9; g.DrawLine(pen, P(r, u, x, 26), P(r, u, t, 92)); }
+        }
+        using (var p = Theme.Round(new RectangleF(r.X + 10 * u, r.Y + 11 * u, 80 * u, 9 * u), 4.5f * u)) using (var b = new SolidBrush(C(0xF2F3F7))) { g.FillPath(b, p); }
+        using (var p = Theme.Round(new RectangleF(r.X + 10 * u, r.Y + 11 * u, 80 * u, 9 * u), 4.5f * u)) using (var pen = new Pen(Color.FromArgb(120, 120, 124, 134), Math.Max(1f, u))) { g.DrawPath(pen, p); }
+    }
+}
+
 // ---------------------------------------------------------------- settings: %LOCALAPPDATA%\JanOS\desktop.txt
 // One key=value per line, read again as soon as the file changes (janos glass writes it):
 //   glass=0-100       the Dock, from clear (0) to tinted (100)
@@ -841,6 +1759,12 @@ static class Layered
 //   dock_ends=0       no Downloads and Trash at the end of the Dock
 //   dock_size=28-96   the Dock's icons, in pixels at 100% (48); dock_magnify=0 or the size under the pointer
 //   dock_position=bottom|left|right, dock_autohide=1, dock_bounce=0, dock_dots=0, dock_recents=0
+//   dock_icons=windows  Windows' own icons as they are, instead of rounded tiles of one size
+//   win_key=start     the Windows key opens Windows' Start, not the Apps grid
+//   overview_key=0    Windows+Tab opens Windows' Task View, not Overview
+//   files=0           File Explorer instead of Files (the Dock, Windows+E, Downloads and Trash)
+//   corner_tl, corner_tr, corner_bl, corner_br=apps|overview|desktop|notices|search|lock|display   hot corners
+//   menubar_wifi=0, menubar_battery=0, menubar_search=0, menubar_sound=1   the menu bar's icons
 static class Prefs
 {
     public static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\desktop.txt");
@@ -1021,12 +1945,47 @@ static class NowPlaying
 // Every app of the Start menu, Store apps too (the shell's Applications folder), read in the background.
 static class AppIndex
 {
+    public class Entry { public string Name, Id, Target; }   // Id: shell:AppsFolder\...; Target: the program or file it opens, when known
     static readonly List<KeyValuePair<string, string>> apps = new List<KeyValuePair<string, string>>();
+    static List<Entry> entries = new List<Entry>();
+    static readonly Dictionary<string, Entry> asked = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
     static DateTime loaded = DateTime.MinValue;
     static bool loading;
     public static event Action Loaded;
 
     public static List<KeyValuePair<string, string>> Apps { get { lock (apps) { return apps.ToList(); } } }
+
+    public static List<Entry> All { get { lock (apps) { return entries.ToList(); } } }
+
+    // one app by its shell:AppsFolder\<id> path, asked of Windows directly (null: this PC does not have it)
+    public static Entry Info(string path)
+    {
+        const string root = @"shell:AppsFolder\";
+        if (path == null || !path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { return null; }
+        Entry e;
+        lock (apps)
+        {
+            e = entries.FirstOrDefault(x => x.Id.Equals(path, StringComparison.OrdinalIgnoreCase));
+            if (e != null || asked.TryGetValue(path, out e)) { return e; }
+        }
+        object shell = null, folder = null, item = null;
+        try
+        {
+            shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+            folder = shell.GetType().InvokeMember("NameSpace", BindingFlags.InvokeMethod, null, shell, new object[] { "shell:AppsFolder" });
+            item = folder.GetType().InvokeMember("ParseName", BindingFlags.InvokeMethod, null, folder, new object[] { path.Substring(root.Length) });
+            if (item != null)
+            {
+                string name = item.GetType().InvokeMember("Name", BindingFlags.GetProperty, null, item, null) as string;
+                string target = item.GetType().InvokeMember("ExtendedProperty", BindingFlags.InvokeMethod, null, item, new object[] { "System.Link.TargetParsingPath" }) as string;
+                e = new Entry { Name = name, Id = path, Target = target };
+            }
+        }
+        catch (Exception) { e = null; }
+        finally { foreach (object o in new[] { item, folder, shell }) { if (o != null) { Marshal.ReleaseComObject(o); } } }
+        lock (apps) { asked[path] = e; }
+        return e;
+    }
 
     public static void Refresh()
     {
@@ -1035,6 +1994,7 @@ static class AppIndex
         var t = new Thread(() =>
         {
             var list = new List<KeyValuePair<string, string>>();
+            var full = new List<Entry>();
             object shell = null, folder = null;
             try
             {
@@ -1045,6 +2005,9 @@ static class AppIndex
                     string name = item.Name, id = item.Path;
                     if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(id) || name.IndexOf("uninstall", StringComparison.OrdinalIgnoreCase) >= 0) { continue; }
                     list.Add(new KeyValuePair<string, string>(name, @"shell:AppsFolder\" + id));
+                    string target = null;
+                    if (id.IndexOf('!') < 0) { try { target = item.ExtendedProperty("System.Link.TargetParsingPath") as string; } catch (Exception) { } }
+                    full.Add(new Entry { Name = name, Id = @"shell:AppsFolder\" + id, Target = target });
                 }
             }
             catch (Exception ex) { Log.Write("app list: " + ex.Message); }
@@ -1053,7 +2016,7 @@ static class AppIndex
                 if (folder != null) { Marshal.ReleaseComObject(folder); }
                 if (shell != null) { Marshal.ReleaseComObject(shell); }
             }
-            lock (apps) { if (list.Count > 0) { apps.Clear(); apps.AddRange(list); } }
+            lock (apps) { if (list.Count > 0) { apps.Clear(); apps.AddRange(list); entries = full; asked.Clear(); } }
             loaded = DateTime.Now;
             loading = false;
             if (Loaded != null) { Loaded(); }
@@ -1216,18 +2179,18 @@ class SearchBox : Form
         "VPN|ms-settings:network-vpn", "Display and brightness|settings:displays", "Night Shift (warmer colors at night)|settings:displays",
         "Sound and volume|settings:sound", "Notifications|settings:notifications", "Focus (do not disturb)|settings:focus",
         "Battery & power|settings:battery", "Energy saver|settings:battery", "Storage|settings:storage",
-        "Apps (installed apps)|ms-settings:appsfeatures", "Default apps|ms-settings:defaultapps", "Login items (startup apps)|settings:loginitems",
-        "Personalization|ms-settings:personalization", "Wallpaper (background)|settings:wallpaper",
-        "Colors, accent color and dark mode|ms-settings:personalization-colors", "Themes|ms-settings:themes",
+        "Apps (installed apps)|settings:apps", "Default apps|ms-settings:defaultapps", "Login items (startup apps)|settings:loginitems",
+        "Personalization|settings:appearance", "Wallpaper (background)|settings:wallpaper",
+        "Colors, accent color and dark mode|settings:appearance", "Themes|ms-settings:themes",
         "Lock screen and screen saver|settings:lockscreen", "Fonts|ms-settings:fonts", "Mouse|settings:mouse",
         "Touchpad|ms-settings:devices-touchpad", "Keyboard|settings:keyboard", "Printers & scanners|ms-settings:printers",
         "Users & accounts|settings:users", "Sign-in options and password|ms-settings:signinoptions", "Date & time|settings:datetime",
         "Language & region|settings:language", "Privacy & security|settings:privacy", "Camera privacy|settings:privacy",
-        "Microphone privacy|settings:privacy", "Location|settings:privacy", "Windows Update|ms-settings:windowsupdate",
+        "Microphone privacy|settings:privacy", "Location|settings:privacy", "Windows Update|settings:winupdate",
         "Windows Security (antivirus)|windowsdefender:", "Accessibility|settings:accessibility", "Text size|ms-settings:easeofaccess-display",
         "About this PC|settings:about", "Family and parental controls|ms-settings:family-group", "Clipboard history|ms-settings:clipboard",
         "Multitasking and snap|ms-settings:multitasking", "Backup|ms-settings:backup", "Recovery and reset|ms-settings:recovery",
-        "Task Manager|taskmgr.exe", "Control Panel|control.exe",
+        "Hot corners|settings:dock", "Overview (all windows)|janos:overview", "Files|janos:files", "Task Manager|taskmgr.exe", "Control Panel|control.exe",
         "JanOS Settings|settings:general", "JanOS Software Update|settings:update", "Appearance, glass and accent color|settings:appearance",
         "Desktop & Dock|settings:dock", "Menu Bar|settings:menubar", "Search or Ask settings|settings:search",
         "JanOS status|janos status", "JanOS doctor (find and fix problems)|janos doctor", "Restart JanOS Desktop|restart-desktop" };
@@ -1246,6 +2209,7 @@ class SearchBox : Form
     Rectangle settingsLink;
     string fileQuery = "";
     int selected, seq, mode, scroll;
+    Point pointer;
     bool caretOn = true;
     public Action<TimeSpan> StartTimer;
     public Action<string> OpenSettings;
@@ -1291,6 +2255,8 @@ class SearchBox : Form
 
     public void Open(string text, int newMode)
     {
+        pointer = Cursor.Position;
+        on = Displays.Here;
         AppIndex.Refresh();
         mode = newMode;
         fileHits = new List<Hit>();
@@ -1345,7 +2311,7 @@ class SearchBox : Form
                     .Where(x => x.s > 0 && !appNames.Any(n => x.p[0].StartsWith(n, StringComparison.OrdinalIgnoreCase))).OrderByDescending(x => x.s).Take(mode == 3 ? 9 : 3))
                 {
                     string what = p.p[1];
-                    bool own = what.StartsWith("janos ") || what == "restart-desktop" || what.StartsWith("settings:");
+                    bool own = what.StartsWith("janos ") || what.StartsWith("janos:") || what == "restart-desktop" || what.StartsWith("settings:");
                     list.Add(new Hit { Title = p.p[0], Sub = own ? "JanOS" : "Windows Settings", Kind = own ? "JanOS" : "Setting", Icon = own ? null : DockList.SettingsApp, Run = () => OpenPage(what) });
                 }
             }
@@ -1369,7 +2335,7 @@ class SearchBox : Form
     }
 
     // 100 the same, 80 starts with it, 60 a word starts with it, 50 the initials ("vsc"), 30 somewhere inside
-    static int Score(string name, string q)
+    public static int Score(string name, string q)
     {
         if (name.Equals(q, StringComparison.OrdinalIgnoreCase)) { return 100; }
         if (name.StartsWith(q, StringComparison.OrdinalIgnoreCase)) { return 80; }
@@ -1470,11 +2436,11 @@ class SearchBox : Form
         return new Hit
         {
             Title = string.IsNullOrEmpty(name) ? Path.GetFileName(path) : name, Sub = sub, Kind = dir ? "Folder" : "File", Icon = path,
-            Run = () => Apps.Open(path), Reveal = () => Apps.Open("explorer.exe", "/select,\"" + path + "\"")
+            Run = () => { if (dir && FilesWindow.On) { FilesWindow.Open(path, FilesWindow.UiScale); } else { Apps.Open(path); } }, Reveal = () => FilesWindow.Reveal(path)
         };
     }
 
-    static string TypeName(string path)
+    public static string TypeName(string path)
     {
         string ext = Path.GetExtension(path).TrimStart('.').ToUpperInvariant();
         string[] pics = { "PNG", "JPG", "JPEG", "GIF", "BMP", "WEBP", "HEIC", "AVIF" };
@@ -1558,6 +2524,9 @@ class SearchBox : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        // Windows sends a move also when the window opens or grows under a pointer that rests
+        if (Cursor.Position == pointer) { return; }
+        pointer = Cursor.Position;
         int i = ItemAt(e.Location);
         if (i >= 0 && i != selected) { selected = i; Render(); }
     }
@@ -1650,9 +2619,10 @@ class SearchBox : Form
         }
     }
 
+    Rectangle on;       // the screen it was opened on
     Point Where(Size size)
     {
-        var area = Screen.PrimaryScreen.WorkingArea;
+        var area = Displays.Free(Displays.Again(on));
         return new Point(area.Left + (area.Width - size.Width) / 2, area.Top + area.Height / 7 - M);
     }
 
@@ -1671,7 +2641,7 @@ class SearchBox : Form
             bool sel = i == selected;
             if (sel) { using (var path = Theme.Round(r, S(12))) using (var b = new SolidBrush(Theme.Accent)) { g.FillPath(b, path); } }
             var box = new Rectangle(r.X + S(12), r.Y + (r.Height - S(36)) / 2, S(36), S(36));
-            if (hit.Icon != null) { g.DrawImage(Icons.Get(hit.Icon, S(48)), box); } else { DrawGlyph(g, hit.Kind, box); }
+            if (hit.Icon != null) { g.DrawImage(hit.Icon.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) ? Tiles.Get(hit.Icon, box.Width) : Icons.Get(hit.Icon, S(48)), box); } else { DrawGlyph(g, hit.Kind, box); }
             Color t = sel ? Color.White : ink, d = sel ? Color.FromArgb(225, 232, 245) : dim;
             float tx = box.Right + S(14), tw = r.Right - S(16) - tx;
             using (var tb = new SolidBrush(t))
@@ -1711,7 +2681,7 @@ class SearchBox : Form
                     using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(24, 0, 0, 0))) { g.FillPath(b, path); }
                 }
                 int ic = S(64);
-                g.DrawImage(Icons.Get(grid[i].Value, ic), new Rectangle(cell.X + (cw - ic) / 2, cell.Y + S(10), ic, ic));
+                g.DrawImage(Tiles.Get(grid[i].Value, ic), new Rectangle(cell.X + (cw - ic) / 2, cell.Y + S(10), ic, ic));
                 g.DrawString(grid[i].Key, gridFont, tb, new RectangleF(cell.X + S(4), cell.Y + S(80), cw - S(8), gridFont.GetHeight(g) + 2), fmt);
             }
         }
@@ -1804,7 +2774,7 @@ class Notice : Form
         TopMost = true;
         DoubleBuffered = true;
         Size = new Size(S(320), S(66));
-        var area = Screen.PrimaryScreen.WorkingArea;
+        var area = Displays.Free(Displays.Main);
         Location = new Point(area.Right - Width - S(12), area.Top + S(10));
         close.Tick += (s, e) => Close();
         close.Start();
@@ -1859,6 +2829,7 @@ static class Motion
         get
         {
             if (Program.Hidden && !Program.MotionTest) { return true; }   // pictures of hidden previews show the end state (-motion: they move, for tests)
+            if (Program.GenieTest) { return false; }
             if (Environment.TickCount - checkedAt > 3000)
             {
                 checkedAt = Environment.TickCount;
@@ -1958,7 +2929,1323 @@ class Anims
         return a.Value;
     }
     public void Wake() { Motion.Run(step); }
-    public void Clear() { all.Clear(); }
+}
+
+// ---------------------------------------------------------------- notices: %LOCALAPPDATA%\JanOS\notices.txt
+// JanOS's own notifications (timers, JanOS updates, JanOS Protect, Windows updates), oldest first, one a line:
+// time (ticks) TAB app TAB title TAB text TAB what a click opens. JanOS's PowerShell part writes here too.
+static class NoticeBoard
+{
+    public class Item { public DateTime When; public string App, Title, Text, Open, Line; }
+    static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JanOS");
+    public static readonly string FilePath = Path.Combine(Dir, "notices.txt");
+    static readonly string SeenFile = Path.Combine(Dir, "notices-seen.txt");
+    public static event Action Changed;     // on a pool thread
+    public static bool Test;                // a preview: reads the notices, changes nothing
+    static FileSystemWatcher watcher;
+    static List<Item> items = new List<Item>();
+    static DateTime seen = DateTime.MinValue;                                               // everything up to here was seen
+    static readonly Dictionary<string, DateTime> seenOn = new Dictionary<string, DateTime>();   // and later ones, by page of JanOS Settings
+    static readonly object gate = new object();
+
+    public static void Watch()
+    {
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            long t;
+            foreach (string line in File.Exists(SeenFile) ? File.ReadAllLines(SeenFile) : new string[0])
+            {
+                var p = line.Split('\t');
+                if (!long.TryParse(p[p.Length - 1].Trim(), out t)) { continue; }
+                if (p.Length == 1) { seen = new DateTime(t); } else { seenOn[p[0]] = new DateTime(t); }
+            }
+            Read();
+            watcher = new FileSystemWatcher(Dir, "notices.txt") { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName };
+            FileSystemEventHandler on = (s, e) => { Thread.Sleep(60); Read(); Fire(); };
+            watcher.Changed += on;
+            watcher.Created += on;
+            watcher.Deleted += on;
+            watcher.EnableRaisingEvents = true;
+        }
+        catch (Exception ex) { Log.Write("notices: " + ex.Message); }
+    }
+
+    static void Fire() { var c = Changed; if (c != null) { try { c(); } catch (Exception) { } } }
+
+    static void Read()
+    {
+        var list = new List<Item>();
+        try
+        {
+            if (File.Exists(FilePath))
+            {
+                foreach (string line in File.ReadAllLines(FilePath))
+                {
+                    var p = line.Split('\t');
+                    long t;
+                    if (p.Length < 4 || !long.TryParse(p[0], out t)) { continue; }
+                    list.Add(new Item { When = new DateTime(t), App = p[1], Title = p[2], Text = p[3], Open = p.Length > 4 ? p[4] : "", Line = line });
+                }
+            }
+        }
+        catch (IOException) { return; }   // being written: the watcher comes back
+        catch (Exception ex) { Log.Write("notices: " + ex.Message); }
+        list.Reverse();
+        lock (gate) { items = list; }
+    }
+
+    // newest first
+    public static List<Item> All() { lock (gate) { return items.ToList(); } }
+    public static bool Unread { get { lock (gate) { return items.Any(IsNew); } } }
+
+    // the page of JanOS Settings a notice is about, or null
+    static string PageOf(Item i) { return i.Open.StartsWith("settings:", StringComparison.Ordinal) ? i.Open.Substring(9) : null; }
+    static bool IsNew(Item i)
+    {
+        DateTime t;
+        string page = PageOf(i);
+        return i.When > seen && !(page != null && seenOn.TryGetValue(page, out t) && i.When <= t);
+    }
+
+    // the ones about this PC: how many of them each page of JanOS Settings has, and the page of the newest
+    public static Dictionary<string, int> UnreadPages
+    {
+        get { lock (gate) { return items.Where(i => PageOf(i) != null && IsNew(i)).GroupBy(PageOf).ToDictionary(p => p.Key, p => p.Count()); } }
+    }
+    public static string UnreadPage { get { lock (gate) { return items.Where(IsNew).Select(PageOf).FirstOrDefault(p => p != null); } } }
+
+    static string Clean(string s) { return (s ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim(); }
+
+    public static void Add(string app, string title, string text, string open)
+    {
+        if (Test) { return; }
+        try
+        {
+            lock (gate)
+            {
+                Directory.CreateDirectory(Dir);
+                string line = string.Join("\t", new[] { DateTime.Now.Ticks.ToString(CultureInfo.InvariantCulture), Clean(app), Clean(title), Clean(text), Clean(open) });
+                var lines = File.Exists(FilePath) ? File.ReadAllLines(FilePath).ToList() : new List<string>();
+                lines.Add(line);
+                if (lines.Count > 60) { lines = lines.Skip(lines.Count - 40).ToList(); }
+                File.WriteAllLines(FilePath, lines.ToArray(), new UTF8Encoding(false));
+            }
+            Read();
+            Fire();
+        }
+        catch (Exception ex) { Log.Write("notice not kept: " + ex.Message); }
+    }
+
+    public static void Remove(Item it)
+    {
+        if (Test) { return; }
+        try
+        {
+            lock (gate)
+            {
+                var lines = File.Exists(FilePath) ? File.ReadAllLines(FilePath).ToList() : new List<string>();
+                lines.Remove(it.Line);
+                File.WriteAllLines(FilePath, lines.ToArray(), new UTF8Encoding(false));
+            }
+            Read();
+            Fire();
+        }
+        catch (Exception ex) { Log.Write("notice not removed: " + ex.Message); }
+    }
+
+    public static void Clear()
+    {
+        if (Test) { return; }
+        try { lock (gate) { File.WriteAllText(FilePath, ""); } Read(); Fire(); }
+        catch (Exception ex) { Log.Write("notices not cleared: " + ex.Message); }
+    }
+
+    // page: only the notices about this page of JanOS Settings, which is open now
+    public static void MarkSeen(string page = null)
+    {
+        string text;
+        lock (gate)
+        {
+            if (page == null) { seen = DateTime.Now; seenOn.Clear(); }
+            else if (items.Any(i => PageOf(i) == page && IsNew(i))) { seenOn[page] = DateTime.Now; }
+            else { return; }
+            text = string.Join("\n", new[] { seen.Ticks.ToString(CultureInfo.InvariantCulture) }.Concat(seenOn.Select(p => p.Key + "\t" + p.Value.Ticks.ToString(CultureInfo.InvariantCulture))));
+        }
+        if (!Test) { try { File.WriteAllText(SeenFile, text); } catch (Exception) { } }
+        Fire();
+    }
+}
+
+// ---------------------------------------------------------------- the red numbers in JanOS Settings and on its icon in the Dock
+// A number is something real: notices about a page that was not opened since, Windows updates that wait, a new JanOS.
+// Notices go when their page is opened; updates stay until they are installed.
+static class Badges
+{
+    public static event Action Changed;     // on any thread
+    static readonly string[] General = { "update", "winupdate", "storage", "about", "apps", "datetime", "language", "loginitems" };   // the pages inside General
+    static volatile int windows;
+    static volatile string janos;           // the newer JanOS release, or null
+    static DateTime looked;
+
+    // Windows updates that wait (a restart that finishes them counts as one)
+    public static int Windows { set { if (windows != value) { windows = value; Fire(); } } }
+    public static string JanOS { set { if (janos != value) { janos = value; Fire(); } } }
+
+    static void Fire() { var c = Changed; if (c != null) { try { c(); } catch (Exception) { } } }
+
+    static int One(Dictionary<string, int> notices, string page)
+    {
+        int n;
+        notices.TryGetValue(page, out n);
+        return Math.Max(n, page == "winupdate" ? windows : page == "update" && janos != null ? 1 : 0);   // a notice about the same updates is not counted twice
+    }
+
+    // the number on every page that has one; General has its pages' numbers together, as on a Mac
+    public static Dictionary<string, int> All()
+    {
+        var notices = NoticeBoard.UnreadPages;
+        var all = new[] { "update", "winupdate" }.Concat(notices.Keys).Distinct().ToDictionary(p => p, p => One(notices, p));
+        int inside = all.Where(p => p.Key == "general" || General.Contains(p.Key)).Sum(p => p.Value);
+        all["general"] = inside;
+        return all.Where(p => p.Value > 0).ToDictionary(p => p.Key, p => p.Value);
+    }
+
+    // everything once: General, and the pages outside it
+    public static int Total { get { return All().Where(p => !General.Contains(p.Key)).Sum(p => p.Value); } }
+
+    // the JanOS release that janos update check (the weekly task) has noted, when it is newer than this one
+    public static string NewerJanOS(string noted, string mine)
+    {
+        Version a, b;
+        return Version.TryParse(noted ?? "", out a) && Version.TryParse(mine ?? "", out b) && a > b ? noted : null;
+    }
+
+    public static void ReadJanOS() { JanOS = NewerJanOS(Program.StateValue("UpdateNotified"), Program.JanOSVersion()); }
+
+    // on a pool thread: what Windows Update knows already, without the internet (about 3 s), at most every 6 hours
+    public static void Look(bool now = false)
+    {
+        ReadJanOS();
+        if (!now && DateTime.Now - looked < TimeSpan.FromHours(6)) { return; }
+        looked = DateTime.Now;
+        try { Windows = Math.Max(WinUpdate.Find(false).Count, WinUpdate.RestartNeeded ? 1 : 0); } catch (Exception ex) { Log.Write("waiting updates: " + ex.Message); }
+    }
+
+    // a red pill with the number; at says where its top left corner goes, once its width is known. Returns that width
+    public static float Draw(Graphics g, int n, float h, Func<float, PointF> at)
+    {
+        if (n <= 0) { return 0; }
+        string t = n > 99 ? "99+" : n.ToString(CultureInfo.CurrentCulture);
+        using (var f = new Font("Segoe UI Semibold", h * 0.68f, GraphicsUnit.Pixel))
+        using (var fmt = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            float w = Math.Max(h, g.MeasureString(t, f, PointF.Empty, StringFormat.GenericTypographic).Width + h * 0.6f);
+            var box = new RectangleF(at(w), new SizeF(w, h));
+            using (var p = Theme.Round(box, h / 2)) using (var b = new SolidBrush(Color.FromArgb(255, 59, 48))) { g.FillPath(b, p); }
+            g.DrawString(t, f, Brushes.White, new RectangleF(box.X, box.Y - h * 0.02f, box.Width, box.Height), fmt);
+            return w;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- notices JanOS gives by itself
+// Every 30 minutes (and soon after sign-in), only reading: a notice when the system drive is almost full, or when
+// Microsoft Defender's real-time protection is off. Each at most once a day. JanOS changes nothing itself.
+static class Checks
+{
+    static System.Threading.Timer timer;
+
+    public static void Start() { timer = new System.Threading.Timer(_ => Run(), null, 90000, 30 * 60000); }
+
+    static bool Once(string key)
+    {
+        string today = DateTime.Today.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        if (Prefs.Get(key, "") == today) { return false; }
+        Prefs.Set(key, today);
+        return true;
+    }
+
+    static void Run()
+    {
+        Badges.Look();
+        try
+        {
+            var d = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
+            if (d.TotalSize > 0 && (d.AvailableFreeSpace < d.TotalSize / 10 || d.AvailableFreeSpace < 5L << 30) && Once("notice_storage"))
+            {
+                NoticeBoard.Add("Storage", "Your disk is almost full", ThisPC.Size(d.AvailableFreeSpace) + " free on " + d.Name.TrimEnd('\\') + ". Empty the Trash or remove files you do not need.", "settings:storage");
+            }
+            var df = Privacy.Defender();
+            object rt;
+            if (df != null && df.TryGetValue("RealTimeProtectionEnabled", out rt) && rt is bool && !(bool)rt && Once("notice_defender"))
+            {
+                NoticeBoard.Add("JanOS Protect", "Real-time protection is off", "Microsoft Defender is not scanning files as they open. Turn it back on in Windows Security.", "settings:privacy");
+            }
+        }
+        catch (Exception ex) { Log.Write("checks: " + ex.Message); }
+    }
+}
+
+// ---------------------------------------------------------------- weather (Open-Meteo, only once a city is chosen)
+// weather_place=Name|latitude|longitude in desktop.txt. JanOS sends Open-Meteo the city's name once (to find it),
+// then only its coordinates, at most every 30 minutes while Notification Center shows the Weather widget.
+static class Weather
+{
+    public class Now { public string Place; public double Temp, High, Low; public int Code; public bool Day; public DateTime At; }
+    static Now last;
+    static bool busy;
+
+    public static string Place { get { var p = Prefs.Get("weather_place", "").Split('|'); return p.Length == 3 ? p[0] : null; } }
+    public static bool Metric { get { try { return new RegionInfo(CultureInfo.CurrentCulture.Name).IsMetric; } catch (Exception) { return true; } } }
+
+    static string Fetch(string url)
+    {
+        System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;   // TLS 1.2
+        var r = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+        r.UserAgent = "JanOS";
+        r.Timeout = 10000;
+        using (var resp = r.GetResponse())
+        using (var s = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) { return s.ReadToEnd(); }
+    }
+
+    static double Num(string json, string name)
+    {
+        var m = Regex.Match(json, "\"" + name + "\"\\s*:\\s*\\[?\\s*(-?[0-9.]+)");
+        return m.Success ? double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : double.NaN;
+    }
+
+    // finds a city by name; null when Open-Meteo knows none
+    public static string Find(string city)
+    {
+        string json = Fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&format=json&name=" + Uri.EscapeDataString(city.Trim()));
+        int at = json.IndexOf("\"results\"", StringComparison.Ordinal);
+        if (at < 0) { return null; }
+        json = json.Substring(at);
+        var name = Regex.Match(json, "\"name\"\\s*:\\s*\"([^\"]*)\"");
+        double lat = Num(json, "latitude"), lon = Num(json, "longitude");
+        if (!name.Success || double.IsNaN(lat) || double.IsNaN(lon)) { return null; }
+        return name.Groups[1].Value.Replace("|", " ") + "|" + lat.ToString(CultureInfo.InvariantCulture) + "|" + lon.ToString(CultureInfo.InvariantCulture);
+    }
+
+    // the last reading (null before the first); a new one is asked for in the background when it is old
+    public static Now Get(Action arrived)
+    {
+        var p = Prefs.Get("weather_place", "").Split('|');
+        if (p.Length != 3) { return null; }
+        var l = last;
+        if (l != null && l.Place == p[0] && (DateTime.Now - l.At).TotalMinutes < 30) { return l; }
+        if (busy) { return l != null && l.Place == p[0] ? l : null; }
+        busy = true;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                string json = Fetch("https://api.open-meteo.com/v1/forecast?latitude=" + p[1] + "&longitude=" + p[2] +
+                    "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto" +
+                    (Metric ? "" : "&temperature_unit=fahrenheit"));
+                int c = json.IndexOf("\"current\":", StringComparison.Ordinal), d = json.IndexOf("\"daily\":", StringComparison.Ordinal);
+                string cur = c >= 0 ? json.Substring(c) : json, day = d >= 0 ? json.Substring(d) : json;
+                last = new Now { Place = p[0], Temp = Num(cur, "temperature_2m"), Code = (int)Num(cur, "weather_code"), Day = Num(cur, "is_day") != 0,
+                    High = Num(day, "temperature_2m_max"), Low = Num(day, "temperature_2m_min"), At = DateTime.Now };
+            }
+            catch (Exception ex) { Log.Write("weather: " + ex.Message); }
+            busy = false;
+            if (arrived != null) { arrived(); }
+        });
+        return l != null && l.Place == p[0] ? l : null;
+    }
+
+    public static string Text(int code)
+    {
+        if (code == 0) { return "Clear"; }
+        if (code == 1) { return "Mostly Clear"; }
+        if (code == 2) { return "Partly Cloudy"; }
+        if (code == 3) { return "Cloudy"; }
+        if (code == 45 || code == 48) { return "Fog"; }
+        if (code >= 51 && code <= 57) { return "Drizzle"; }
+        if (code >= 61 && code <= 67) { return "Rain"; }
+        if (code >= 71 && code <= 77) { return "Snow"; }
+        if (code >= 80 && code <= 82) { return "Showers"; }
+        if (code == 85 || code == 86) { return "Snow Showers"; }
+        if (code >= 95) { return "Thunderstorms"; }
+        return "";
+    }
+}
+
+// ---------------------------------------------------------------- Windows Settings goes to JanOS Settings
+// When Windows Settings comes to the front (Windows+I, a link in an app, the Start menu) and JanOS did not open it,
+// JanOS moves it out of sight, reads which page it shows (the page names Windows gives screen readers), closes it and
+// opens the same page in JanOS Settings. A page JanOS does not have yet shows a page that offers Windows Settings,
+// which then comes back where it was. Off with settings_redirect=0.
+static class WinSettings
+{
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Native.RECT r);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    delegate bool ChildProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, ChildProc p, IntPtr l);
+
+    public static DateTime AllowUntil = DateTime.MinValue;    // JanOS opened a Windows Settings page itself
+    static readonly HashSet<IntPtr> allowed = new HashSet<IntPtr>();
+    static IntPtr held, busy;
+    static Rectangle heldAt;
+    public static string HeldPage;
+
+    public static bool On { get { return Prefs.Get("settings_redirect", "1") != "0"; } }
+
+    static bool IsSettingsProcess(IntPtr h)
+    {
+        uint pid;
+        Native.GetWindowThreadProcessId(h, out pid);
+        try { using (var p = Process.GetProcessById((int)pid)) { return p.ProcessName.Equals("SystemSettings", StringComparison.OrdinalIgnoreCase); } }
+        catch (Exception) { return false; }
+    }
+
+    static bool IsSettings(IntPtr h)
+    {
+        if (IsSettingsProcess(h)) { return true; }
+        if (Apps.ClassOf(h) != "ApplicationFrameWindow") { return false; }
+        bool found = false;
+        EnumChildWindows(h, (c, l) =>
+        {
+            if (IsSettingsProcess(c)) { found = true; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    // from the menu bar, when a window comes to the front
+    public static void Front(IntPtr h, Control ui, float scale) { Front(h, ui, scale, 0); }
+
+    static void Front(IntPtr h, Control ui, float scale, int again)
+    {
+        if (!On || h == IntPtr.Zero || h == busy) { return; }
+        try
+        {
+            if (allowed.Contains(h)) { if (IsWindow(h)) { return; } allowed.Remove(h); }
+            if (!IsSettings(h))
+            {
+                // a starting Windows Settings shows its frame before its page: look again a little later
+                if (again < 30 && Apps.ClassOf(h) == "ApplicationFrameWindow")
+                {
+                    var t = new System.Windows.Forms.Timer { Interval = 150 };
+                    t.Tick += (s, e) => { t.Stop(); t.Dispose(); if (Native.GetForegroundWindow() == h) { Front(h, ui, scale, again + 1); } };
+                    t.Start();
+                }
+                return;
+            }
+            if (DateTime.Now < AllowUntil && h != held) { allowed.Add(h); return; }
+            busy = h;
+            Native.RECT r;
+            if (h != held && GetWindowRect(h, out r)) { heldAt = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom); }
+            SetWindowPos(h, IntPtr.Zero, -32000, -32000, 0, 0, 0x0001 | 0x0004 | 0x0010);   // out of sight: no size, no z-order, no activation
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var crumbs = Crumbs(h);
+                ui.BeginInvoke(new Action(() =>
+                {
+                    busy = IntPtr.Zero;
+                    string page = Map(crumbs);
+                    Log.Write("Windows Settings opened at " + (crumbs.Count > 0 ? string.Join(" > ", crumbs) : "its first page") + ": JanOS Settings " + (page ?? "has no such page yet"));
+                    if (page != null)
+                    {
+                        if (held == h) { held = IntPtr.Zero; }
+                        Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero);
+                        SettingsWindow.Show(page, scale);
+                    }
+                    else
+                    {
+                        if (held != IntPtr.Zero && held != h) { CloseHeld(); }
+                        held = h;
+                        HeldPage = crumbs.Count > 0 ? string.Join(" \u203A ", crumbs) : "Windows Settings";
+                        SettingsWindow.Show("elsewhere", scale);
+                    }
+                }));
+            });
+        }
+        catch (Exception ex) { busy = IntPtr.Zero; Log.Write("Windows Settings: " + ex.Message); }
+    }
+
+    // "Open in Windows Settings": the window comes back where it was, and stays
+    public static void ShowHeld()
+    {
+        var h = held;
+        held = IntPtr.Zero;
+        if (h == IntPtr.Zero || !IsWindow(h)) { AllowUntil = DateTime.Now.AddSeconds(15); Apps.Open("ms-settings:"); return; }
+        allowed.Add(h);
+        SetWindowPos(h, IntPtr.Zero, heldAt.X, heldAt.Y, 0, 0, 0x0001 | 0x0004);
+        Native.ShowWindow(h, 9);
+        Native.SetForegroundWindow(h);
+    }
+
+    public static void CloseHeld()
+    {
+        var h = held;
+        held = IntPtr.Zero;
+        if (h != IntPtr.Zero && IsWindow(h)) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
+    }
+
+    // the page's path, as Windows Settings shows it above the page ("Privacy & security", "Camera")
+    static List<string> Crumbs(IntPtr h)
+    {
+        var list = new List<string>();
+        try
+        {
+            var client = Assembly.Load("UIAutomationClient, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
+            var types = Assembly.Load("UIAutomationTypes, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
+            var ae = client.GetType("System.Windows.Automation.AutomationElement");
+            object el = ae.GetMethod("FromHandle").Invoke(null, new object[] { h });
+            object cls = ae.GetField("ClassNameProperty").GetValue(null);
+            object cond = Activator.CreateInstance(client.GetType("System.Windows.Automation.PropertyCondition"), cls, "Microsoft.UI.Xaml.Controls.BreadcrumbBarItem");
+            object scope = Enum.ToObject(types.GetType("System.Windows.Automation.TreeScope"), 4);   // descendants
+            var current = ae.GetProperty("Current");
+            for (int i = 0; i < 25 && list.Count == 0; i++)
+            {
+                var found = ae.GetMethod("FindAll").Invoke(el, new[] { scope, cond }) as System.Collections.IEnumerable;
+                if (found != null)
+                {
+                    foreach (object e in found)
+                    {
+                        object info = current.GetValue(e, null);
+                        string name = info.GetType().GetProperty("Name").GetValue(info, null) as string;
+                        if (!string.IsNullOrEmpty(name)) { list.Add(name.Trim()); }
+                    }
+                }
+                if (list.Count == 0) { Thread.Sleep(120); }
+            }
+        }
+        catch (Exception ex) { Log.Write("Windows Settings page: " + (ex.InnerException ?? ex).Message); }
+        return list;
+    }
+
+    // Windows Settings' page names (English) and the JanOS Settings page with the same settings
+    static readonly Dictionary<string, string> Pages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+        { "Home", "general" }, { "System", "general" }, { "Display", "displays" }, { "Night light", "displays" }, { "Sound", "sound" },
+        { "Volume mixer", "sound" }, { "Notifications", "notifications" }, { "Focus", "focus" }, { "Power & battery", "battery" },
+        { "Power", "battery" }, { "Battery", "battery" }, { "Storage", "storage" }, { "About", "about" },
+        { "Bluetooth & devices", "bluetooth" }, { "Devices", "bluetooth" }, { "Mouse", "mouse" },
+        { "Network & internet", "network" }, { "Wi-Fi", "wifi" }, { "Ethernet", "network" }, { "Proxy", "network" },
+        { "Personalization", "appearance" }, { "Background", "wallpaper" }, { "Colors", "appearance" }, { "Themes", "appearance" },
+        { "Lock screen", "lockscreen" }, { "Taskbar", "dock" }, { "Start", "dock" },
+        { "Apps", "apps" }, { "Installed apps", "apps" }, { "Apps & features", "apps" }, { "Startup", "loginitems" },
+        { "Accounts", "users" }, { "Your info", "users" }, { "Other users", "users" }, { "Sign-in options", "users" },
+        { "Time & language", "datetime" }, { "Date & time", "datetime" }, { "Language & region", "language" }, { "Typing", "keyboard" },
+        { "Accessibility", "accessibility" }, { "Privacy & security", "privacy" }, { "Camera", "privacy" }, { "Microphone", "privacy" },
+        { "Location", "privacy" }, { "Windows Security", "privacy" },
+        { "Windows Update", "winupdate" }, { "Update history", "winupdate" } };
+
+    static string Map(List<string> crumbs)
+    {
+        if (crumbs.Count == 0) { return "general"; }
+        string page;
+        return Pages.TryGetValue(crumbs[crumbs.Count - 1], out page) ? page : null;
+    }
+}
+
+// ---------------------------------------------------------------- Windows Update, read through Windows' own update agent
+static class WinUpdate
+{
+    public class Entry { public string Title; public DateTime When; public int Result; public long Size; }
+    public class State { public DateTime LastCheck; public bool Restart; public List<Entry> History = new List<Entry>(); }
+
+    static object Call(object o, string name, params object[] args) { return o.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, o, args); }
+    static object Prop(object o, string name, params object[] args) { return o.GetType().InvokeMember(name, BindingFlags.GetProperty, null, o, args); }
+
+    static object Session()
+    {
+        object s = Activator.CreateInstance(Type.GetTypeFromProgID("Microsoft.Update.Session"));
+        s.GetType().InvokeMember("ClientApplicationID", BindingFlags.SetProperty, null, s, new object[] { "JanOS" });
+        return s;
+    }
+
+    public static bool RestartNeeded
+    {
+        get
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")) { if (k != null) { return true; } }
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending")) { return k != null; }
+        }
+    }
+
+    // what is fast to read: the last check, whether Windows waits for a restart, and the last updates
+    public static State Read()
+    {
+        var st = new State { Restart = RestartNeeded };
+        try
+        {
+            object au = Activator.CreateInstance(Type.GetTypeFromProgID("Microsoft.Update.AutoUpdate"));
+            object r = Prop(au, "Results");
+            object d = Prop(r, "LastSearchSuccessDate");
+            if (d is DateTime) { st.LastCheck = ((DateTime)d).ToLocalTime(); }
+        }
+        catch (Exception ex) { Log.Write("windows update last check: " + ex.Message); }
+        object searcher = Call(Session(), "CreateUpdateSearcher");
+        int total = Convert.ToInt32(Call(searcher, "GetTotalHistoryCount"));
+        if (total > 0)
+        {
+            object hist = Call(searcher, "QueryHistory", 0, Math.Min(total, 25));
+            int n = Convert.ToInt32(Prop(hist, "Count"));
+            for (int i = 0; i < n; i++)
+            {
+                object e = Prop(hist, "Item", i);
+                string t = Convert.ToString(Prop(e, "Title"));
+                if (string.IsNullOrEmpty(t)) { continue; }
+                st.History.Add(new Entry { Title = t, When = ((DateTime)Prop(e, "Date")).ToLocalTime(), Result = Convert.ToInt32(Prop(e, "ResultCode")) });
+            }
+        }
+        return st;
+    }
+
+    // what Windows Update offers now (can take a minute); not online: what it found the last time it looked by itself
+    public static List<Entry> Find(bool online = true)
+    {
+        var list = new List<Entry>();
+        object searcher = Call(Session(), "CreateUpdateSearcher");
+        searcher.GetType().InvokeMember("Online", BindingFlags.SetProperty, null, searcher, new object[] { online });
+        object result = Call(searcher, "Search", "IsInstalled=0 and IsHidden=0");
+        object ups = Prop(result, "Updates");
+        int n = Convert.ToInt32(Prop(ups, "Count"));
+        for (int i = 0; i < n; i++)
+        {
+            object u = Prop(ups, "Item", i);
+            long size = 0;
+            try { size = Convert.ToInt64(Prop(u, "MaxDownloadSize")); } catch (Exception) { }
+            list.Add(new Entry { Title = Convert.ToString(Prop(u, "Title")), Size = size });
+        }
+        return list;
+    }
+
+    public static string ResultText(int code)
+    {
+        switch (code)
+        {
+            case 1: return "Installing";
+            case 2: return "Installed";
+            case 3: return "Installed, with errors";
+            case 4: return "Failed";
+            case 5: return "Stopped";
+            default: return "";
+        }
+    }
+}
+
+// ---------------------------------------------------------------- installed apps (Windows' uninstall list)
+static class Installed
+{
+    public class App { public string Name, Publisher, Version, Uninstall, Key; public long Bytes; public DateTime Date; public bool Machine; }
+
+    public static List<App> List()
+    {
+        var all = new Dictionary<string, App>(StringComparer.OrdinalIgnoreCase);
+        var places = new List<KeyValuePair<RegistryKey, string>> {
+            new KeyValuePair<RegistryKey, string>(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            new KeyValuePair<RegistryKey, string>(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            new KeyValuePair<RegistryKey, string>(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall") };
+        foreach (var place in places)
+        {
+            try
+            {
+                using (var root = place.Key.OpenSubKey(place.Value))
+                {
+                    if (root == null) { continue; }
+                    foreach (string sub in root.GetSubKeyNames())
+                    {
+                        using (var k = root.OpenSubKey(sub))
+                        {
+                            if (k == null) { continue; }
+                            string name = Convert.ToString(k.GetValue("DisplayName", "")).Trim();
+                            string un = Convert.ToString(k.GetValue("UninstallString", "")).Trim();
+                            if (name.Length == 0 || un.Length == 0) { continue; }
+                            if (Convert.ToString(k.GetValue("SystemComponent", "0")) == "1" || k.GetValue("ParentKeyName") != null) { continue; }
+                            var a = new App { Name = name, Publisher = Convert.ToString(k.GetValue("Publisher", "")).Trim(), Version = Convert.ToString(k.GetValue("DisplayVersion", "")).Trim(),
+                                Uninstall = un, Key = sub, Machine = place.Key == Registry.LocalMachine };
+                            try { a.Bytes = Convert.ToInt64(k.GetValue("EstimatedSize", 0)) * 1024; } catch (Exception) { }
+                            DateTime d;
+                            if (DateTime.TryParseExact(Convert.ToString(k.GetValue("InstallDate", "")), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d)) { a.Date = d; }
+                            if (!all.ContainsKey(name)) { all[name] = a; }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { Log.Write("installed apps: " + ex.Message); }
+        }
+        return all.Values.OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+    }
+
+    // runs the app's own uninstaller (Windows asks for administrator rights when it needs them); returns when it ends
+    public static string Remove(App a)
+    {
+        string cmd = a.Uninstall, exe, args;
+        if (cmd.StartsWith("\"", StringComparison.Ordinal))
+        {
+            int end = cmd.IndexOf('"', 1);
+            exe = end > 0 ? cmd.Substring(1, end - 1) : cmd.Trim('"');
+            args = end > 0 ? cmd.Substring(end + 1).Trim() : "";
+        }
+        else
+        {
+            int at = cmd.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            exe = at > 0 ? cmd.Substring(0, at + 4) : cmd;
+            args = at > 0 ? cmd.Substring(at + 4).Trim() : "";
+        }
+        if (Path.GetFileName(exe).Equals("MsiExec.exe", StringComparison.OrdinalIgnoreCase)) { args = Regex.Replace(args, @"(?i)/I\s*\{", "/X{"); }
+        try
+        {
+            using (var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = true }))
+            {
+                if (p != null) { p.WaitForExit(30 * 60000); }
+            }
+            return null;
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            if (ex.NativeErrorCode == 1223) { return "Nothing was removed: Windows did not get administrator rights."; }
+            return "The uninstaller of " + a.Name + " did not start: " + ex.Message;
+        }
+        catch (Exception ex) { return "The uninstaller of " + a.Name + " did not start: " + ex.Message; }
+    }
+}
+
+// ---------------------------------------------------------------- Notification Center
+// Opens from the clock in the menu bar, at the right of the screen: JanOS's notifications, then widgets (calendar,
+// weather, clock, battery, system, storage, security). It slides in, reads its widgets' data in the background, and
+// redraws once a second only while it shows.
+class NotificationCenter : Form
+{
+    readonly float scale;
+    readonly Font head, bold, font, small, tiny, huge, big;
+    readonly List<KeyValuePair<Rectangle, Action>> hits = new List<KeyValuePair<Rectangle, Action>>();
+    readonly List<KeyValuePair<Rectangle, NoticeBoard.Item>> cards = new List<KeyValuePair<Rectangle, NoticeBoard.Item>>();
+    readonly Anim show = new Anim(0);
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 1000 };
+    bool closing, reading;
+    DateTime hidden = DateTime.MinValue;
+    int scroll, contentH, ticks;
+    Point mouse = new Point(-1, -1);
+    NoticeBoard.Item hovered;
+    Bitmap content, last;
+    public Action<string> OpenSettings;
+    public static NotificationCenter Current;
+
+    // widget data, read in the background
+    int cpu = -1, memory = -1;
+    long driveFree = -1, driveSize;
+    bool? defender, firewall, protect;
+    DateTime securityAt = DateTime.MinValue;
+
+    public static readonly string[] WidgetKeys = { "calendar", "weather", "clock", "battery", "system", "storage", "security" };
+    public static readonly string[] WidgetNames = { "Calendar", "Weather", "Clock", "Battery", "System", "Storage", "Security" };
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+    int M { get { return S(24); } }
+    int W { get { return S(356); } }
+
+    public NotificationCenter(float scale)
+    {
+        this.scale = scale;
+        Current = this;
+        Text = "JanOS Notification Center";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        KeyPreview = true;
+        head = new Font("Segoe UI Semibold", S(15), GraphicsUnit.Pixel);
+        bold = new Font("Segoe UI Semibold", S(13.5f), GraphicsUnit.Pixel);
+        font = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI", S(12), GraphicsUnit.Pixel);
+        tiny = new Font("Segoe UI Semibold", S(10.5f), GraphicsUnit.Pixel);
+        big = new Font("Segoe UI Semibold", S(24), GraphicsUnit.Pixel);
+        huge = new Font("Segoe UI Light", S(40), GraphicsUnit.Pixel);
+        Deactivate += (s, e) => { if (!Program.Hidden) { Close(true); } };
+        tick.Tick += (s, e) =>
+        {
+            if (!Visible || closing) { return; }
+            ticks++;
+            if (ticks % 5 == 0) { ReadData(); }
+            if (Shows("clock") || ticks % 5 == 0) { Render(); }
+        };
+        NoticeBoard.Changed += () => { try { if (IsHandleCreated && Visible) { BeginInvoke(new Action(Render)); } } catch (Exception) { } };
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80; return cp; } }   // layered, tool window
+    protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
+
+    public bool JustHidden { get { return (DateTime.Now - hidden).TotalMilliseconds < 350; } }
+
+    public static List<string> Widgets()
+    {
+        string v = Prefs.Get("widgets", "calendar,weather,battery,system,storage,security,clock");
+        return v.Split(',').Select(w => w.Trim().ToLowerInvariant()).Where(w => WidgetKeys.Contains(w)).Distinct().ToList();
+    }
+    static bool Shows(string key) { return Widgets().Contains(key); }
+
+    Rectangle on;       // the screen it is on
+    public void Open(Rectangle screen)
+    {
+        on = screen;
+        closing = false;
+        scroll = 0;
+        hovered = null;
+        show.Set(0);
+        ReadData();
+        Render();
+        Show();
+        if (!Program.Hidden) { Activate(); Native.SetForegroundWindow(Handle); }
+        if (show.Go(1, 240, true)) { Motion.Run(() => { if (!Visible || closing) { return false; } Compose(); return show.Moving; }); } else { show.Set(1); Compose(); }
+        ticks = 0;
+        tick.Start();
+        NoticeBoard.MarkSeen();
+    }
+
+    public void Close(bool animated)
+    {
+        if (!Visible || closing) { return; }
+        hidden = DateTime.Now;
+        tick.Stop();
+        if (!animated || Motion.Reduced) { Hide(); return; }
+        closing = true;
+        show.Go(0, 160);
+        Motion.Run(() =>
+        {
+            if (!Visible) { closing = false; return false; }
+            Compose();
+            if (show.Moving) { return true; }
+            Hide();
+            closing = false;
+            return false;
+        });
+    }
+
+    public static bool Picture(string file)
+    {
+        var c = Current;
+        if (c == null || !c.Visible || c.last == null) { return false; }
+        if (Program.Hidden && c.content != null)   // a test: all of it, also what is scrolled away
+        {
+            using (var all = c.content.Clone(new Rectangle(0, 0, c.content.Width, Math.Min(c.content.Height, c.contentH + c.M * 2)), c.content.PixelFormat)) { all.Save(file, ImageFormat.Png); }
+            return true;
+        }
+        c.last.Save(file, ImageFormat.Png);
+        return true;
+    }
+
+    // ---- data for the widgets
+    [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+    void ReadData()
+    {
+        if (reading) { return; }
+        reading = true;
+        bool security = (DateTime.Now - securityAt).TotalSeconds > 60;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                long i1, k1, u1, i2, k2, u2;
+                if (GetSystemTimes(out i1, out k1, out u1))
+                {
+                    Thread.Sleep(400);
+                    if (GetSystemTimes(out i2, out k2, out u2))
+                    {
+                        long total = (k2 - k1) + (u2 - u1);
+                        cpu = total > 0 ? (int)Math.Round(100.0 * (total - (i2 - i1)) / total) : 0;
+                    }
+                }
+                memory = ThisPC.MemoryLoad();
+                var d = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
+                driveFree = d.AvailableFreeSpace;
+                driveSize = d.TotalSize;
+                if (security)
+                {
+                    var df = Privacy.Defender();
+                    object rt;
+                    defender = df != null && df.TryGetValue("RealTimeProtectionEnabled", out rt) && rt is bool ? (bool?)(bool)rt : null;
+                    firewall = Privacy.FirewallOn();
+                    protect = Shield.On();
+                    securityAt = DateTime.Now;
+                }
+            }
+            catch (Exception ex) { Log.Write("widgets: " + ex.Message); }
+            reading = false;
+            try { if (IsHandleCreated && Visible) { BeginInvoke(new Action(Render)); } } catch (Exception) { }
+        });
+    }
+
+    // ---- drawing
+    Color Ink { get { return Theme.Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30); } }
+    Color Dim { get { return Theme.Dark ? Color.FromArgb(160, 160, 166) : Color.FromArgb(112, 112, 118); } }
+    Color Card { get { return Theme.Dark ? Color.FromArgb(255, 54, 54, 59) : Color.FromArgb(255, 252, 252, 253); } }
+    Color Track { get { return Theme.Dark ? Color.FromArgb(70, 70, 76) : Color.FromArgb(226, 226, 230); } }
+    static readonly Color Red = Color.FromArgb(255, 59, 48), Green = Color.FromArgb(52, 199, 89), Orange = Color.FromArgb(255, 149, 0), Blue = Color.FromArgb(0, 122, 255);
+
+    void Hit(Rectangle r, Action a) { hits.Add(new KeyValuePair<Rectangle, Action>(r, a)); }
+
+    void Label(Graphics g, string t, Font f, Color c, RectangleF r, bool center = false, bool right = false, bool wrap = false)
+    {
+        using (var b = new SolidBrush(c))
+        using (var sf = new StringFormat { Alignment = center ? StringAlignment.Center : (right ? StringAlignment.Far : StringAlignment.Near), LineAlignment = wrap ? StringAlignment.Near : StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+        {
+            if (!wrap) { sf.FormatFlags = StringFormatFlags.NoWrap; }
+            g.DrawString(t ?? "", f, b, r, sf);
+        }
+    }
+
+    void Glyph(Graphics g, string glyph, float px, Color c, RectangleF r)
+    {
+        using (var f = new Font(Glyphs.IconFont, px, GraphicsUnit.Pixel))
+        using (var b = new SolidBrush(c))
+        using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(glyph, f, b, r, sf); }
+    }
+
+    void Box(Graphics g, Rectangle r, Color c, int radius)
+    {
+        using (var path = Theme.Round(r, radius))
+        using (var b = new SolidBrush(c)) { g.FillPath(b, path); }
+    }
+
+    void Ring(Graphics g, RectangleF r, double part, Color c, float width)
+    {
+        using (var p = new Pen(Track, width)) { g.DrawEllipse(p, r); }
+        if (part > 0.001)
+        {
+            using (var p = new Pen(c, width) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawArc(p, r, -90, (float)(360 * Math.Min(1, part))); }
+        }
+    }
+
+    void Render()
+    {
+        if (!IsHandleCreated) { CreateHandle(); }
+        hits.Clear();
+        cards.Clear();
+        var bmp = new Bitmap(W + M * 2, S(2200), PixelFormat.Format32bppPArgb);
+        int y;
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            y = DrawAll(g, M + S(12), M + S(12), W - S(24));
+        }
+        if (content != null) { content.Dispose(); }
+        content = bmp;
+        contentH = y + S(12) - M;
+        Compose();
+    }
+
+    int DrawAll(Graphics g, int x, int y, int w)
+    {
+        // notifications
+        var list = NoticeBoard.All();
+        Label(g, "Notifications", head, Ink, new RectangleF(x + S(4), y, w / 2, S(26)));
+        if (list.Count > 0)
+        {
+            var clear = new Rectangle(x + w - S(80), y, S(80), S(26));
+            Label(g, "Clear All", small, Dim, clear, false, true);
+            Hit(clear, () => { NoticeBoard.Clear(); Render(); });
+        }
+        y += S(32);
+        if (list.Count == 0)
+        {
+            var r = new Rectangle(x, y, w, S(52));
+            Box(g, r, Card, S(16));
+            Label(g, "No Notifications", font, Dim, r, true);
+            y = r.Bottom + S(8);
+        }
+        foreach (var it in list.Take(6))
+        {
+            using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisWord })
+            {
+                var textSize = g.MeasureString(it.Text, small, w - S(70), sf);
+                int th = Math.Min((int)Math.Ceiling(small.GetHeight(g) * 2), (int)Math.Ceiling(textSize.Height));   // two lines at most
+                var r = new Rectangle(x, y, w, S(46) + th);
+                Box(g, r, Card, S(16));
+                string glyph; Color tile;
+                AppLook(it, out glyph, out tile);
+                Glyphs.Tile(g, new Rectangle(r.X + S(12), r.Y + S(12), S(34), S(34)), tile, glyph);
+                Label(g, Ago(it.When), tiny, Dim, new RectangleF(r.Right - S(90), r.Y + S(10), S(78), S(18)), false, true);
+                Label(g, it.Title, bold, Ink, new RectangleF(r.X + S(56), r.Y + S(9), w - S(150), S(20)));
+                Label(g, it.Text, small, Dim, new RectangleF(r.X + S(56), r.Y + S(30), w - S(70), th + S(2)), false, false, true);
+                if (hovered != null && hovered.Line == it.Line)
+                {
+                    var x0 = new Rectangle(r.X - S(6), r.Y - S(6), S(20), S(20));
+                    Box(g, x0, Theme.Dark ? Color.FromArgb(90, 90, 96) : Color.FromArgb(214, 214, 220), S(10));
+                    Glyph(g, "\uE711", S(9), Ink, x0);
+                    var gone = it;
+                    Hit(Rectangle.Inflate(x0, S(4), S(4)), () => { hovered = null; NoticeBoard.Remove(gone); });
+                }
+                var target = it;
+                cards.Add(new KeyValuePair<Rectangle, NoticeBoard.Item>(r, it));
+                Hit(r, () => OpenNotice(target));
+                y = r.Bottom + S(8);
+            }
+        }
+        if (list.Count > 6) { Label(g, (list.Count - 6) + " more, older", small, Dim, new RectangleF(x + S(4), y, w, S(20))); y += S(24); }
+        var other = new Rectangle(x + S(4), y, w - S(8), S(22));
+        Label(g, "Other apps' notifications are in Windows' list \u203A", small, Dim, other);
+        Hit(other, () => { Close(false); Apps.Keys(0x5B, 0x4E); });
+        y += S(34);
+
+        // widgets: two small ones side by side, a wide one alone
+        var keys = Widgets();
+        int half = (w - S(12)) / 2;
+        int col = 0;
+        foreach (string k in keys)
+        {
+            bool wide = k == "calendar";
+            if (wide && col == 1) { y += half + S(12); col = 0; }
+            var r = wide ? new Rectangle(x, y, w, half) : new Rectangle(x + col * (half + S(12)), y, half, half);
+            Box(g, r, Card, S(20));
+            switch (k)
+            {
+                case "calendar": CalendarWidget(g, r); break;
+                case "weather": WeatherWidget(g, r); break;
+                case "clock": ClockWidget(g, r); break;
+                case "battery": BatteryWidget(g, r); break;
+                case "system": SystemWidget(g, r); break;
+                case "storage": StorageWidget(g, r); break;
+                case "security": SecurityWidget(g, r); break;
+            }
+            if (wide) { y += half + S(12); }
+            else if (col == 1) { y += half + S(12); col = 0; }
+            else { col = 1; }
+        }
+        if (col == 1) { y += half + S(12); }
+        var edit = new Rectangle(x + (w - S(130)) / 2, y + S(2), S(130), S(30));
+        Box(g, edit, Card, S(15));
+        Label(g, "Edit Widgets\u2026", small, Ink, edit, true);
+        Hit(edit, () => Settings("notifications"));
+        return edit.Bottom;
+    }
+
+    static string Ago(DateTime t)
+    {
+        var d = DateTime.Now - t;
+        if (d.TotalMinutes < 1) { return "now"; }
+        if (d.TotalHours < 1) { return (int)d.TotalMinutes + "m ago"; }
+        if (d.TotalDays < 1) { return (int)d.TotalHours + "h ago"; }
+        if (d.TotalDays < 7) { return t.ToString("ddd", CultureInfo.CurrentCulture); }
+        return t.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortDatePattern, CultureInfo.CurrentCulture);
+    }
+
+    public static void AppLook(NoticeBoard.Item it, out string glyph, out Color tile)
+    {
+        string a = (it.App ?? "").ToLowerInvariant();
+        if (a.Contains("protect")) { glyph = "\uEA18"; tile = Green; }
+        else if (a.Contains("windows update")) { glyph = "\uE895"; tile = Blue; }
+        else if (a.Contains("update")) { glyph = "\uE895"; tile = Color.FromArgb(142, 142, 147); }
+        else if (a.Contains("clock") || a.Contains("timer")) { glyph = "\uE916"; tile = Orange; }
+        else if (a.Contains("storage")) { glyph = "\uEDA2"; tile = Color.FromArgb(142, 142, 147); }
+        else if (a.Contains("watch")) { glyph = "\uE774"; tile = Blue; }
+        else if (a == "janos") { glyph = "\uE713"; tile = Color.FromArgb(142, 142, 147); }
+        else { glyph = "\uEA8F"; tile = Red; }
+    }
+
+    void OpenNotice(NoticeBoard.Item it)
+    {
+        string o = it.Open ?? "";
+        if (o.StartsWith("settings:", StringComparison.OrdinalIgnoreCase)) { Settings(o.Substring(9)); }
+        else if (o.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) { Close(false); Apps.Open(o); }
+    }
+
+    void Settings(string page) { Close(false); if (OpenSettings != null) { OpenSettings(page); } }
+
+    // ---- widgets
+    void CalendarWidget(Graphics g, Rectangle r)
+    {
+        var now = DateTime.Now;
+        var c = CultureInfo.CurrentCulture;
+        int lw = S(118);
+        Label(g, now.ToString("dddd", c).ToUpper(c), tiny, Red, new RectangleF(r.X + S(16), r.Y + S(14), lw, S(18)));
+        Label(g, now.Day.ToString(c), huge, Ink, new RectangleF(r.X + S(10), r.Y + S(30), lw, S(56)));
+        Label(g, now.ToString("MMMM yyyy", c), small, Dim, new RectangleF(r.X + S(16), r.Y + S(88), lw, S(18)));
+        int up = Math.Max(0, (new DateTime(now.Year, 12, 31) - now).Days);
+        Label(g, "Week " + c.Calendar.GetWeekOfYear(now, c.DateTimeFormat.CalendarWeekRule, c.DateTimeFormat.FirstDayOfWeek).ToString(c), small, Dim, new RectangleF(r.X + S(16), r.Bottom - S(52), lw, S(18)));
+        Label(g, up + " days left this year", small, Dim, new RectangleF(r.X + S(16), r.Bottom - S(32), lw + S(20), S(18)));
+        // the month
+        int gx = r.X + lw + S(28), gw = r.Right - S(14) - gx, cw = gw / 7, ch = (r.Height - S(30)) / 7;
+        var first = new DateTime(now.Year, now.Month, 1);
+        int start = ((int)first.DayOfWeek - (int)c.DateTimeFormat.FirstDayOfWeek + 7) % 7;
+        int days = DateTime.DaysInMonth(now.Year, now.Month);
+        for (int i = 0; i < 7; i++)
+        {
+            string dn = c.DateTimeFormat.GetShortestDayName((DayOfWeek)(((int)c.DateTimeFormat.FirstDayOfWeek + i) % 7));
+            Label(g, dn.Substring(0, 1), tiny, Dim, new RectangleF(gx + i * cw, r.Y + S(14), cw, ch), true);
+        }
+        for (int d = 1; d <= days; d++)
+        {
+            int cell = start + d - 1;
+            var rc = new RectangleF(gx + (cell % 7) * cw, r.Y + S(14) + (cell / 7 + 1) * ch, cw, ch);
+            if (d == now.Day)
+            {
+                float s = Math.Min(cw, ch) - S(2);
+                using (var b = new SolidBrush(Red)) { g.FillEllipse(b, rc.X + (cw - s) / 2, rc.Y + (ch - s) / 2, s, s); }
+                Label(g, d.ToString(c), tiny, Color.White, rc, true);
+            }
+            else { Label(g, d.ToString(c), tiny, Ink, rc, true); }
+        }
+    }
+
+    void WeatherWidget(Graphics g, Rectangle r)
+    {
+        var now = Weather.Get(() => { try { if (IsHandleCreated && Visible) { BeginInvoke(new Action(Render)); } } catch (Exception) { } });
+        bool day = now == null || now.Day;
+        using (var path = Theme.Round(r, S(20)))
+        using (var b = new LinearGradientBrush(r, day ? Color.FromArgb(52, 120, 214) : Color.FromArgb(30, 40, 82), day ? Color.FromArgb(118, 176, 236) : Color.FromArgb(58, 72, 128), LinearGradientMode.Vertical)) { g.FillPath(b, path); }
+        if (Weather.Place == null)
+        {
+            WeatherIcon(g, new RectangleF(r.X + S(16), r.Y + S(16), S(40), S(40)), 2, true);
+            Label(g, "Weather", bold, Color.White, new RectangleF(r.X + S(16), r.Y + S(66), r.Width - S(32), S(20)));
+            Label(g, "Choose a city \u203A", small, Color.FromArgb(230, 255, 255, 255), new RectangleF(r.X + S(16), r.Y + S(88), r.Width - S(32), S(20)));
+            Hit(r, () => Settings("notifications"));
+            return;
+        }
+        Label(g, Weather.Place, bold, Color.White, new RectangleF(r.X + S(14), r.Y + S(12), r.Width - S(28), S(20)));
+        if (now == null || double.IsNaN(now.Temp))
+        {
+            Label(g, "Reading\u2026", small, Color.White, new RectangleF(r.X + S(14), r.Y + S(36), r.Width - S(28), S(20)));
+            return;
+        }
+        Label(g, Math.Round(now.Temp).ToString(CultureInfo.CurrentCulture) + "\u00B0", big, Color.White, new RectangleF(r.X + S(12), r.Y + S(32), r.Width - S(24), S(36)));
+        WeatherIcon(g, new RectangleF(r.X + S(16), r.Bottom - S(66), S(26), S(26)), now.Code, now.Day);
+        Label(g, Weather.Text(now.Code), small, Color.White, new RectangleF(r.X + S(14), r.Bottom - S(40), r.Width - S(28), S(18)));
+        if (!double.IsNaN(now.High))
+        {
+            Label(g, "H:" + Math.Round(now.High) + "\u00B0  L:" + Math.Round(now.Low) + "\u00B0", small, Color.White, new RectangleF(r.X + S(14), r.Bottom - S(22), r.Width - S(28), S(18)));
+        }
+        Hit(r, () => Settings("notifications"));
+    }
+
+    // a sun, a moon, clouds, rain, snow or a storm, drawn
+    void WeatherIcon(Graphics g, RectangleF r, int code, bool day)
+    {
+        bool cloud = code >= 2, rain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95, snow = (code >= 71 && code <= 77) || code == 85 || code == 86;
+        if (code <= 2)
+        {
+            var sun = new RectangleF(r.X + r.Width * 0.12f, r.Y + r.Height * 0.08f, r.Width * 0.52f, r.Width * 0.52f);
+            if (day)
+            {
+                using (var b = new SolidBrush(Color.FromArgb(255, 214, 10))) { g.FillEllipse(b, sun); }
+            }
+            else
+            {
+                using (var b = new SolidBrush(Color.FromArgb(240, 240, 250))) { g.FillEllipse(b, sun); }
+                using (var b = new SolidBrush(Color.FromArgb(40, 52, 100))) { g.FillEllipse(b, sun.X + sun.Width * 0.3f, sun.Y - sun.Height * 0.1f, sun.Width * 0.85f, sun.Height * 0.85f); }
+            }
+        }
+        if (cloud)
+        {
+            float cx = r.X + r.Width * 0.1f, cy = r.Y + r.Height * 0.35f, cw = r.Width * 0.82f, chh = r.Height * 0.38f;
+            using (var b = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
+            {
+                g.FillEllipse(b, cx, cy + chh * 0.25f, cw * 0.45f, chh * 0.75f);
+                g.FillEllipse(b, cx + cw * 0.22f, cy - chh * 0.15f, cw * 0.5f, chh * 0.95f);
+                g.FillEllipse(b, cx + cw * 0.5f, cy + chh * 0.15f, cw * 0.5f, chh * 0.85f);
+                g.FillRectangle(b, cx + cw * 0.2f, cy + chh * 0.5f, cw * 0.6f, chh * 0.5f);
+            }
+        }
+        if (rain || snow)
+        {
+            using (var p = new Pen(Color.FromArgb(200, 225, 255), Math.Max(1.5f, r.Width * 0.06f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            using (var b = new SolidBrush(Color.White))
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    float x = r.X + r.Width * (0.28f + i * 0.22f), y = r.Y + r.Height * 0.82f;
+                    if (snow) { g.FillEllipse(b, x - r.Width * 0.04f, y, r.Width * 0.08f, r.Width * 0.08f); }
+                    else { g.DrawLine(p, x, y, x - r.Width * 0.06f, y + r.Height * 0.14f); }
+                }
+            }
+        }
+        if (code >= 95)
+        {
+            using (var b = new SolidBrush(Color.FromArgb(255, 214, 10)))
+            {
+                g.FillPolygon(b, new[] { new PointF(r.X + r.Width * 0.52f, r.Y + r.Height * 0.6f), new PointF(r.X + r.Width * 0.38f, r.Y + r.Height * 0.86f),
+                    new PointF(r.X + r.Width * 0.5f, r.Y + r.Height * 0.84f), new PointF(r.X + r.Width * 0.44f, r.Y + r.Height * 1.02f), new PointF(r.X + r.Width * 0.62f, r.Y + r.Height * 0.74f),
+                    new PointF(r.X + r.Width * 0.5f, r.Y + r.Height * 0.76f) });
+            }
+        }
+    }
+
+    void ClockWidget(Graphics g, Rectangle r)
+    {
+        var now = DateTime.Now;
+        float d = r.Height - S(44);
+        var face = new RectangleF(r.X + (r.Width - d) / 2, r.Y + S(10), d, d);
+        using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(28, 28, 30) : Color.White)) { g.FillEllipse(b, face); }
+        float cx = face.X + d / 2, cy = face.Y + d / 2;
+        for (int i = 0; i < 12; i++)
+        {
+            double a = i * Math.PI / 6;
+            float r1 = d / 2 - S(5), r0 = r1 - (i % 3 == 0 ? S(7) : S(4));
+            using (var p = new Pen(Theme.Dark ? Color.FromArgb(200, 200, 205) : Color.FromArgb(60, 60, 66), i % 3 == 0 ? S(2) : S(1)))
+            {
+                g.DrawLine(p, cx + (float)Math.Sin(a) * r0, cy - (float)Math.Cos(a) * r0, cx + (float)Math.Sin(a) * r1, cy - (float)Math.Cos(a) * r1);
+            }
+        }
+        Action<double, float, float, Color> hand = (turns, length, width, color) =>
+        {
+            double a = turns * 2 * Math.PI;
+            using (var p = new Pen(color, width) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawLine(p, cx, cy, cx + (float)Math.Sin(a) * length, cy - (float)Math.Cos(a) * length); }
+        };
+        Color handC = Theme.Dark ? Color.White : Color.FromArgb(28, 28, 30);
+        hand((now.Hour % 12 + now.Minute / 60.0) / 12.0, d * 0.25f, S(3.5f), handC);
+        hand((now.Minute + now.Second / 60.0) / 60.0, d * 0.36f, S(2.5f), handC);
+        hand(now.Second / 60.0, d * 0.4f, S(1.2f), Orange);
+        using (var b = new SolidBrush(Orange)) { g.FillEllipse(b, cx - S(3), cy - S(3), S(6), S(6)); }
+        Label(g, now.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, CultureInfo.CurrentCulture) + "  " + Place(),
+            small, Dim, new RectangleF(r.X + S(6), r.Bottom - S(28), r.Width - S(12), S(20)), true);
+    }
+
+    // the first city of the time zone ("(UTC+01:00) Amsterdam, Berlin, ..." gives Amsterdam)
+    static string Place()
+    {
+        string d = TimeZoneInfo.Local.DisplayName;
+        int at = d.IndexOf(") ", StringComparison.Ordinal);
+        if (at >= 0) { d = d.Substring(at + 2); }
+        return d.Split(',')[0].Trim();
+    }
+
+    void BatteryWidget(Graphics g, Rectangle r)
+    {
+        var ps = SystemInformation.PowerStatus;
+        bool has = Power.HasBattery;
+        int pct = has ? (int)Math.Round(ps.BatteryLifePercent * 100) : 100;
+        bool charging = ps.PowerLineStatus == PowerLineStatus.Online;
+        float d = r.Height * 0.5f;
+        var ring = new RectangleF(r.X + (r.Width - d) / 2, r.Y + S(16), d, d);
+        Ring(g, ring, pct / 100.0, pct <= 20 && !charging ? Red : Green, S(6));
+        Glyph(g, charging ? "\uE83E" : "\uE83F", S(20), Ink, ring);
+        Label(g, has ? pct + "%" : "No battery", bold, Ink, new RectangleF(r.X, ring.Bottom + S(8), r.Width, S(20)), true);
+        string t = !has ? "Plugged in" : (charging ? (pct >= 100 ? "Charged" : "Charging") : (Power.TimeLeft() != null ? Power.TimeLeft() + " left" : "On battery"));
+        Label(g, t, small, Dim, new RectangleF(r.X + S(6), ring.Bottom + S(28), r.Width - S(12), S(18)), true);
+        Hit(r, () => Settings("battery"));
+    }
+
+    void SystemWidget(Graphics g, Rectangle r)
+    {
+        Label(g, "System", bold, Ink, new RectangleF(r.X + S(14), r.Y + S(10), r.Width - S(28), S(20)));
+        float d = (r.Width - S(42)) / 2f;
+        for (int i = 0; i < 2; i++)
+        {
+            int v = i == 0 ? cpu : memory;
+            var ring = new RectangleF(r.X + S(14) + i * (d + S(14)), r.Y + S(42), d, d);
+            Ring(g, ring, Math.Max(0, v) / 100.0, v >= 85 ? Orange : Blue, S(5));
+            Label(g, v < 0 ? "\u2013" : v + "%", tiny, Ink, ring, true);
+            Label(g, i == 0 ? "CPU" : "Memory", small, Dim, new RectangleF(ring.X - S(6), ring.Bottom + S(6), d + S(12), S(18)), true);
+        }
+        Hit(r, () => { Close(false); Apps.Open("taskmgr.exe"); });
+    }
+
+    void StorageWidget(Graphics g, Rectangle r)
+    {
+        Label(g, "Storage", bold, Ink, new RectangleF(r.X + S(14), r.Y + S(10), r.Width - S(28), S(20)));
+        float d = r.Height * 0.42f;
+        var ring = new RectangleF(r.X + (r.Width - d) / 2, r.Y + S(38), d, d);
+        double used = driveSize > 0 ? 1 - driveFree / (double)driveSize : 0;
+        Ring(g, ring, used, used > 0.9 ? Red : Color.FromArgb(142, 142, 147), S(6));
+        Glyph(g, "\uEDA2", S(18), Ink, ring);
+        Label(g, driveFree < 0 ? "\u2013" : ThisPC.Size(driveFree) + " free", bold, Ink, new RectangleF(r.X + S(6), ring.Bottom + S(8), r.Width - S(12), S(20)), true);
+        Label(g, driveSize > 0 ? "of " + ThisPC.Size(driveSize) + " on " + Path.GetPathRoot(Environment.SystemDirectory).TrimEnd('\\') : "", small, Dim,
+            new RectangleF(r.X + S(6), ring.Bottom + S(28), r.Width - S(12), S(18)), true);
+        Hit(r, () => Settings("storage"));
+    }
+
+    void SecurityWidget(Graphics g, Rectangle r)
+    {
+        bool ok = defender != false && firewall != false;
+        Glyphs.Tile(g, new Rectangle(r.X + S(14), r.Y + S(14), S(34), S(34)), ok ? Green : Orange, "\uEA18");
+        Label(g, ok ? "Protected" : "Check this", bold, Ink, new RectangleF(r.X + S(56), r.Y + S(20), r.Width - S(64), S(22)));
+        string[] names = { "Defender", "Firewall", "JanOS Protect" };
+        bool?[] states = { defender, firewall, protect };
+        for (int i = 0; i < 3; i++)
+        {
+            float yy = r.Y + S(62) + i * S(24);
+            using (var b = new SolidBrush(states[i] == null ? Track : (states[i].Value ? Green : (i == 2 ? Track : Orange)))) { g.FillEllipse(b, r.X + S(16), yy + S(6), S(8), S(8)); }
+            Label(g, names[i], small, Ink, new RectangleF(r.X + S(30), yy, r.Width - S(80), S(20)));
+            Label(g, states[i] == null ? "\u2013" : (states[i].Value ? "On" : "Off"), small, Dim, new RectangleF(r.Right - S(50), yy, S(38), S(20)), false, true);
+        }
+        Hit(r, () => Settings("privacy"));
+    }
+
+    // ---- the window: a rounded glass panel at the right, sliding in
+    void Compose()
+    {
+        if (content == null) { return; }
+        var screen = Displays.Free(Displays.Again(on));
+        int maxH = Math.Max(S(200), screen.Height - S(12));
+        int h = Math.Min(contentH, maxH - M * 2);
+        scroll = Math.Max(0, Math.Min(scroll, contentH - h));
+        bool dark = Theme.Dark;
+        var frame = new Bitmap(W + M * 2, h + M * 2, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(frame))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var box = new RectangleF(M, M, W, h);
+            for (int i = M; i > 0; i -= 3)
+            {
+                using (var sp = Theme.Round(new RectangleF(box.X - i + S(2), box.Y - i + S(8), box.Width + i * 2 - S(4), box.Height + i * 2 - S(8)), S(22) + i))
+                using (var sb = new SolidBrush(Color.FromArgb(dark ? 11 : 7, 0, 0, 0))) { g.FillPath(sb, sp); }
+            }
+            using (var path = Theme.Round(box, S(22)))
+            {
+                using (var b = new SolidBrush(dark ? Color.FromArgb(246, 36, 36, 40) : Color.FromArgb(246, 232, 232, 236))) { g.FillPath(b, path); }
+                var clip = g.Clip;
+                g.SetClip(path, CombineMode.Intersect);
+                g.DrawImage(content, new Rectangle(0, M, W + M * 2, h), new Rectangle(0, M + scroll, W + M * 2, h), GraphicsUnit.Pixel);
+                g.Clip = clip;
+                using (var p = new Pen(dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(36, 0, 0, 0))) { g.DrawPath(p, path); }
+            }
+        }
+        double v = show.Value;
+        byte alpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(255 * Motion.Clamp(v))));
+        int slide = (int)Math.Round((1 - Motion.Clamp(v)) * S(36));
+        int left = screen.Right - W - M - S(6) + slide, top = screen.Top + S(6) - M;
+        if (Program.Hidden) { left = -32000; top = -32000; }
+        Layered.Apply(this, frame, new Point(left, top), alpha);
+        if (last != null) { last.Dispose(); }
+        last = frame;
+    }
+
+    // ---- the pointer and keys
+    Point ContentPoint(Point p) { return new Point(p.X, p.Y + scroll); }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        var p = ContentPoint(e.Location);
+        NoticeBoard.Item over = null;
+        foreach (var c in cards) { if (Rectangle.Inflate(c.Key, S(8), S(8)).Contains(p)) { over = c.Value; break; } }
+        if ((over == null) != (hovered == null) || (over != null && hovered != null && over.Line != hovered.Line)) { hovered = over; Render(); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (hovered != null) { hovered = null; Render(); } }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left) { return; }
+        var p = ContentPoint(e.Location);
+        // the last one added is on top (the close button of a notice comes after its card)
+        for (int i = hits.Count - 1; i >= 0; i--)
+        {
+            if (hits[i].Key.Contains(p)) { hits[i].Value(); return; }
+        }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        scroll -= Math.Sign(e.Delta) * S(80);
+        Compose();
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if ((keyData & Keys.KeyCode) == Keys.Escape) { Close(true); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
 }
 
 // Control Center: quick switches under the menu bar. The main view has Wi-Fi, Bluetooth, Focus, Night Shift,
@@ -2287,7 +4574,7 @@ class ControlCenter : Form
             }
             frame.Dispose();
         }
-        var screen = Screen.FromPoint(anchor).WorkingArea;
+        var screen = Displays.Free(Displays.At(anchor));
         int left = anchor.X - W - M, top = anchor.Y - M;
         if (!Program.Hidden) { left = Math.Max(screen.Left - M + S(4), Math.Min(left, screen.Right - W - M - S(6))); }
         Layered.Apply(this, shown, new Point(left, top), alpha);
@@ -2392,7 +4679,7 @@ class ControlCenter : Form
         string[] glyphs = { "\uE72E", "\uE722", "\uE793", "\uE83F", "\uEC15", "\uE71E", "\uE765", "\uE916" };
         bool[] lit = { false, false, dark, low, false, Access.Running("Magnify"), Access.Running("osk"), false };
         Action[] acts = {
-            () => { Close(false); Native.LockWorkStation(); },
+            () => { Close(false); Locker.Now(); },
             () => { Close(false); Soon(250, () => Apps.Keys(0x5B, 0x10, 0x53)); },
             () => { SetDark(!Theme.Dark); },
             () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); },
@@ -2842,8 +5129,19 @@ class ControlCenter : Form
     }
 }
 
+// One on every screen. The main screen's looks after everything they share (keys, the timer, the app in front, Search,
+// Control Center); the others show the same and pass clicks on to it.
 class MenuBar : Form
 {
+    static readonly List<MenuBar> bars = new List<MenuBar>();
+    readonly MenuBar first;     // the main screen's bar (null: this is it)
+    Rectangle screen;
+    MenuBar Boss { get { return first ?? this; } }
+    public static List<MenuBar> All { get { return bars.ToList(); } }
+    public static MenuBar On(Rectangle screen) { return bars.FirstOrDefault(b => b.screen == screen); }
+    // where it goes (a preview's is lower, so the real one stays in sight)
+    public Rectangle Place { get { return new Rectangle(screen.Left, preview && !Displays.Pretending ? screen.Top + screen.Height / 4 : screen.Top, screen.Width, barHeight); } }
+    readonly System.Windows.Forms.Timer coveredSoon = new System.Windows.Forms.Timer { Interval = 250 };
     readonly bool preview;
     readonly float scale;
     public float UiScale { get { return scale; } }
@@ -2858,7 +5156,7 @@ class MenuBar : Form
     AppBar appBar;
     string appName = "Desktop";
     IntPtr appWindow = IntPtr.Zero;
-    Rectangle logoRect, appRect, batteryRect, clockRect, openRect, searchRect, mediaRect, timerRect, netRect, controlRect;
+    Rectangle soundRect, logoRect, appRect, batteryRect, clockRect, openRect, searchRect, mediaRect, timerRect, netRect, controlRect;
     readonly List<KeyValuePair<string, Rectangle>> menuRects = new List<KeyValuePair<string, Rectangle>>();
     static readonly string[] AppMenuTitles = { "File", "Edit", "View", "Window", "Help" };
     Bitmap back;            // the wallpaper strip behind the bar (null: a solid bar)
@@ -2866,6 +5164,7 @@ class MenuBar : Form
     public DockBar DockWindow;
     readonly SearchBox search;
     readonly ControlCenter control;
+    readonly NotificationCenter notices;
     readonly System.Windows.Forms.Timer second = new System.Windows.Forms.Timer { Interval = 1000 };
     DateTime timerEnd;
     TimeSpan timerLeft, timerLength;
@@ -2881,16 +5180,10 @@ class MenuBar : Form
         this.preview = preview;
         this.scale = scale;
         barHeight = S(28);
-        Text = "JanOS Menu Bar";
-        FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
-        TopMost = true;
-        DoubleBuffered = true;
-        var s = Screen.PrimaryScreen.Bounds;
-        Bounds = new Rectangle(Program.Hidden ? -32000 : s.Left, preview ? s.Top + s.Height / 4 : s.Top, s.Width, barHeight);
-        LoadBack();
-        BuildLogoMenu();
+        SetUp(Displays.Main);
+        // what changes here (the time, the app in front, a timer, the network) changes on the other screens' bars too
+        Invalidated += (o, e) => { foreach (var b in bars) { if (b != this) { b.Invalidate(); } } };
+        coveredSoon.Tick += (o, e) => { coveredSoon.Stop(); HideCovered(); };
         minute.Tick += (o, e) => { NextMinute(); if (!preview) { Screens.Follow(false); Notify.Follow(); } Invalidate(); };
         NextMinute();
         minute.Start();
@@ -2906,20 +5199,92 @@ class MenuBar : Form
         control = new ControlCenter(scale);
         control.OpenSettings = page => SettingsWindow.Show(page, scale);
         control.StartTimer = StartTimer;
+        notices = new NotificationCenter(scale);
+        notices.OpenSettings = page => SettingsWindow.Show(page, scale);
+        NoticeBoard.Test = preview;
+        NoticeBoard.Watch();
+        if (!preview) { Checks.Start(); Banner.Start(this, scale, page => SettingsWindow.Show(page, scale)); }
+        Badges.ReadJanOS();
+        Action numbers = () => { try { BeginInvoke(new Action(() => { Invalidate(); if (DockWindow != null) { DockWindow.Render(); } })); } catch (Exception) { } };
+        NoticeBoard.Changed += numbers;
+        Badges.Changed += numbers;
         second.Tick += (o, e) => TimerTick();
         NowPlaying.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Net.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Prefs.Changed += OnPrefs;
     }
 
+    MenuBar(MenuBar first, Rectangle screen)
+    {
+        this.first = first;
+        preview = first.preview;
+        scale = first.scale;
+        barHeight = first.barHeight;
+        search = first.search;
+        control = first.control;
+        notices = first.notices;
+        SetUp(screen);
+    }
+
+    void SetUp(Rectangle on)
+    {
+        bars.Add(this);
+        screen = on;
+        Text = "JanOS Menu Bar";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        DoubleBuffered = true;
+        Put();
+        LoadBack();
+        BuildLogoMenu();
+    }
+
+    void Put()
+    {
+        if (appBar != null) { appBar.Screen = screen; appBar.Place(); Bounds = appBar.Rect; return; }
+        var p = Place;
+        Bounds = new Rectangle(Program.Hidden ? -32000 : p.X, p.Y, p.Width, p.Height);
+    }
+
+    // a bar on every other screen, unless turned off (Settings > Displays)
+    void OtherScreens()
+    {
+        var want = Prefs.Get("menubar_all", "1") == "0" || (preview && !Displays.Pretending) ? new List<Rectangle>() : Displays.All.Where(r => r != screen).ToList();
+        foreach (var b in All) { if (b != this && !want.Contains(b.screen)) { b.Close(); b.Dispose(); } }
+        foreach (var r in want) { var b = On(r); if (b == null) { new MenuBar(this, r).Show(); } else { b.Put(); b.LoadBack(); b.Invalidate(); } }
+    }
+
+    // the other bars show what the main one knows
+    void Copy()
+    {
+        if (first == null) { return; }
+        appName = first.appName;
+        appWindow = first.appWindow;
+        timerOn = first.timerOn;
+        timerPaused = first.timerPaused;
+        timerLeft = first.timerLeft;
+    }
+
+    // several screens: only the bar, Dock and corners of a screen filled by an app go away
+    void HideCovered()
+    {
+        if (preview || !Displays.Several) { return; }
+        foreach (var b in All) { b.Visible = !Displays.Covered(b.screen); }
+        if (DockWindow != null) { DockWindow.Visible = !Displays.Covered(DockWindow.Home); }
+        HotCorner.HideCovered();
+    }
+
     // the see-through look: the wallpaper's strip, with white or dark text, whichever reads better on it
     void LoadBack()
     {
         if (back != null) { back.Dispose(); back = null; }
+        if (first == null) { Wallpaper.Forget(); }
         ink = Theme.BarText;
         paper = Theme.Bar;
         if (Prefs.Get("menubar", "clear").Equals("solid", StringComparison.OrdinalIgnoreCase)) { return; }
-        var b = Wallpaper.Strip(Screen.PrimaryScreen.Bounds, barHeight);
+        var b = Wallpaper.Strip(screen, barHeight);
         bool light = Wallpaper.IsLight(b);
         using (var g = Graphics.FromImage(b))
         using (var veil = new SolidBrush(light ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(34, 0, 0, 0)))
@@ -2940,7 +5305,18 @@ class MenuBar : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        if (!preview) { appBar = new AppBar(this, 1, barHeight); Bounds = appBar.Rect; SearchKey(); }
+        if (!preview) { appBar = new AppBar(this, 1, barHeight, screen); Bounds = appBar.Rect; }
+        if (first != null) { return; }
+        if (!preview) { SearchKey(); HotCorner.Set(); Locker.Start(this, scale); }
+        BeginInvoke(new Action(OtherScreens));
+        if (!preview || Program.KeysTest)
+        {
+            WinKey.Apps = () => AppsGrid.Toggle(scale);
+            WinKey.Overview = () => OverviewWindow.Toggle(scale);
+            WinKey.Files = () => FilesWindow.Bring(scale);
+            WinKey.Start(this);
+        }
+        if (!preview || Program.DeskTest) { Desk.Start(this, scale); }
         Prefs.Watch(this);
         NowPlaying.Start();
         Net.Start();
@@ -2960,8 +5336,11 @@ class MenuBar : Form
         Theme.Load();
         LoadBack();
         Invalidate();
+        OtherScreens();
         if (DockWindow != null) { DockWindow.Reload(); }
-        if (!preview) { SearchKey(); Screens.Follow(false); Notify.Follow(); }
+        if (!preview) { SearchKey(); Screens.Follow(false); Notify.Follow(); WinKey.Choices(); HotCorner.Set(); Locker.Choices(); }
+        WindowButtons.Choices();
+        Desk.Choices();
     }
 
     // Control Center opens under the switches icon, its right edge lined up with the icon's
@@ -2974,7 +5353,17 @@ class MenuBar : Form
         if (control.Visible && control.View == view) { control.Close(true); return; }
         if (control.Visible) { control.Close(false); }
         else if (control.JustHidden) { return; }
-        control.Open(view, new Point(Left + under.Right + S(6), Bottom + S(6)));
+        control.Open(view, new Point((Displays.Pretending ? screen.Left : Left) + under.Right + S(6), (Displays.Pretending ? Place.Bottom : Bottom) + S(6)));
+    }
+
+    // Notification Center: from the clock, at the right of the screen
+    public void ToggleNotices()
+    {
+        if (notices.Visible) { notices.Close(true); return; }
+        if (notices.JustHidden) { return; }
+        if (control.Visible) { control.Close(false); }
+        notices.Open(screen);
+        Invalidate();
     }
 
     public void ToggleSearch() { if (search.Visible) { search.Hide(); } else { search.Open(""); } }
@@ -2988,6 +5377,8 @@ class MenuBar : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         if (appBar != null) { appBar.Remove(); }
+        bars.Remove(this);
+        if (first != null) { if (back != null) { back.Dispose(); back = null; } logoMenu.Dispose(); base.OnFormClosed(e); return; }
         if (hotkey) { Native.UnregisterHotKey(Handle, 1); }
         Prefs.Changed -= OnPrefs;
         if (foregroundHook != IntPtr.Zero) { Native.UnhookWinEvent(foregroundHook); }
@@ -3004,16 +5395,22 @@ class MenuBar : Form
         if (m.Msg == (int)taskbarCreated && !preview)
         {
             // Explorer started again: it forgot the strips of screen, and shows its taskbar again
-            Log.Write("Explorer restarted: screen space and hidden taskbar set again");
             appBar.Register(); Bounds = appBar.Rect;
-            if (DockWindow != null) { DockWindow.Reserve(); }
-            Program.ShowTaskbar(false);
+            if (first == null)
+            {
+                Log.Write("Explorer restarted: screen space and hidden taskbar set again");
+                if (DockWindow != null) { DockWindow.Reserve(); }
+                Program.ShowTaskbar(false);
+            }
         }
         base.WndProc(ref m);
     }
 
     void FullScreen(bool full)
     {
+        if (Displays.Several || first != null) { Boss.coveredSoon.Stop(); Boss.coveredSoon.Start(); return; }
+        if (full && (AppsGrid.IsOpen || OverviewWindow.IsOpen)) { return; }     // JanOS's own full-screen windows keep the Dock
+        HotCorner.FullScreen(full);
         if (full) { Hide(); if (DockWindow != null) { DockWindow.Hide(); } }
         else { Show(); if (DockWindow != null) { DockWindow.Show(); } }
     }
@@ -3031,15 +5428,24 @@ class MenuBar : Form
         Theme.Load();
         LoadBack();
         Invalidate();
+        OtherScreens();
         if (DockWindow != null) { DockWindow.Render(); }
+        WindowButtons.LookAtAll();
     }
 
-    void OnDisplay(object s, EventArgs e)
+    void OnDisplay(object s, EventArgs e) { ScreensChanged(); }
+    public void ScreensChanged()
     {
-        var b = Screen.PrimaryScreen.Bounds;
-        if (appBar != null) { appBar.Place(); Bounds = appBar.Rect; } else { Bounds = new Rectangle(Program.Hidden ? -32000 : b.Left, b.Top + b.Height / 4, b.Width, barHeight); }
+        // the main screen may be another one now: its other bar goes first, so no screen has two
+        foreach (var b in All) { if (b != this && b.screen == Displays.Main) { b.Close(); b.Dispose(); } }
+        screen = Displays.Main;
+        if (!preview && !Visible && !Displays.Covered(screen)) { Show(); if (DockWindow != null) { DockWindow.Show(); } }
+        Put();
         LoadBack();
-        if (DockWindow != null) { DockWindow.Reserve(); DockWindow.Render(); }
+        OtherScreens();
+        if (!preview) { Program.KeepTaskbarHidden(); }     // a screen plugged in brings its own taskbar
+        if (DockWindow != null) { DockWindow.ScreensChanged(); }
+        if (!preview) { HotCorner.Set(); }
         if (!preview) { Screens.Follow(true); }   // Windows resets the screens' colors when they change
         Invalidate();
     }
@@ -3057,6 +5463,8 @@ class MenuBar : Form
             appWindow = isApp ? hwnd : IntPtr.Zero;
             if (name != appName) { appName = name; Invalidate(); }
             if (DockWindow != null) { DockWindow.SoonRefresh(); }
+            if (Displays.Several) { coveredSoon.Stop(); coveredSoon.Start(); }
+            if (!preview) { WinSettings.Front(hwnd, this, scale); }
         }
         catch (Exception ex) { Log.Write("front window: " + ex.Message); }
     }
@@ -3067,7 +5475,7 @@ class MenuBar : Form
         Menus.Add(logoMenu, "About This PC", () => SettingsWindow.Show("about", scale));
         Menus.Line(logoMenu);
         Menus.Add(logoMenu, "JanOS Settings\u2026", () => SettingsWindow.Show("general", scale));
-        Menus.Add(logoMenu, "Windows Settings\u2026", () => Apps.Open("ms-settings:"));
+        if (!WinSettings.On) { Menus.Add(logoMenu, "Windows Settings\u2026", () => Apps.Open("ms-settings:")); }
         Menus.Add(logoMenu, "App Store\u2026", () => Apps.Open("ms-windows-store:"));
         Menus.Add(logoMenu, "JanOS Update\u2026", () => Program.RunJanOS("update"));
         Menus.Line(logoMenu);
@@ -3077,7 +5485,8 @@ class MenuBar : Form
         Menus.Add(logoMenu, "Restart\u2026", () => { if (Ask("Restart this PC now?")) { Apps.Open("shutdown.exe", "/r /t 0"); } });
         Menus.Add(logoMenu, "Shut Down\u2026", () => { if (Ask("Shut down this PC now?")) { Apps.Open("shutdown.exe", "/s /hybrid /t 0"); } });
         Menus.Line(logoMenu);
-        Menus.Add(logoMenu, "Lock Screen", () => Native.LockWorkStation(), "Win+L");
+        var lockItem = Menus.Add(logoMenu, "Lock Screen", Locker.Now, "Win+L") as ToolStripMenuItem;
+        logoMenu.Opening += (s, e) => { if (lockItem != null) { lockItem.ShortcutKeyDisplayString = Locker.Ready ? "" : "Win+L"; } };
         Menus.Add(logoMenu, "Log Out " + Environment.UserName + "\u2026", () => { if (Ask("Log out now? Apps that are open will close.")) { Native.ExitWindowsEx(0, 0); } });
         Menus.Line(logoMenu);
         Menus.Add(logoMenu, "Restart JanOS Desktop", Program.RestartSelf);
@@ -3092,12 +5501,13 @@ class MenuBar : Form
         string name = appName;
         if (w != IntPtr.Zero)
         {
-            Menus.Add(m, "Hide " + name, () => Native.ShowWindow(w, 6));
+            Menus.Add(m, "Hide " + name, () => Apps.Minimize(w));
             Menus.Add(m, "Quit " + name, () => Native.PostMessage(w, 0x10, IntPtr.Zero, IntPtr.Zero));
             Menus.Line(m);
         }
         Menus.Add(m, "Show Desktop", Program.ToggleDesktop);
-        Menus.Add(m, "Mission Control", () => Apps.Keys(0x5B, 0x09), "Win+Tab");
+        Menus.Add(m, "Overview", () => OverviewWindow.Toggle(scale), "Win+Tab");
+        Menus.Add(m, "Apps", () => AppsGrid.Toggle(scale), "Win");
         m.Closed += (s, e) => { openRect = Rectangle.Empty; Invalidate(); BeginInvoke(new Action(m.Dispose)); };
         return m;
     }
@@ -3147,14 +5557,14 @@ class MenuBar : Form
         }
         else if (title == "Window")
         {
-            Menus.Add(m, "Minimize", () => Native.ShowWindow(w, 6), "Win+Down");
+            Menus.Add(m, "Minimize", () => Apps.Minimize(w), "Win+Down");
             Menus.Add(m, "Zoom", () => Native.ShowWindow(w, Native.IsZoomed(w) ? 9 : 3), "Win+Up");
             Menus.Line(m);
             Menus.Add(m, "Move to Left of Screen", () => Send(w, win, 0x25), "Win+Left");
             Menus.Add(m, "Move to Right of Screen", () => Send(w, win, 0x27), "Win+Right");
             Menus.Add(m, "Snap Layouts", () => Send(w, win, 0x5A), "Win+Z");
             Menus.Line(m);
-            Menus.Add(m, "Show All Windows", () => Apps.Keys(win, 0x09), "Win+Tab");
+            Menus.Add(m, "Show All Windows", () => OverviewWindow.Toggle(scale), "Win+Tab");
             Menus.Add(m, "Show Desktop", Program.ToggleDesktop, "Win+D");
         }
         else
@@ -3196,6 +5606,9 @@ class MenuBar : Form
     {
         openRect = under;
         Invalidate();
+        ToolStripDropDownClosedEventHandler done = null;
+        done = (s, e) => { m.Closed -= done; openRect = Rectangle.Empty; Invalidate(); };
+        m.Closed += done;
         Native.SetForegroundWindow(Handle);   // so a click anywhere else closes the menu
         m.Show(this, new Point(under.Left, barHeight));
     }
@@ -3204,13 +5617,15 @@ class MenuBar : Form
     {
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left) { return; }
+        Copy();
         if (logoRect.Contains(e.Location)) { ShowMenu(logoMenu, logoRect); }
         else if (appRect.Contains(e.Location)) { ShowMenu(AppMenu(), appRect); }
-        else if (clockRect.Contains(e.Location)) { Apps.Open("ms-actioncenter:"); }
+        else if (clockRect.Contains(e.Location)) { ToggleNotices(); }
         else if (batteryRect.Contains(e.Location)) { ToggleControl("battery", batteryRect); }
         else if (searchRect.Contains(e.Location)) { ToggleSearch(); }
+        else if (soundRect.Contains(e.Location)) { ToggleControl("sound", soundRect); }
         else if (mediaRect.Contains(e.Location)) { ShowMenu(MediaMenu(), mediaRect); }
-        else if (timerRect.Contains(e.Location)) { ShowMenu(TimerMenu(), timerRect); }
+        else if (timerRect.Contains(e.Location)) { ShowMenu(Boss.TimerMenu(), timerRect); }
         else if (netRect.Contains(e.Location)) { ToggleControl("wifi", netRect); }
         else if (controlRect.Contains(e.Location)) { ToggleControl(); }
         else
@@ -3240,7 +5655,9 @@ class MenuBar : Form
             timerOn = false;
             second.Stop();
             System.Media.SystemSounds.Exclamation.Play();
-            new Notice("Timer done", Program.Duration(timerLength) + " timer, ended at " + DateTime.Now.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, CultureInfo.CurrentCulture), scale).Show();
+            string said = Program.Duration(timerLength) + " timer, ended at " + DateTime.Now.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, CultureInfo.CurrentCulture);
+            new Notice("Timer done", said, scale).Show();
+            NoticeBoard.Add("Clock", "Timer done", said, "");
         }
         Invalidate();
     }
@@ -3304,6 +5721,7 @@ class MenuBar : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
+        Copy();
         if (back != null) { g.DrawImageUnscaled(back, 0, 0); } else { g.Clear(Theme.Bar); }
         const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
         if (!openRect.IsEmpty)
@@ -3345,18 +5763,36 @@ class MenuBar : Form
         var cs = TextRenderer.MeasureText(g, clock, font, new Size(int.MaxValue, barHeight), flags);
         clockRect = new Rectangle(right - cs.Width - S(8), 0, cs.Width + S(16), barHeight);
         TextRenderer.DrawText(g, clock, font, new Rectangle(right - cs.Width, 0, cs.Width, barHeight), ink, flags);
+        if (NoticeBoard.Unread && !notices.Visible)   // a notice not seen yet: a small dot after the clock
+        {
+            using (var b = new SolidBrush(Color.FromArgb(255, 59, 48))) { g.FillEllipse(b, right + S(3), barHeight / 2f - S(9), S(6), S(6)); }
+        }
         right -= cs.Width + S(14);
 
         controlRect = new Rectangle(right - S(30), 0, S(30), barHeight);
         Glyphs.Switches(g, new RectangleF(controlRect.X + S(7), (barHeight - S(14)) / 2f, S(17), S(14)), ink, scale);
         right = controlRect.Left;
 
-        searchRect = new Rectangle(right - S(30), 0, S(30), barHeight);
-        Program.DrawMagnifier(g, new Rectangle(searchRect.X + S(8), (barHeight - S(15)) / 2, S(15), S(15)), ink, scale);
-        right = searchRect.Left;
+        searchRect = Rectangle.Empty;
+        if (Prefs.Get("menubar_search", "1") != "0")
+        {
+            searchRect = new Rectangle(right - S(30), 0, S(30), barHeight);
+            Program.DrawMagnifier(g, new Rectangle(searchRect.X + S(8), (barHeight - S(15)) / 2, S(15), S(15)), ink, scale);
+            right = searchRect.Left;
+        }
+
+        soundRect = Rectangle.Empty;
+        if (Prefs.Get("menubar_sound", "0") == "1")
+        {
+            soundRect = new Rectangle(right - S(30), 0, S(30), barHeight);
+            using (var f = new Font(Glyphs.IconFont, S(15), GraphicsUnit.Pixel))
+            using (var b = new SolidBrush(ink))
+            using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.TextRenderingHint = TextRenderingHint.AntiAlias; g.DrawString("\uE767", f, b, soundRect, fmt); }
+            right = soundRect.Left;
+        }
 
         netRect = Rectangle.Empty;
-        if (Net.State >= 0)
+        if (Net.State >= 0 && Prefs.Get("menubar_wifi", "1") != "0")
         {
             netRect = new Rectangle(right - S(32), 0, S(32), barHeight);
             var nr = new RectangleF(netRect.X + S(7), (barHeight - S(14)) / 2f, S(18), S(14));
@@ -3367,7 +5803,7 @@ class MenuBar : Form
 
         var ps = SystemInformation.PowerStatus;
         batteryRect = Rectangle.Empty;
-        if ((ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent >= 0 && ps.BatteryLifePercent <= 1f)
+        if (Prefs.Get("menubar_battery", "1") != "0" && (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent >= 0 && ps.BatteryLifePercent <= 1f)
         {
             int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
             var body = new Rectangle(right - S(31), (barHeight - S(12)) / 2, S(23), S(12));
@@ -3537,11 +5973,69 @@ static class DockList
         catch (Exception ex) { Log.Write("dock list not saved: " + ex.Message); }
     }
 
+    // the usual apps of a Dock, in order; of each line the first one this PC has. What the user kept is never removed.
+    const string A = @"shell:AppsFolder\";
+    static readonly string[][] Usual = {
+        new[] { A + "MSEdge", A + "Chrome" },
+        new[] { A + "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows", A + "Microsoft.Office.OUTLOOK.EXE.15" },
+        new[] { A + "Microsoft.Windows.Photos_8wekyb3d8bbwe!App", A + "Microsoft.OneDrive.Photos_8wekyb3d8bbwe!OneDrive.App" },
+        new[] { A + "Microsoft.WindowsCamera_8wekyb3d8bbwe!App" },
+        new[] { "janos:calendar" },
+        new[] { A + "Microsoft.Todos_8wekyb3d8bbwe!App" },
+        new[] { A + "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App", A + "Microsoft.Office.OneNote.MemoryPreview" },
+        new[] { A + "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", A + "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic" },
+        new[] { A + "Microsoft.WindowsStore_8wekyb3d8bbwe!App" } };
+
+    public static List<string> WithUsual(List<string> now)
+    {
+        var explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        var list = new List<string> { now.FirstOrDefault(p => Tiles.Kind(p) == "files") ?? explorer, "janos:apps" };
+        var middle = now.Where(p => Tiles.Kind(p) != "files" && !p.Equals("janos:apps", StringComparison.OrdinalIgnoreCase) && !p.Equals(SettingsApp, StringComparison.OrdinalIgnoreCase)).ToList();
+        list.AddRange(middle);
+        var exes = new HashSet<string>(middle.Select(ExeOf).Where(e => e != null), StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < Usual.Length; i++)
+        {
+            // a browser is there already: no second one
+            if (i == 0 && exes.Any(e => Regex.IsMatch(Path.GetFileName(e), @"^(msedge|chrome|firefox|brave|opera|vivaldi)\.exe$", RegexOptions.IgnoreCase))) { continue; }
+            string found = Usual[i].FirstOrDefault(p => p.StartsWith("janos:") || AppIndex.Info(p) != null);
+            if (found == null || middle.Contains(found, StringComparer.OrdinalIgnoreCase)) { continue; }
+            string exe = ExeOf(found);
+            if (exe != null && exes.Contains(exe)) { continue; }
+            list.Add(found);
+        }
+        list.Add(SettingsApp);
+        return list;
+    }
+
+    // once, and only for a Dock nobody changed (File Explorer, the taskbar's pins, System Settings)
+    public static void FillOnce()
+    {
+        if (Prefs.Get("dock_filled", "0") == "1") { return; }
+        var now = Load();
+        bool own = now.Any(p => Tiles.Kind(p) != "files" && !p.Equals(SettingsApp, StringComparison.OrdinalIgnoreCase) && p.IndexOf(@"\User Pinned\TaskBar\", StringComparison.OrdinalIgnoreCase) < 0);
+        if (!own) { Fill(); }
+        Prefs.Set("dock_filled", "1");
+    }
+
+    public static void Fill()
+    {
+        try { if (File.Exists(FilePath)) { File.Copy(FilePath, Path.Combine(Path.GetDirectoryName(FilePath), "dock-before.txt"), true); } }
+        catch (Exception ex) { Log.Write("dock list not kept: " + ex.Message); return; }
+        Save(WithUsual(Load()));
+    }
+
     public static string NameOf(string path)
     {
+        if (path.StartsWith("janos:", StringComparison.OrdinalIgnoreCase))
+        {
+            string part = path.Substring(6).ToLowerInvariant();
+            return part.Length == 0 ? path : char.ToUpperInvariant(part[0]) + part.Substring(1);
+        }
         if (path.IndexOf("immersivecontrolpanel", StringComparison.OrdinalIgnoreCase) >= 0) { return "System Settings"; }
         if (path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
         {
+            var app = AppIndex.Info(path);
+            if (app != null && !string.IsNullOrEmpty(app.Name)) { return app.Name; }
             int i = Math.Max(path.LastIndexOf('!'), path.LastIndexOf('\\'));
             return i >= 0 ? path.Substring(i + 1) : path;
         }
@@ -3555,6 +6049,14 @@ static class DockList
     {
         if (path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) { return path; }
         if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) { return Apps.LinkTarget(path); }
+        if (path.StartsWith("shell:AppsFolder", StringComparison.OrdinalIgnoreCase))
+        {
+            // a Store app is known by its id; another app by the program its shortcut runs
+            if (path.IndexOf('!') > 0) { return path; }
+            var app = AppIndex.Info(path);
+            string t = app == null ? null : app.Target;
+            return t != null && t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !Path.GetFileName(t).Equals("chrome_proxy.exe", StringComparison.OrdinalIgnoreCase) ? t : null;
+        }
         return null;
     }
 }
@@ -3569,6 +6071,8 @@ class DockBar : Form
     readonly bool preview;
     readonly float scale;
     int icon, pad, gap, dotSpace, labelSpace, mainMargin, room;
+    int wanted, grown;        // the chosen icon size and its magnified size, in pixels, before the Dock is made to fit the screen
+    DateTime drawnDay;        // the calendar's icon shows today
     readonly List<DockItem> items = new List<DockItem>();
     readonly List<DockItem> ends = new List<DockItem>();
     List<DockItem> shown = new List<DockItem>();
@@ -3582,6 +6086,9 @@ class DockBar : Form
     Rectangle body;           // the Dock's glass, in the window
     int cross;                // the window's size across the Dock (from the screen's edge inward)
     public MenuBar Bar;
+    public Rectangle Home = Displays.Main;      // the screen it is on: it moves to the one whose edge the pointer is held at
+    public Bitmap Last;                         // for tests with pretended screens: the last drawing, and where it goes
+    public Point LastAt { get; private set; }
 
     // choices
     string edge = "bottom";   // bottom, left or right
@@ -3642,6 +6149,7 @@ class DockBar : Form
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         LoadChoices();
+        if (!preview) { DockList.FillOnce(); }
         LoadPinned();
         LoadEnds();
         LoadRecent();
@@ -3667,8 +6175,12 @@ class DockBar : Form
         base.OnHandleCreated(e);
         PlaceBar();
         CheckApps(true);
+        Edges();
         if (autoHide && !preview) { slide.Set(1); tucked = true; Render(); }
     }
+
+    // the first drawing comes before the window is shown, and showing it puts it back at its first place
+    protected override void OnShown(EventArgs e) { base.OnShown(e); Render(); }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
@@ -3683,7 +6195,41 @@ class DockBar : Form
         base.WndProc(ref m);
     }
 
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    // above the Apps grid and Overview, which cover the screen
+    public void Raise() { if (IsHandleCreated) { SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); } }
+    // the part of the screen's bottom the Dock takes
+    public int Room { get { return edge == "bottom" && !autoHide ? Reserved() : S(24); } }
+    public int RoomOn(Rectangle screen) { return screen == Home ? Room : S(24); }
+
     public void Reserve() { if (appBar != null) { appBar.Register(); } }
+
+    // ---- several screens
+    public void MoveTo(Rectangle screen)
+    {
+        if (screen == Home || dragging || menuOpen || !Displays.All.Contains(screen)) { return; }
+        Home = screen;
+        hover = -1;
+        tucked = false;
+        slide.Set(Motion.Reduced ? 0 : 1);
+        PlaceBar();
+        Render();
+        Raise();
+        if (slide.Go(0, 240)) { Motion.Run(() => { Render(); return slide.Moving; }); }
+        if (autoHide) { hideSoon.Start(); }
+        Edges();
+    }
+
+    public void ScreensChanged()
+    {
+        Home = Prefs.Get("dock_follow", "1") == "0" ? Displays.Main : Displays.Again(Home);
+        PlaceBar();
+        Reserve();
+        Render();
+        Edges();
+    }
+
+    void Edges() { if (!preview) { DockEdge.Set(Home, edge, Displays.Several && Prefs.Get("dock_follow", "1") != "0"); } }
 
     // ---- choices
     int Choice(string key, int fallback, int min, int max)
@@ -3705,13 +6251,20 @@ class DockBar : Form
         bounce = Pref("dock_bounce", "1") != "0";
         dots = Pref("dock_dots", "1") != "0";
         recents = Pref("dock_recents", "1") != "0";
-        icon = S(size);
-        pad = Math.Max(S(5), icon / 6);
+        wanted = S(size);
+        grown = S(magnify);
+        SetIcon(wanted);
+    }
+
+    void SetIcon(int px)
+    {
+        icon = px;
+        pad = Math.Max(S(5), icon / 7);
         gap = Math.Max(S(4), icon / 8);
         dotSpace = S(8);
         labelSpace = Vertical ? S(240) : S(34);
         mainMargin = Vertical ? S(24) : S(90);
-        room = Math.Max(magnify > 0 ? S(magnify) - icon : 0, bounce ? icon / 2 + S(4) : 0);
+        room = Math.Max(magnify > 0 ? Math.Max(0, grown - icon) : 0, bounce ? icon / 2 + S(4) : 0);
     }
 
     // Settings and desktop.txt changed: everything is read again
@@ -3729,7 +6282,9 @@ class DockBar : Form
             if (!autoHide) { slide.Set(0); tucked = false; }
             else if (!wasHiding) { slide.Set(0); tucked = false; hideSoon.Start(); }
         }
+        if (IsHandleCreated && !preview) { ScreensChanged(); }
         CheckApps(true);
+        Tiles.KeepSizes(PictureSize(), S(AppsGrid.IconSize), S(FilesWindow.IconSize));
     }
 
     // a slider in Settings being dragged: the Dock follows it at once, without saving
@@ -3752,7 +6307,8 @@ class DockBar : Form
         if (appBar != null && (autoHide || appBar.Edge != want)) { appBar.Remove(); appBar = null; }
         if (!autoHide)
         {
-            if (appBar == null) { appBar = new AppBar(this, want, Reserved()); }
+            if (appBar == null) { appBar = new AppBar(this, want, Reserved(), Home); }
+            else if (appBar.Screen != Home) { appBar.Screen = Home; appBar.Resize(Reserved()); appBar.Place(); }
             else { appBar.Resize(Reserved()); }
         }
     }
@@ -3760,11 +6316,22 @@ class DockBar : Form
     // a check soon after the front window changed: an app may have opened or closed
     public void SoonRefresh() { check.Stop(); check.Interval = 700; check.Start(); }
 
+    // the usual apps join the Dock (Settings > Desktop & Dock)
+    public void FillWithUsual() { DockList.Fill(); LoadPinned(); CheckApps(true); }
+    public bool Keeps(string path) { return items.Any(i => i.Pinned && i.Path.Equals(path, StringComparison.OrdinalIgnoreCase)); }
+    public void Keep(string path, bool keep)
+    {
+        var list = items.Where(x => x.Pinned && !x.Path.Equals(path, StringComparison.OrdinalIgnoreCase)).Select(x => x.Path).ToList();
+        if (keep) { list.Insert(list.Count > 0 && list[list.Count - 1] == DockList.SettingsApp ? list.Count - 1 : list.Count, path); }
+        SavePins(list);
+    }
+
     void LoadPinned()
     {
         items.RemoveAll(i => i.Pinned);
         int at = 0;
-        foreach (string p in DockList.Load())
+        // a preview's -dockset usual=1: the Dock as "Add the usual apps" makes it, saved nowhere
+        foreach (string p in preview && TestPrefs.ContainsKey("usual") ? DockList.WithUsual(DockList.Load()) : DockList.Load())
         {
             items.Insert(at++, new DockItem { Path = p, Exe = DockList.ExeOf(p), Name = DockList.NameOf(p), Pinned = true });
         }
@@ -3784,7 +6351,7 @@ class DockBar : Form
         {
             if (File.Exists(RecentFile))
             {
-                foreach (string l in File.ReadAllLines(RecentFile)) { if (l.Trim().Length > 0 && File.Exists(l.Trim())) { recent.Add(l.Trim()); } }
+                foreach (string l in File.ReadAllLines(RecentFile)) { if (l.Trim().Length > 0 && (l.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) || File.Exists(l.Trim()))) { recent.Add(l.Trim()); } }
             }
         }
         catch (Exception ex) { Log.Write("dock recent: " + ex.Message); }
@@ -3806,6 +6373,7 @@ class DockBar : Form
         else { var i = new Native.RBINFO32 { cbSize = Marshal.SizeOf(typeof(Native.RBINFO32)) }; if (Native.SHQueryRecycleBin32(root, ref i) == 0) { n = i.Items; } }
         bool changed = trashCount >= 0 && (n == 0) != (trashCount == 0);
         trashCount = n;
+        Tiles.TrashFull = n > 0;
         if (changed) { Icons.Forget(Trash); }
         return changed;
     }
@@ -3854,11 +6422,12 @@ class DockBar : Form
             if (!nowList.SequenceEqual(newList, StringComparer.OrdinalIgnoreCase))
             {
                 items.RemoveAll(i => !i.Pinned);
-                foreach (string exe in after) { items.Add(new DockItem { Path = exe, Exe = exe, Name = Apps.NameOfExe(exe), Running = true }); }
-                foreach (string exe in lately) { items.Add(new DockItem { Path = exe, Exe = exe, Name = Apps.NameOfExe(exe), Recent = true }); }
+                foreach (string exe in after) { items.Add(new DockItem { Path = exe, Exe = exe, Name = DockList.NameOf(exe), Running = true }); }
+                foreach (string exe in lately) { items.Add(new DockItem { Path = exe, Exe = exe, Name = DockList.NameOf(exe), Recent = true }); }
                 changed = true;
             }
             if (TrashChanged()) { changed = true; }
+            if (drawnDay != DateTime.Today) { changed = true; }
             if (changed) { Render(); }
         }
         catch (Exception ex) { Log.Write("dock check: " + ex.Message); }
@@ -3867,9 +6436,10 @@ class DockBar : Form
     // ---- where things go
     Rectangle ScreenArea()
     {
-        var s = Screen.PrimaryScreen.Bounds;
+        var s = Home;
         if (!Vertical) { return s; }
-        int top = Bar != null && Bar.Visible && Bar.Top <= s.Top + 2 ? Bar.Bottom : s.Top;
+        var above = MenuBar.On(s);
+        int top = above != null && above.Visible && above.Place.Top <= s.Top + 2 ? above.Place.Bottom : s.Top;
         return Rectangle.FromLTRB(s.Left, top, s.Right, s.Bottom);
     }
 
@@ -3893,7 +6463,7 @@ class DockBar : Form
         int n = shown.Count;
         var sizes = new int[n];
         double f = magnify > 0 ? mag.Value : 0;
-        int extra = magnify > 0 ? S(magnify) - icon : 0;
+        int extra = magnify > 0 ? Math.Max(0, grown - icon) : 0;
         double pointer = double.NaN;
         if (f > 0.001)
         {
@@ -3935,6 +6505,14 @@ class DockBar : Form
         int pinned = items.Count(i => i.Pinned);
         var area = ScreenArea();
         int areaStart = Vertical ? area.Top : area.Left, areaLen = Vertical ? area.Height : area.Width;
+        // more icons than fit: all of them get smaller, like on a Mac
+        int before = icon;
+        SetIcon(wanted);
+        int over = BaseLength(pinned) - (areaLen - S(24));
+        if (over > 0) { SetIcon(Math.Max(S(20), wanted - (int)Math.Ceiling(over * 8.0 / 9 / Math.Max(1, shown.Count)))); }
+        while (icon > S(20) && BaseLength(pinned) > areaLen - S(24)) { SetIcon(icon - 1); }
+        if (icon != before) { PlaceBar(); }
+        drawnDay = DateTime.Today;
         int baseLen = BaseLength(pinned);
         int baseStart = areaStart + (areaLen - baseLen) / 2;
         int len;
@@ -3943,7 +6521,7 @@ class DockBar : Form
         int t = Thickness();
         cross = S(4) + t + room + labelSpace;
         int mainLen = len + mainMargin * 2;
-        var screen = Screen.PrimaryScreen.Bounds;
+        var screen = Home;
 
         // auto-hide: out of sight, only a thin strip is left at the edge to bring it back
         if (tucked && !slide.Moving && !preview)
@@ -3953,14 +6531,21 @@ class DockBar : Form
             using (var thin = new Bitmap(Vertical ? strip : baseLen, Vertical ? baseLen : strip, PixelFormat.Format32bppArgb))
             {
                 using (var g = Graphics.FromImage(thin)) { g.Clear(Color.FromArgb(1, 0, 0, 0)); }
-                var at = edge == "left" ? new Point(screen.Left, baseStart) : edge == "right" ? new Point(screen.Right - strip, baseStart) : new Point(baseStart, screen.Bottom - strip);
+                var edgeAt = edge == "left" ? new Point(screen.Left, baseStart) : edge == "right" ? new Point(screen.Right - strip, baseStart) : new Point(baseStart, screen.Bottom - strip);
                 body = new Rectangle(Point.Empty, thin.Size);
-                Layered.Apply(this, thin, Program.Hidden ? new Point(-32000, -32000) : at);
+                Layered.Apply(this, thin, Program.Hidden ? new Point(-32000, -32000) : edgeAt);
             }
             return;
         }
 
         body = R(mainMargin, S(4), len, t);
+        // where the window goes: at the screen's edge, centered along it, slid out while hiding
+        int outBy = (int)Math.Round(slide.Value * (S(4) + t + S(6)));
+        Point at;
+        int windowStart = start - mainMargin;
+        if (edge == "left") { at = new Point(screen.Left - outBy, windowStart); }
+        else if (edge == "right") { at = new Point(screen.Right - cross + outBy, windowStart); }
+        else { at = new Point(windowStart, (preview && !Program.Hidden && !Program.GenieTest && !Displays.Pretending ? screen.Top + screen.Height / 2 + cross : screen.Bottom) - cross + outBy); }
         using (var bmp = new Bitmap(Vertical ? cross : mainLen, Vertical ? mainLen : cross, PixelFormat.Format32bppArgb))
         {
             using (var g = Graphics.FromImage(bmp))
@@ -3971,10 +6556,9 @@ class DockBar : Form
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 var outer = new RectangleF(body.X + 0.5f, body.Y + 0.5f, body.Width - 1, body.Height - 1);
                 using (var path = Theme.Round(outer, S(20) * icon / S(48)))
-                using (var b = new SolidBrush(Theme.DockBack))
                 using (var p = new Pen(Theme.DockEdge))
                 {
-                    g.FillPath(b, path);
+                    Frost(g, path, at);
                     g.DrawPath(p, path);
                 }
                 // the glass rim: a thin light line just inside the edge, brighter on the side away from the screen's edge
@@ -3987,7 +6571,7 @@ class DockBar : Form
                 {
                     g.DrawPath(p, path);
                 }
-                int src = magnify > 0 ? Math.Max(icon, S(magnify)) : icon;
+                int src = PictureSize();
                 int pos = mainMargin + pad;
                 int iconFrom = S(4) + pad + dotSpace;     // icons start this far in from the screen's edge
                 Rectangle hoverIcon = Rectangle.Empty;
@@ -4018,7 +6602,8 @@ class DockBar : Form
                         using (var hl = Theme.Round(new RectangleF(r.X - S(3), r.Y - S(3), r.Width + S(6), r.Height + S(6)), S(11)))
                         using (var hb = new SolidBrush(Color.FromArgb(46, Theme.Dark ? Color.White : Color.Black))) { g.FillPath(hb, hl); }
                     }
-                    if (!held) { g.DrawImage(Icons.Get(it.Path, src), r); }
+                    if (!held) { g.DrawImage(Tiles.Get(it.Path, src), r); }
+                    if (!held && it.Path == DockList.SettingsApp) { float h = Math.Max(S(14), r.Height * 0.36f); Badges.Draw(g, Badges.Total, h, w => new PointF(r.Right - w * 0.82f, r.Y - h * 0.14f)); }
                     if (it.Running && dots && !held)
                     {
                         var dot = R(pos + z / 2 - S(2), S(4) + pad + S(2), S(4), S(4));
@@ -4029,17 +6614,29 @@ class DockBar : Form
                 }
                 if (hover >= 0 && !hoverIcon.IsEmpty) { DrawLabel(g, shown[hover], hoverIcon, bmp.Size); }
             }
-            // where the window goes: at the screen's edge, centered along it, slid out while hiding
-            int outBy = (int)Math.Round(slide.Value * (S(4) + t + S(6)));
-            Point at;
-            int windowStart = start - mainMargin;
-            if (edge == "left") { at = new Point(screen.Left - outBy, windowStart); }
-            else if (edge == "right") { at = new Point(screen.Right - cross + outBy, windowStart); }
-            else { at = new Point(windowStart, (preview ? screen.Top + screen.Height / 2 + cross : screen.Bottom) - cross + outBy); }
+            if (Displays.Pretending) { if (Last != null) { Last.Dispose(); } Last = new Bitmap(bmp); LastAt = at; }
             if (Program.Hidden) { at = new Point(-32000, -32000); }
             Layered.Apply(this, bmp, at);
             if (PictureFile != null) { bmp.Save(PictureFile, ImageFormat.Png); PictureFile = null; }
         }
+    }
+
+    // the pictures' size: a slider being dragged stretches one size, so nothing is made again for every step
+    int PictureSize() { return live.Count > 0 ? S(96) : (magnify > 0 ? Math.Max(icon, grown) : icon); }
+
+    // a red number at the icon's corner: notices about this PC not seen yet
+    // frosted glass: the wallpaper behind the Dock, blurred, under the Dock's tint (glass= sets how strong it is)
+    void Frost(Graphics g, GraphicsPath shape, Point window)
+    {
+        var screen = Home;
+        var soft = Wallpaper.Soft(screen);
+        using (var t = new TextureBrush(soft, WrapMode.TileFlipXY))
+        {
+            t.TranslateTransform(screen.X - window.X, screen.Y - window.Y);
+            t.ScaleTransform(screen.Width / (float)soft.Width, screen.Height / (float)soft.Height);
+            g.FillPath(t, shape);
+        }
+        using (var b = new SolidBrush(Color.FromArgb(Theme.DockBack.A * 7 / 10, Theme.DockBack))) { g.FillPath(b, shape); }
     }
 
     // the app's name, above the icon (beside it on a Dock at the left or right)
@@ -4065,7 +6662,7 @@ class DockBar : Form
     }
 
     // where a window of this program minimizes into: its icon in the Dock, or the Dock's far end (on the screen)
-    public Rectangle MinimizeTarget(string exe)
+    public Rectangle MinimizeTarget(string exe)   // exe: what the window belongs to (Apps.KeyOf)
     {
         if (!Visible || body.IsEmpty) { return Rectangle.Empty; }
         if (tucked)
@@ -4075,7 +6672,9 @@ class DockBar : Form
         }
         var it = exe == null ? null : shown.FirstOrDefault(i => i.Exe != null && !i.Icon.IsEmpty && i.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase));
         var r = it != null ? it.Icon : (shown.Count > 0 ? shown[shown.Count - 1].Icon : body);
-        return new Rectangle(Left + r.X, Top + r.Y, r.Width, r.Height);
+        Native.RECT w;      // where Windows has the Dock's window
+        if (!Native.GetWindowRect(Handle, out w)) { return Rectangle.Empty; }
+        return new Rectangle(w.Left + r.X, w.Top + r.Y, r.Width, r.Height);
     }
 
     int ItemAt(Point p)
@@ -4186,7 +6785,7 @@ class DockBar : Form
             if (best != now && best >= 0 && best < pinned) { items.RemoveAt(now); items.Insert(best, pressed); }
         }
         if (ghost == null) { ghost = new DockGhost(); }
-        ghost.ShowAt(Icons.Get(pressed.Path, magnify > 0 ? Math.Max(icon, S(magnify)) : icon), icon, c, dragOut, scale);
+        ghost.ShowAt(Tiles.Get(pressed.Path, PictureSize()), icon, c, dragOut, scale);
         Render();
     }
 
@@ -4206,6 +6805,18 @@ class DockBar : Form
     // ---- opening apps; it bounces until it is open
     void Open(DockItem it)
     {
+        // System Settings in the Dock is JanOS Settings (unless Windows Settings is chosen in General); with a red
+        // number on it, it opens at what the newest notice is about
+        if (it.Path == DockList.SettingsApp && WinSettings.On)
+        {
+            SettingsWindow.Show(NoticeBoard.UnreadPage ?? "general", scale);
+            return;
+        }
+        string kind = Tiles.Kind(it.Path);
+        if (FilesWindow.On && kind == "files") { FilesWindow.Bring(scale); SoonRefresh(); return; }
+        if (FilesWindow.On && kind == "downloads") { FilesWindow.Open(FilesWindow.Downloads, scale); SoonRefresh(); return; }
+        if (FilesWindow.On && kind == "trash") { FilesWindow.Open("trash", scale); SoonRefresh(); return; }
+        if (it.Path.StartsWith("janos:", StringComparison.OrdinalIgnoreCase)) { Apps.Open(it.Path); return; }
         if (it.Exe != null)
         {
             var w = Apps.Windows().FirstOrDefault(x => x.Key.Equals(it.Exe, StringComparison.OrdinalIgnoreCase));
@@ -4240,13 +6851,18 @@ class DockBar : Form
         {
             if (it.Path == Trash)
             {
-                Menus.Add(m, "Empty Trash\u2026", () => { Native.SHEmptyRecycleBin(Handle, null, 0); Icons.Forget(Trash); trashCount = -1; Render(); });
+                Menus.Add(m, "Empty Trash\u2026", () => { Native.SHEmptyRecycleBin(Handle, null, 0); trashCount = -1; TrashChanged(); Icons.Forget(Trash); Render(); });
             }
             Menus.Line(m);
             Menus.Add(m, "Hide Downloads and Trash", () => Prefs.Set("dock_ends", "0"));
         }
         else
         {
+            if (FilesWindow.On && Tiles.Kind(it.Path) == "files")
+            {
+                Menus.Add(m, "New Files Window", () => { FilesWindow.Open("home", scale); SoonRefresh(); });
+                Menus.Add(m, "File Explorer", () => Apps.Open(Apps.Explorer));
+            }
             if (it.Running && it.Exe != null)
             {
                 Menus.Add(m, "Quit", () =>
@@ -4324,6 +6940,3413 @@ class DockGhost : Form
             if (!Visible) { Show(); }
             Layered.Apply(this, bmp, new Point(pointer.X - bmp.Width / 2, pointer.Y - size / 2));
         }
+    }
+}
+
+// ---------------------------------------------------------------- the Windows key
+// Pressed and let go alone, the Windows key opens the Apps grid instead of Windows' Start. With another key it is
+// Windows' own shortcut as always (Windows+L, Windows+V...), except Windows+Tab (Overview) and Windows+E (Files).
+// It looks only at whether the Windows key is held and whether another key came with it: no key is kept, written down
+// or sent anywhere. It runs on a thread of its own, so a busy window never slows the keyboard down.
+// Limit: while an administrator's app is in front Windows shows its keys to no normal program; Start opens there.
+static class WinKey
+{
+    delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct KEY { public uint Vk, Scan, Flags, Time; public UIntPtr Extra; }
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    static readonly UIntPtr Mine = new UIntPtr(0x4A4F5331);   // marks the keys JanOS sends itself
+    static readonly HookProc proc = OnKey;
+    static IntPtr hook;
+    static Control ui;
+    static bool down, used, took;
+    static uint taken;       // Tab or E, until it goes up again: a held key repeats, and counts once
+    static volatile bool apps, overview, files;
+    public static Action Apps, Overview, Files;
+
+    public static void Start(Control window)
+    {
+        ui = window;
+        Choices();
+        var t = new Thread(() =>
+        {
+            hook = SetWindowsHookEx(13, proc, GetModuleHandle(null), 0);
+            if (hook == IntPtr.Zero) { Log.Write("the Windows key stays Windows' own: error " + Marshal.GetLastWin32Error()); return; }
+            Application.ApplicationExit += (s, e) => Stop();
+            Application.Run();
+        });
+        t.IsBackground = true;
+        t.Priority = ThreadPriority.AboveNormal;
+        t.Name = "Windows key";
+        t.Start();
+    }
+
+    public static void Stop() { var h = hook; hook = IntPtr.Zero; if (h != IntPtr.Zero) { UnhookWindowsHookEx(h); } }
+
+    // read when the settings change, never while a key is pressed
+    public static void Choices()
+    {
+        apps = !Prefs.Get("win_key", "apps").Equals("start", StringComparison.OrdinalIgnoreCase);
+        overview = Prefs.Get("overview_key", "1") != "0";
+        files = FilesWindow.On;
+    }
+
+    // Windows gives the keyboard only to a program that had the last input, and a pointer in a hot corner does not
+    // count: a key that does nothing, sent by JanOS, does
+    public static void Front(IntPtr window)
+    {
+        Native.SetForegroundWindow(window);
+        if (Native.GetForegroundWindow() == window) { return; }
+        Send(0xE8, 0);
+        Send(0xE8, 2);
+        Native.SetForegroundWindow(window);
+    }
+
+    static bool Held(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    static void Send(byte vk, uint flags) { Native.keybd_event(vk, 0, flags, Mine); }
+    static void Tell(Action a) { if (a != null) { try { ui.BeginInvoke(a); } catch (Exception) { } } }
+
+    static IntPtr OnKey(int code, IntPtr w, IntPtr l)
+    {
+        if (code == 0)
+        {
+            var k = (KEY)Marshal.PtrToStructure(l, typeof(KEY));
+            if (k.Extra != Mine && Handle(k, w.ToInt32())) { return new IntPtr(1); }
+        }
+        return CallNextHookEx(hook, code, w, l);
+    }
+
+    // true: the key goes no further
+    static bool Handle(KEY k, int message)
+    {
+        bool press = message == 0x100 || message == 0x104, win = k.Vk == 0x5B || k.Vk == 0x5C;
+        if (win && press)
+        {
+            // a new press (its release can be missed, as when Windows+L locks the screen), not the repeat of a held key
+            if (!down || !Held((int)k.Vk)) { down = true; took = false; used = Held(0x10) || Held(0x11) || Held(0x12); }
+            return false;
+        }
+        if (win)
+        {
+            bool alone = down && !used && apps, hide = alone || (down && took);
+            down = false;
+            if (!hide) { return false; }
+            // Windows opens Start when the key goes up with nothing pressed in between: a key that does nothing comes first
+            Send(0xE8, 0);
+            Send(0xE8, 2);
+            Send((byte)k.Vk, 1 | 2);
+            if (alone) { Tell(Apps); }
+            return true;
+        }
+        if (!press) { if (k.Vk == taken) { taken = 0; } return false; }
+        if (!down) { return false; }
+        used = true;
+        if (k.Vk == taken) { return true; }
+        bool plain = !Held(0x10) && !Held(0x11) && !Held(0x12);
+        if (plain && k.Vk == 0x09 && overview) { took = true; taken = k.Vk; Tell(Overview); return true; }
+        if (plain && k.Vk == 0x45 && files) { took = true; taken = k.Vk; Tell(Files); return true; }
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------- the Apps grid
+// All apps on the whole screen, over the blurred wallpaper: the Windows key, or Apps in the Dock. Type to find one,
+// wheel, arrows or drag for the next page, Enter or a click opens. Windows' own tools are together in one folder.
+class AppsGrid : Form
+{
+    public const int IconSize = 76;
+    static AppsGrid current;
+    public static bool IsOpen { get { return current != null && current.Visible; } }
+
+    class Cell { public string Name, Id, Target; public List<Cell> Inside; }
+    readonly float scale;
+    readonly TextField find = new TextField();
+    readonly Font nameFont, findFont, headFont;
+    readonly Anim show = new Anim(0), slide = new Anim(0);
+    readonly System.Windows.Forms.Timer blink = new System.Windows.Forms.Timer { Interval = 530 };
+    List<Cell> all = new List<Cell>(), cells = new List<Cell>();
+    readonly List<KeyValuePair<Rectangle, int>> spots = new List<KeyValuePair<Rectangle, int>>();
+    Cell folder;
+    Bitmap back;
+    Rectangle findBox, panel;
+    int page, selected = -1, cols = 7, rows = 5, cellW, cellH, lastWheel;
+    Rectangle on;       // the screen it is open on: the one with the pointer
+    Point area;
+    bool caretOn = true, closing, menuOpen;
+    Point pressAt;
+    bool pressed, dragged;
+    int dragX;
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+    int PerPage { get { return Math.Max(1, cols * rows); } }
+    int Pages { get { return Math.Max(1, (Cells.Count + PerPage - 1) / PerPage); } }
+    List<Cell> Cells { get { return folder != null ? folder.Inside : cells; } }
+
+    public static void Toggle(float scale)
+    {
+        if (IsOpen && !current.closing) { current.Dismiss(); return; }
+        if (OverviewWindow.IsOpen) { OverviewWindow.CloseNow(); }
+        if (current == null || current.IsDisposed) { current = new AppsGrid(scale); }
+        current.Open("");
+    }
+
+    // the pictures of all apps are made in the background once, a little after sign-in, so the first opening shows them
+    public static void Warm(float scale)
+    {
+        int size = (int)Math.Round(IconSize * scale);
+        Action all = null;
+        all = () =>
+        {
+            AppIndex.Loaded -= all;
+            foreach (var a in AppIndex.All) { Tiles.Later(a.Id, size, null); }
+        };
+        AppIndex.Loaded += all;
+    }
+
+    // for pictures of a hidden preview
+    public static void Test(string text, float scale) { current = new AppsGrid(scale); current.Open(text); }
+    public static bool Picture(string file)
+    {
+        if (!IsOpen) { return false; }
+        // every picture first, then the drawing
+        foreach (var c in current.Cells.Take(current.PerPage)) { if (c.Inside == null) { Tiles.Get(c.Id, current.S(IconSize)); } else { foreach (var i in c.Inside.Take(9)) { Tiles.Get(i.Id, current.S(IconSize)); } } }
+        using (var img = new Bitmap(current.Width, current.Height)) { current.DrawToBitmap(img, new Rectangle(Point.Empty, img.Size)); img.Save(file, ImageFormat.Png); }
+        return true;
+    }
+
+    AppsGrid(float scale)
+    {
+        this.scale = scale;
+        Text = "JanOS Apps";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        DoubleBuffered = true;
+        nameFont = new Font("Segoe UI", S(13.5f), GraphicsUnit.Pixel);
+        findFont = new Font("Segoe UI", S(15), GraphicsUnit.Pixel);
+        headFont = new Font("Segoe UI Semibold", S(24), GraphicsUnit.Pixel);
+        find.Changed += () => { folder = null; Fill(); };
+        blink.Tick += (s, e) => { caretOn = !caretOn; Invalidate(findBox); };
+        AppIndex.Loaded += () => { try { BeginInvoke(new Action(() => { if (Visible) { ReadApps(); Fill(); } })); } catch (Exception) { } };
+        Deactivate += (s, e) => { if (!menuOpen && !Program.Hidden) { Dismiss(); } };
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80; return cp; } }   // tool window: not in Alt+Tab
+    protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
+
+    void Open(string text)
+    {
+        closing = false;
+        folder = null;
+        page = 0;
+        slide.Set(0);
+        var screen = on = Displays.Here;
+        Bounds = Program.Hidden ? new Rectangle(-32000, -32000, screen.Width, screen.Height) : screen;
+        if (back != null) { back.Dispose(); }
+        back = Wallpaper.Backdrop(screen, Color.FromArgb(Theme.Dark ? 110 : 70, 0, 0, 0));
+        AppIndex.Refresh();
+        ReadApps();
+        Measure();
+        find.Set(text);
+        Fill();
+        show.Set(0);
+        Opacity = Motion.Reduced ? 1 : 0.01;
+        if (!Visible) { Show(); }
+        if (Program.Hidden) { show.Set(1); return; }
+        Activate();
+        WinKey.Front(Handle);
+        if (DockBar.Current != null) { DockBar.Current.Raise(); }
+        blink.Start();
+        show.Go(1, 190);
+        Motion.Run(Step);
+    }
+
+    bool Step()
+    {
+        if (IsDisposed || !Visible) { return false; }
+        double v = Motion.Clamp(show.Value);
+        Opacity = Math.Max(0.01, v);
+        Invalidate();
+        if (closing && !show.Moving) { Hide(); LetGo(); return false; }
+        return show.Moving || slide.Moving;
+    }
+
+    public static void CloseNow() { if (IsOpen) { current.blink.Stop(); current.Hide(); current.LetGo(); } }
+
+    public void Dismiss()
+    {
+        if (!Visible || closing) { return; }
+        blink.Stop();
+        closing = true;
+        if (show.Go(0, 150)) { Motion.Run(Step); } else { Hide(); LetGo(); }
+    }
+
+    // the full-screen picture is not kept while the grid is closed
+    void LetGo() { closing = false; if (back != null) { back.Dispose(); back = null; } }
+
+    void ReadApps()
+    {
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string[] papers = { ".html", ".htm", ".url", ".txt", ".pdf", ".rtf", ".chm", ".cmd" };
+        var list = new List<Cell> { new Cell { Name = "Files", Id = Apps.Explorer, Target = Apps.Explorer }, new Cell { Name = "JanOS Settings", Id = DockList.SettingsApp }, new Cell { Name = "Overview", Id = "janos:overview" } };
+        var tools = new List<Cell>();
+        foreach (var e in AppIndex.All.OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase))
+        {
+            string bare = e.Id.Substring(e.Id.IndexOf('\\') + 1), target = e.Target ?? "";
+            // manuals, web links and scripts in the Start menu are not apps
+            if (bare.StartsWith("http", StringComparison.OrdinalIgnoreCase) || papers.Any(p => bare.EndsWith(p, StringComparison.OrdinalIgnoreCase) || target.EndsWith(p, StringComparison.OrdinalIgnoreCase))) { continue; }
+            if (target.StartsWith("http", StringComparison.OrdinalIgnoreCase)) { continue; }
+            string kind = Tiles.Kind(e.Id);
+            if (kind == "settings" || (kind == "files" && FilesWindow.On)) { continue; }
+            var c = new Cell { Name = e.Name, Id = e.Id, Target = target };
+            bool tool = target.StartsWith(windows, StringComparison.OrdinalIgnoreCase) || bare.StartsWith("Microsoft.Windows.", StringComparison.OrdinalIgnoreCase) && bare.IndexOf('!') < 0;
+            (tool ? tools : list).Add(c);
+        }
+        if (tools.Count > 0) { list.Add(new Cell { Name = "Windows Tools", Inside = tools }); }
+        all = list;
+    }
+
+    void Fill()
+    {
+        string q = find.Text.Trim();
+        page = 0;
+        slide.Set(0);
+        if (q.Length == 0) { cells = all; selected = -1; }
+        else
+        {
+            cells = all.SelectMany(c => c.Inside ?? new List<Cell> { c }).Select(c => new { c, s = SearchBox.Score(c.Name, q) }).Where(x => x.s > 0)
+                .OrderByDescending(x => x.s).ThenBy(x => x.c.Name.Length).Select(x => x.c).ToList();
+            selected = cells.Count > 0 ? 0 : -1;
+        }
+        Invalidate();
+    }
+
+    void Measure()
+    {
+        int w = Width, h = Height, top = S(120), bottom = h - (DockBar.Current != null ? DockBar.Current.RoomOn(on) : S(80)) - S(46);
+        findBox = new Rectangle((w - S(260)) / 2, S(56), S(260), S(34));
+        cols = Math.Max(4, Math.Min(7, (w - S(120)) / S(150)));
+        rows = Math.Max(2, Math.Min(5, (bottom - top) / S(128)));
+        cellW = Math.Min(S(190), (w - S(160)) / cols);
+        cellH = Math.Min(S(166), (bottom - top) / rows);
+        area = new Point((w - cellW * cols) / 2, top + (bottom - top - cellH * rows) / 2);
+        panel = new Rectangle(area.X - S(20), area.Y - S(6), cellW * cols + S(40), cellH * rows + S(12));
+    }
+
+    // ---- drawing
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        if (back != null) { g.CompositingMode = CompositingMode.SourceCopy; g.DrawImageUnscaled(back, 0, 0); g.CompositingMode = CompositingMode.SourceOver; } else { g.Clear(Color.Black); }
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        using (var p = Theme.Round(findBox, S(9))) using (var b = new SolidBrush(Color.FromArgb(46, 255, 255, 255))) using (var pen = new Pen(Color.FromArgb(60, 255, 255, 255))) { g.FillPath(b, p); g.DrawPath(pen, p); }
+        Program.DrawMagnifier(g, new Rectangle(findBox.X + S(11), findBox.Y + S(10), S(14), S(14)), Color.FromArgb(200, 255, 255, 255), scale);
+        find.Draw(g, findFont, Color.White, Color.FromArgb(170, 255, 255, 255), new RectangleF(findBox.X + S(33), findBox.Y, findBox.Width - S(44), findBox.Height), "Search", caretOn && find.Text.Length > 0);
+        if (!e.ClipRectangle.IntersectsWith(new Rectangle(0, findBox.Bottom + 1, Width, Height))) { return; }   // only the caret blinks
+
+        spots.Clear();
+        double v = Motion.Clamp(show.Value);
+        var state = g.Save();
+        if (v < 1)
+        {
+            // the icons come from a little nearer, as the whole grid fades in
+            float z = (float)(1.12 - 0.12 * v);
+            g.TranslateTransform(Width / 2f, Height / 2f);
+            g.ScaleTransform(z, z);
+            g.TranslateTransform(-Width / 2f, -Height / 2f);
+        }
+        if (folder != null)
+        {
+            using (var fmt = new StringFormat { Alignment = StringAlignment.Center }) { g.DrawString(folder.Name, headFont, Brushes.White, new RectangleF(0, panel.Y - S(2), Width, S(36)), fmt); }
+        }
+        if (Cells.Count == 0)
+        {
+            using (var fmt = new StringFormat { Alignment = StringAlignment.Center })
+            using (var b = new SolidBrush(Color.FromArgb(190, 255, 255, 255))) { g.DrawString(AppIndex.All.Count == 0 ? "Reading the apps\u2026" : "No apps with that name", findFont, b, new RectangleF(0, Height * 0.42f, Width, S(40)), fmt); }
+        }
+        float x = -slide.Value * Width + dragX;
+        for (int p = 0; p < Pages; p++)
+        {
+            float px = p * Width + x;
+            if (px > -Width + 2 && px < Width - 2) { DrawPage(g, p, (int)Math.Round(px)); }
+        }
+        g.Restore(state);
+        // one dot for each page
+        if (Pages > 1)
+        {
+            int gap = S(18), dx = (Width - (Pages - 1) * gap) / 2, y = area.Y + cellH * rows + S(20);
+            for (int p = 0; p < Pages; p++) { using (var b = new SolidBrush(Color.FromArgb(p == page ? 235 : 90, 255, 255, 255))) { g.FillEllipse(b, dx + p * gap - S(4), y - S(4), S(8), S(8)); } }
+        }
+    }
+
+    void DrawPage(Graphics g, int p, int dx)
+    {
+        int ic = S(IconSize);
+        int push = folder != null ? S(22) : 0;
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (var shadow = new SolidBrush(Color.FromArgb(110, 0, 0, 0)))
+        {
+            for (int i = p * PerPage; i < Math.Min(Cells.Count, (p + 1) * PerPage); i++)
+            {
+                int n = i - p * PerPage;
+                var cell = new Rectangle(area.X + dx + (n % cols) * cellW, area.Y + push + (n / cols) * cellH, cellW, cellH);
+                var c = Cells[i];
+                var at = new Rectangle(cell.X + (cellW - ic) / 2, cell.Y + (cellH - ic - S(30)) / 2, ic, ic);
+                if (i == selected) { using (var path = Theme.Round(Rectangle.Inflate(at, S(12), S(9)), S(18))) using (var b = new SolidBrush(Color.FromArgb(44, 255, 255, 255))) { g.FillPath(b, path); } }
+                if (c.Inside != null) { DrawFolder(g, c, at); } else { DrawIcon(g, c.Id, ic, at); }
+                var label = new RectangleF(cell.X + S(4), at.Bottom + S(9), cellW - S(8), S(22));
+                g.DrawString(c.Name, nameFont, shadow, new RectangleF(label.X, label.Y + 1, label.Width, label.Height), fmt);
+                g.DrawString(c.Name, nameFont, Brushes.White, label, fmt);
+                if (p == page) { spots.Add(new KeyValuePair<Rectangle, int>(Rectangle.FromLTRB(cell.X + S(14), at.Y - S(8), cell.Right - S(14), (int)label.Bottom), i)); }
+            }
+        }
+    }
+
+    // the picture when it is ready; until then a plain tile, and it is made in the background
+    void DrawIcon(Graphics g, string id, int size, Rectangle at)
+    {
+        var b = Tiles.Ready(id, size);
+        if (b != null) { if (at.Width == b.Width) { g.DrawImage(b, at); } else { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(b, at); } return; }
+        using (var path = Theme.Squircle(Rectangle.Inflate(at, -at.Width / 20, -at.Width / 20))) using (var w = new SolidBrush(Color.FromArgb(40, 255, 255, 255))) { g.FillPath(w, path); }
+        Tiles.Later(id, size, () => { try { BeginInvoke(new Action(() => { if (Visible) { Invalidate(); } })); } catch (Exception) { } });
+    }
+
+    void DrawFolder(Graphics g, Cell c, Rectangle at)
+    {
+        using (var path = Theme.Squircle(Rectangle.Inflate(at, -at.Width / 24, -at.Width / 24))) using (var b = new SolidBrush(Color.FromArgb(70, 255, 255, 255))) { g.FillPath(b, path); }
+        int s = at.Width * 21 / 100, gap = at.Width * 5 / 100, x0 = at.X + (at.Width - s * 3 - gap * 2) / 2, y0 = at.Y + (at.Height - s * 3 - gap * 2) / 2;
+        for (int i = 0; i < Math.Min(9, c.Inside.Count); i++) { DrawIcon(g, c.Inside[i].Id, S(IconSize), new Rectangle(x0 + (i % 3) * (s + gap), y0 + (i / 3) * (s + gap), s, s)); }
+    }
+
+    // ---- moving about
+    void GoPage(int p)
+    {
+        p = Math.Max(0, Math.Min(Pages - 1, p));
+        page = p;
+        slide.Go(p, 260);
+        Motion.Run(Step);
+        Invalidate();
+    }
+
+    void Choose(int i)
+    {
+        if (Cells.Count == 0) { return; }
+        selected = Math.Max(0, Math.Min(Cells.Count - 1, i));
+        if (selected / PerPage != page) { GoPage(selected / PerPage); }
+        Invalidate();
+    }
+
+    void Run(int i)
+    {
+        if (i < 0 || i >= Cells.Count) { return; }
+        var c = Cells[i];
+        if (c.Inside != null) { folder = c; page = 0; slide.Set(0); selected = -1; Invalidate(); return; }
+        Dismiss();
+        Start(c);
+    }
+
+    void Start(Cell c)
+    {
+        string kind = Tiles.Kind(c.Id);
+        if (kind == "files" && FilesWindow.On) { FilesWindow.Bring(scale); }
+        else if (kind == "settings") { SettingsWindow.Show("general", scale); }
+        else { Apps.Open(c.Id); }
+        if (DockBar.Current != null) { DockBar.Current.SoonRefresh(); }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        Keys code = keyData & Keys.KeyCode;
+        if (code == Keys.Escape) { if (find.Text.Length > 0) { find.Set(""); } else if (folder != null) { folder = null; page = 0; slide.Set(0); Invalidate(); } else { Dismiss(); } return true; }
+        if (code == Keys.Enter) { Run(selected < 0 && find.Text.Length > 0 ? 0 : selected); return true; }
+        if (code == Keys.PageDown || (code == Keys.Right && (keyData & Keys.Control) != 0)) { GoPage(page + 1); return true; }
+        if (code == Keys.PageUp || (code == Keys.Left && (keyData & Keys.Control) != 0)) { GoPage(page - 1); return true; }
+        if (code == Keys.Down) { Choose(selected < 0 ? page * PerPage : selected + cols); return true; }
+        if (code == Keys.Up) { Choose(selected < 0 ? page * PerPage : selected - cols); return true; }
+        if (code == Keys.Tab) { Choose(selected < 0 ? page * PerPage : selected + ((keyData & Keys.Shift) != 0 ? -1 : 1)); return true; }
+        if (code == Keys.Right && (find.Text.Length == 0 || find.Caret == find.Text.Length)) { Choose(selected < 0 ? page * PerPage : selected + 1); return true; }
+        if (code == Keys.Left && (find.Text.Length == 0 || find.Caret == 0)) { Choose(selected < 0 ? page * PerPage : selected - 1); return true; }
+        if (find.Key(keyData)) { caretOn = true; Invalidate(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnKeyPress(KeyPressEventArgs e)
+    {
+        if (find.Char(e.KeyChar)) { caretOn = true; e.Handled = true; }
+        base.OnKeyPress(e);
+    }
+
+    int At(Point p) { foreach (var s in spots) { if (s.Key.Contains(p)) { return s.Value; } } return -1; }
+
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { pressed = true; dragged = false; pressAt = e.Location; } }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (pressed)
+        {
+            if (!dragged && Math.Abs(e.X - pressAt.X) > S(12) && Pages > 1) { dragged = true; }
+            if (dragged) { dragX = e.X - pressAt.X; Invalidate(); }
+            return;
+        }
+        int i = At(e.Location);
+        if (i >= 0 && i != selected) { selected = i; Invalidate(); }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Right) { int r = At(e.Location); if (r >= 0 && Cells[r].Inside == null) { CellMenu(Cells[r], e.Location); } return; }
+        if (e.Button != MouseButtons.Left || !pressed) { return; }
+        pressed = false;
+        if (dragged)
+        {
+            // let go: the nearest page, or the next one after a clear push
+            float now = slide.Value - dragX / (float)Width;
+            int to = dragX < -Width / 8 ? page + 1 : (dragX > Width / 8 ? page - 1 : page);
+            dragX = 0;
+            dragged = false;
+            slide.Set(now);
+            GoPage(to);
+            return;
+        }
+        int i = At(e.Location);
+        if (i >= 0) { Run(i); return; }
+        if (findBox.Contains(e.Location)) { return; }
+        if (folder != null) { folder = null; page = 0; slide.Set(0); selected = -1; Invalidate(); return; }
+        Dismiss();
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (Environment.TickCount - lastWheel < 260) { return; }   // a touchpad sends many small turns for one swipe
+        lastWheel = Environment.TickCount;
+        GoPage(page - Math.Sign(e.Delta));
+    }
+
+    void CellMenu(Cell c, Point at)
+    {
+        var m = Menus.New();
+        Menus.Add(m, "Open", () => { Dismiss(); Start(c); });
+        bool exe = c.Target != null && c.Target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(c.Target);
+        if (exe && c.Id != Apps.Explorer)
+        {
+            Menus.Add(m, "Open as Administrator\u2026", () =>
+            {
+                Dismiss();
+                try { Process.Start(new ProcessStartInfo(c.Target) { UseShellExecute = true, Verb = "runas" }); }
+                catch (System.ComponentModel.Win32Exception) { }   // the question was answered No
+            });
+            Menus.Add(m, "Show in Files", () => { Dismiss(); FilesWindow.Reveal(c.Target); });
+        }
+        Menus.Line(m);
+        var dock = DockBar.Current;
+        if (dock != null)
+        {
+            if (dock.Keeps(c.Id)) { Menus.Add(m, "Remove from Dock", () => dock.Keep(c.Id, false)); }
+            else { Menus.Add(m, "Keep in Dock", () => dock.Keep(c.Id, true)); }
+        }
+        Menus.Add(m, "Uninstall Apps\u2026", () => { Dismiss(); SettingsWindow.Show("apps", scale); });
+        menuOpen = true;
+        m.Closed += (s, e) => { menuOpen = false; BeginInvoke(new Action(m.Dispose)); };
+        m.Show(this, at);
+    }
+}
+
+// ---------------------------------------------------------------- Overview
+// Every open window side by side, as live pictures by Windows' compositor (DWM): click one to go to it. Windows+Tab,
+// the app menu, the Apps grid or a hot corner. At the top: Windows' desktops, read from Windows' own list; going to
+// one presses Windows+Ctrl+arrows, the only way Windows offers.
+class OverviewWindow : Form
+{
+    static OverviewWindow current;
+    public static bool IsOpen { get { return current != null && current.Visible; } }
+    class Win { public IntPtr Handle, Thumb; public string Title, Key; public Rectangle From, To, Crop; }
+    readonly float scale;
+    readonly Font font, small;
+    readonly List<Win> wins = new List<Win>();
+    readonly List<KeyValuePair<Rectangle, Action>> hot = new List<KeyValuePair<Rectangle, Action>>();
+    readonly Anim show = new Anim(0);
+    Bitmap back;
+    int hover = -1, desktops = 1, desktop;
+    Action after;
+    bool closing;
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+
+    public static void Toggle(float scale)
+    {
+        if (IsOpen) { current.Dismiss(null); return; }
+        if (current == null || current.IsDisposed) { current = new OverviewWindow(scale); }
+        current.Open();
+    }
+    public static void CloseNow() { if (IsOpen) { current.Finish(); } }
+
+    public static bool Picture(string file)
+    {
+        if (!IsOpen) { return false; }
+        using (var img = new Bitmap(current.Width, current.Height)) { current.DrawToBitmap(img, new Rectangle(Point.Empty, img.Size)); img.Save(file, ImageFormat.Png); }
+        return true;
+    }
+
+    OverviewWindow(float scale)
+    {
+        this.scale = scale;
+        Text = "JanOS Overview";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        DoubleBuffered = true;
+        font = new Font("Segoe UI", S(14), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI Semibold", S(12.5f), GraphicsUnit.Pixel);
+        Deactivate += (s, e) => { if (!closing && !Program.Hidden) { Finish(); } };
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80; return cp; } }
+    protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
+
+    Rectangle on;       // the screen it is open on: the one with the pointer
+    void Open()
+    {
+        closing = false;
+        after = null;
+        hover = -1;
+        var screen = on = Displays.Here;
+        Bounds = Program.Hidden ? new Rectangle(-32000, -32000, screen.Width, screen.Height) : screen;
+        if (back != null) { back.Dispose(); }
+        back = Wallpaper.Backdrop(screen, Color.FromArgb(70, 0, 0, 0));
+        ReadDesktops();
+        wins.Clear();
+        foreach (var w in Apps.Windows())
+        {
+            if (Native.IsIconic(w.Value)) { continue; }
+            Native.RECT r;
+            if (!Native.GetWindowRect(w.Value, out r)) { continue; }
+            var whole = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+            Native.RECT f;
+            // without the unseen border Windows 10 and 11 keep around a window
+            var seen = Dwm.FrameBounds(w.Value, 9, out f, Marshal.SizeOf(typeof(Native.RECT))) == 0 ? Rectangle.FromLTRB(f.Left, f.Top, f.Right, f.Bottom) : whole;
+            if (seen.Width < 40 || seen.Height < 40) { continue; }
+            wins.Add(new Win { Handle = w.Value, Key = w.Key, Title = Apps.TitleOf(w.Value), From = new Rectangle(seen.X - screen.X, seen.Y - screen.Y, seen.Width, seen.Height),
+                Crop = new Rectangle(seen.X - whole.X, seen.Y - whole.Y, seen.Width, seen.Height) });
+        }
+        Arrange();
+        show.Set(0);
+        if (!Visible) { Show(); }
+        foreach (var w in Enumerable.Reverse(wins)) { IntPtr t; if (Genie.DwmRegisterThumbnail(Handle, w.Handle, out t) == 0) { w.Thumb = t; } }
+        if (Program.Hidden) { show.Set(1); return; }
+        Place();
+        Activate();
+        WinKey.Front(Handle);
+        if (DockBar.Current != null) { DockBar.Current.Raise(); }
+        show.Go(1, 260);
+        Motion.Run(Step);
+    }
+
+    // rows of windows, all made smaller by the same amount: as many rows as let them be biggest
+    void Arrange()
+    {
+        if (wins.Count == 0) { return; }
+        int top = S(150), bottom = Height - (DockBar.Current != null ? DockBar.Current.RoomOn(on) : S(80)) - S(30), gapX = S(34), gapY = S(56);
+        var room = new Rectangle(S(60), top, Width - S(120), Math.Max(S(100), bottom - top));
+        var order = wins.OrderBy(w => w.From.X + w.From.Width / 2).ToList();
+        double best = 0;
+        List<List<Win>> layout = null;
+        for (int n = 1; n <= Math.Min(6, order.Count); n++)
+        {
+            var lines = new List<List<Win>>();
+            int per = (order.Count + n - 1) / n;
+            for (int i = 0; i < order.Count; i += per) { lines.Add(order.Skip(i).Take(per).ToList()); }
+            double k = 0.92;
+            foreach (var line in lines) { k = Math.Min(k, (room.Width - (line.Count - 1) * gapX) / (double)line.Sum(w => w.From.Width)); }
+            k = Math.Min(k, (room.Height - (lines.Count - 1) * gapY) / (double)lines.Sum(l => l.Max(w => w.From.Height)));
+            if (k > best) { best = k; layout = lines; }
+        }
+        if (layout == null) { return; }
+        int tall = (int)(layout.Sum(l => l.Max(w => w.From.Height)) * best) + (layout.Count - 1) * gapY;
+        int y = room.Y + Math.Max(0, (room.Height - tall) / 2);
+        foreach (var line in layout)
+        {
+            int lineH = (int)(line.Max(w => w.From.Height) * best), lineW = (int)(line.Sum(w => w.From.Width) * best) + (line.Count - 1) * gapX, x = room.X + (room.Width - lineW) / 2;
+            foreach (var w in line)
+            {
+                int ww = (int)(w.From.Width * best), wh = (int)(w.From.Height * best);
+                w.To = new Rectangle(x, y + (lineH - wh) / 2, ww, wh);
+                x += ww + gapX;
+            }
+            y += lineH + gapY;
+        }
+    }
+
+    Rectangle Now(Win w)
+    {
+        double v = Motion.Clamp(show.Value);
+        return Rectangle.FromLTRB((int)Motion.Lerp(w.From.Left, w.To.Left, v), (int)Motion.Lerp(w.From.Top, w.To.Top, v), (int)Motion.Lerp(w.From.Right, w.To.Right, v), (int)Motion.Lerp(w.From.Bottom, w.To.Bottom, v));
+    }
+
+    void Place()
+    {
+        foreach (var w in wins)
+        {
+            if (w.Thumb == IntPtr.Zero) { continue; }
+            var r = Now(w);
+            var p = new Genie.THUMB
+            {
+                Flags = 1 | 2 | 4 | 8,
+                Dest = new Native.RECT { Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom },
+                Source = new Native.RECT { Left = w.Crop.Left, Top = w.Crop.Top, Right = w.Crop.Right, Bottom = w.Crop.Bottom },
+                Opacity = 255, Visible = 1
+            };
+            Genie.DwmUpdateThumbnailProperties(w.Thumb, ref p);
+        }
+    }
+
+    bool Step()
+    {
+        if (!Visible) { return false; }
+        Place();
+        Invalidate();
+        if (show.Moving) { return true; }
+        if (closing) { Finish(); }
+        return false;
+    }
+
+    // the windows go back to their places, then "then" runs
+    void Dismiss(Action then)
+    {
+        if (closing) { return; }
+        closing = true;
+        after = then;
+        if (show.Go(0, 200)) { Motion.Run(Step); } else { Finish(); }
+    }
+
+    void Finish()
+    {
+        closing = true;
+        foreach (var w in wins) { if (w.Thumb != IntPtr.Zero) { Genie.DwmUnregisterThumbnail(w.Thumb); w.Thumb = IntPtr.Zero; } }
+        var then = after;
+        after = null;
+        if (then != null) { then(); }     // while Overview is still in front: Windows then lets it choose the next window
+        Hide();
+        if (back != null) { back.Dispose(); back = null; }
+        closing = false;
+    }
+
+    void ReadDesktops()
+    {
+        desktops = 1;
+        desktop = 0;
+        const string at = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
+        var ids = Reg.Get(at, "VirtualDesktopIDs", null) as byte[];
+        var now = Reg.Get(at, "CurrentVirtualDesktop", null) as byte[];
+        if (ids == null || ids.Length < 16) { return; }
+        desktops = Math.Min(12, ids.Length / 16);
+        if (now == null || now.Length != 16) { return; }
+        for (int i = 0; i < desktops; i++) { if (ids.Skip(i * 16).Take(16).SequenceEqual(now)) { desktop = i; } }
+    }
+
+    void GoDesktop(int n)
+    {
+        int steps = n - desktop;
+        if (steps == 0) { Dismiss(null); return; }
+        Finish();
+        for (int i = 0; i < Math.Abs(steps); i++) { Apps.Keys(0x5B, 0x11, steps > 0 ? (byte)0x27 : (byte)0x25); }
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        if (back != null) { g.DrawImageUnscaled(back, 0, 0); } else { g.Clear(Color.Black); }
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        hot.Clear();
+        double v = Motion.Clamp(show.Value);
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        {
+            // the desktops
+            int tw = S(118), th = S(66), gap = S(18), x = (Width - desktops * tw - (desktops - 1) * gap) / 2, y = S(40) - (int)((1 - v) * S(130));
+            var soft = Wallpaper.Soft(on);
+            for (int i = 0; i < desktops; i++)
+            {
+                var r = new Rectangle(x + i * (tw + gap), y, tw, th);
+                using (var p = Theme.Round(r, S(8)))
+                using (var t = new TextureBrush(soft, WrapMode.TileFlipXY))
+                using (var pen = new Pen(i == desktop ? Color.White : Color.FromArgb(70, 255, 255, 255), i == desktop ? S(2.4f) : 1))
+                {
+                    t.TranslateTransform(r.X, r.Y);
+                    t.ScaleTransform(tw / (float)soft.Width, th / (float)soft.Height);
+                    g.FillPath(t, p);
+                    g.DrawPath(pen, p);
+                }
+                g.DrawString("Desktop " + (i + 1), small, Brushes.White, new RectangleF(r.X - S(10), r.Bottom + S(4), tw + S(20), S(20)), fmt);
+                int n = i;
+                hot.Add(new KeyValuePair<Rectangle, Action>(r, () => GoDesktop(n)));
+            }
+            var plus = new Rectangle(Width - S(78), y + th / 2 - S(17), S(34), S(34));
+            using (var p = Theme.Round(plus, S(10))) using (var b = new SolidBrush(Color.FromArgb(56, 255, 255, 255))) { g.FillPath(b, p); }
+            using (var pen = new Pen(Color.White, S(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            {
+                int cx = plus.X + plus.Width / 2, cy = plus.Y + plus.Height / 2;
+                g.DrawLine(pen, cx - S(6), cy, cx + S(6), cy);
+                g.DrawLine(pen, cx, cy - S(6), cx, cy + S(6));
+            }
+            hot.Add(new KeyValuePair<Rectangle, Action>(plus, () => { Finish(); Apps.Keys(0x5B, 0x11, 0x44); }));   // Windows+Ctrl+D: a new desktop
+
+            if (wins.Count == 0) { g.DrawString("No open windows", font, Brushes.White, new RectangleF(0, Height * 0.42f, Width, S(40)), fmt); }
+            for (int i = 0; i < wins.Count; i++)
+            {
+                var w = wins[i];
+                var r = Now(w);
+                if (w.Thumb == IntPtr.Zero || Program.Hidden) { using (var p = Theme.Round(r, S(8))) using (var b = new SolidBrush(Color.FromArgb(200, 60, 60, 66))) { g.FillPath(b, p); } }
+                if (i == hover) { using (var p = Theme.Round(Rectangle.Inflate(r, S(5), S(5)), S(11))) using (var pen = new Pen(Theme.Accent, S(3.4f))) { g.DrawPath(pen, p); } }
+                if (v < 0.6) { continue; }
+                // the app's icon and the window's title, under it; a cross to close it while the pointer is there
+                int ic = S(26);
+                float most = Math.Max(S(90), Math.Min(S(300), r.Width - S(40)));
+                float textW = Math.Min(most, g.MeasureString(w.Title, font, (int)most, fmt).Width + S(4));
+                float left = r.X + (r.Width - textW - ic - S(6)) / 2f, ly = r.Bottom + S(8);
+                g.DrawImage(Tiles.Get(w.Key, ic), new RectangleF(left, ly, ic, ic));
+                g.DrawString(w.Title, font, Brushes.White, new RectangleF(left + ic + S(6), ly, textW, ic), fmt);
+                if (i == hover)
+                {
+                    var x0 = new Rectangle((int)(left - S(28)), (int)ly + S(3), S(20), S(20));
+                    using (var b = new SolidBrush(Color.FromArgb(255, 95, 87))) { g.FillEllipse(b, x0); }
+                    using (var pen = new Pen(Color.FromArgb(150, 60, 0, 0), S(1.8f)))
+                    {
+                        g.DrawLine(pen, x0.X + S(6), x0.Y + S(6), x0.Right - S(6), x0.Bottom - S(6));
+                        g.DrawLine(pen, x0.Right - S(6), x0.Y + S(6), x0.X + S(6), x0.Bottom - S(6));
+                    }
+                    var win = w;
+                    hot.Add(new KeyValuePair<Rectangle, Action>(Rectangle.Inflate(x0, S(3), S(3)), () => CloseWindow(win)));
+                }
+            }
+        }
+    }
+
+    void CloseWindow(Win w)
+    {
+        Native.PostMessage(w.Handle, 0x10, IntPtr.Zero, IntPtr.Zero);
+        if (w.Thumb != IntPtr.Zero) { Genie.DwmUnregisterThumbnail(w.Thumb); }
+        wins.Remove(w);
+        hover = -1;
+        Arrange();
+        Place();
+        Invalidate();
+    }
+
+    int At(Point p) { for (int i = 0; i < wins.Count; i++) { var r = Now(wins[i]); r.Height += S(40); r.Inflate(S(6), 0); if (r.Contains(p)) { return i; } } return -1; }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        int i = At(e.Location);
+        if (i != hover) { hover = i; Invalidate(); }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (closing) { return; }
+        int i = At(e.Location);
+        if (e.Button == MouseButtons.Middle && i >= 0) { CloseWindow(wins[i]); return; }
+        if (e.Button != MouseButtons.Left) { return; }
+        foreach (var h in hot.ToList()) { if (h.Key.Contains(e.Location)) { h.Value(); return; } }
+        if (i >= 0) { var to = wins[i].Handle; Dismiss(() => Apps.Bring(to)); } else { Dismiss(null); }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        Keys code = keyData & Keys.KeyCode;
+        if (code == Keys.Escape) { Dismiss(null); return true; }
+        if (code == Keys.Enter && hover >= 0) { var to = wins[hover].Handle; Dismiss(() => Apps.Bring(to)); return true; }
+        if ((code == Keys.Right || code == Keys.Down || code == Keys.Tab) && wins.Count > 0) { hover = (hover + 1) % wins.Count; Invalidate(); return true; }
+        if ((code == Keys.Left || code == Keys.Up) && wins.Count > 0) { hover = (hover + wins.Count * 2 - 1) % wins.Count; Invalidate(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+}
+
+static class Dwm
+{
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] public static extern int FrameBounds(IntPtr h, int attr, out Native.RECT value, int size);
+}
+
+// ---------------------------------------------------------------- hot corners
+// The pointer pushed into a corner of a screen (where no other screen goes on) does what is chosen for it. Each corner that is on is a tiny
+// see-through window Windows tells about the pointer, so nothing is checked on a timer. All are off at first.
+class HotCorner : Form
+{
+    static readonly List<HotCorner> corners = new List<HotCorner>();
+    public static readonly string[] Keys = { "corner_tl", "corner_tr", "corner_bl", "corner_br" };
+    public static readonly string[] Names = { "Top left", "Top right", "Bottom left", "Bottom right" };
+    public static readonly string[] Acts = { "", "apps", "overview", "desktop", "notices", "search", "lock", "display" };
+    public static readonly string[] ActNames = { "Off", "Apps", "Overview", "Show the desktop", "Notification Center", "Search or Ask", "Lock Screen", "Turn the display off" };
+    readonly string act;
+    Rectangle screen;
+    bool inside;
+
+    public static void Set()
+    {
+        foreach (var c in corners) { c.Dispose(); }
+        corners.Clear();
+        var all = Displays.All;
+        foreach (var s in all) for (int i = 0; i < 4; i++)
+        {
+            string a = Prefs.Get(Keys[i], "").ToLowerInvariant();
+            if (a.Length == 0 || !Acts.Contains(a) || !Displays.Corner(all, s, i)) { continue; }
+            var c = new HotCorner(a) { screen = s };
+            corners.Add(c);
+            c.Show();
+            using (var b = new Bitmap(3, 3, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(b)) { g.Clear(Color.FromArgb(1, 0, 0, 0)); }
+                Layered.Apply(c, b, new Point(i % 2 == 0 ? s.Left : s.Right - 3, i < 2 ? s.Top : s.Bottom - 3));
+            }
+        }
+    }
+
+    public static void FullScreen(bool full) { foreach (var c in corners) { c.Visible = !full; } }
+    public static void HideCovered() { foreach (var c in corners) { c.Visible = !Displays.Covered(c.screen); } }
+
+    HotCorner(string act)
+    {
+        this.act = act;
+        Text = "JanOS Hot Corner";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x8; return cp; } }
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (inside || Control.MouseButtons != MouseButtons.None) { return; }   // once for each visit, and not while something is dragged there
+        inside = true;
+        Program.Part(act);
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); inside = false; }
+}
+
+// ---------------------------------------------------------------- file work, done by Windows' own shell
+// Copy, move, rename and delete the way File Explorer does them: with Windows' progress window, its questions when a
+// name is taken, and the Trash (Recycle Bin). Each runs on its own thread, so the window stays free.
+static class FileWork
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct OP64 { public IntPtr Owner; public uint Func; public IntPtr From, To; public ushort Flags; public int Aborted; public IntPtr Names, Title; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
+    struct OP32 { public IntPtr Owner; public uint Func; public IntPtr From, To; public ushort Flags; public int Aborted; public IntPtr Names, Title; }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")] static extern int Do64(ref OP64 op);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")] static extern int Do32(ref OP32 op);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern bool SHObjectProperties(IntPtr owner, uint kind, string path, string page);
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int StrCmpLogicalW(string a, string b);
+
+    const uint Move = 1, Copy = 2, Delete = 3, Rename = 4;
+    const ushort Undo = 0x40, NewName = 0x8, NoConfirm = 0x10, WarnIfGone = 0x4000, NoNewFolderQuestion = 0x200;
+
+    static void Run(IntPtr owner, uint what, IEnumerable<string> from, string to, ushort flags, Action done)
+    {
+        var t = new Thread(() =>
+        {
+            IntPtr f = IntPtr.Zero, d = IntPtr.Zero;
+            try
+            {
+                f = Marshal.StringToHGlobalUni(string.Join("\0", from.ToArray()) + "\0");      // the list ends with two zeros
+                if (to != null) { d = Marshal.StringToHGlobalUni(to + "\0"); }
+                int r;
+                if (IntPtr.Size == 8) { var op = new OP64 { Owner = owner, Func = what, From = f, To = d, Flags = flags }; r = Do64(ref op); }
+                else { var op = new OP32 { Owner = owner, Func = what, From = f, To = d, Flags = flags }; r = Do32(ref op); }
+                if (r != 0 && r != 0x4C7 && r != 0x75) { Log.Write("files: Windows answered " + r.ToString("X") + " to " + what); }
+            }
+            catch (Exception ex) { Log.Write("files: " + ex.Message); }
+            finally { if (f != IntPtr.Zero) { Marshal.FreeHGlobal(f); } if (d != IntPtr.Zero) { Marshal.FreeHGlobal(d); } }
+            if (done != null) { done(); }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();                       // not a background thread: a copy is finished even when JanOS Desktop quits
+    }
+
+    // To the Trash without a question, as on a Mac; Windows still asks when something would be deleted for good instead
+    public static void ToTrash(IntPtr owner, IEnumerable<string> what, Action done) { Run(owner, Delete, what, null, (ushort)(Undo | NoConfirm | WarnIfGone), done); }
+    public static void CopyTo(IntPtr owner, IEnumerable<string> what, string folder, Action done)
+    {
+        var list = what.ToList();
+        bool same = list.Any(p => string.Equals(Path.GetDirectoryName(p), folder.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
+        Run(owner, Copy, list, folder, (ushort)(Undo | NoNewFolderQuestion | (same ? NewName : 0)), done);
+    }
+    public static void MoveTo(IntPtr owner, IEnumerable<string> what, string folder, Action done)
+    {
+        var l = what.ToList();
+        Run(owner, Move, l, folder, (ushort)(Undo | NoNewFolderQuestion), () => { foreach (string p in l) { Follow(p, Path.Combine(folder, Path.GetFileName(p.TrimEnd('\\')))); } if (done != null) { done(); } });
+    }
+    public static void NameIt(IntPtr owner, string path, string name, Action done)
+    {
+        string to = Path.Combine(Path.GetDirectoryName(path), name);
+        Run(owner, Rename, new[] { path }, to, Undo, () => { Follow(path, to); if (done != null) { done(); } });
+    }
+    static void Follow(string from, string to) { if (Tags.Any && !File.Exists(from) && !Directory.Exists(from) && (File.Exists(to) || Directory.Exists(to))) { Tags.Moved(from, to); } }
+    // not to the Trash: only after a question
+    public static void Gone(IntPtr owner, IEnumerable<string> what, Action done) { Run(owner, Delete, what, null, NoConfirm, done); }
+    public static void Info(IntPtr owner, string path) { SHObjectProperties(owner, 2, path, null); }
+}
+
+// ---------------------------------------------------------------- tags
+// Colors a person gives to files and folders, as on a Mac. Kept in JanOS's own list (tags.txt: colors, a tab, the
+// path), so no file is changed. A file moved or renamed by JanOS keeps its tags; one moved by another app loses them.
+static class Tags
+{
+    public static readonly string[] Names = { "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray" };
+    public static readonly Color[] Colors = { Color.FromArgb(255, 69, 58), Color.FromArgb(255, 159, 10), Color.FromArgb(255, 204, 0), Color.FromArgb(48, 209, 88),
+        Color.FromArgb(10, 132, 255), Color.FromArgb(175, 82, 222), Color.FromArgb(142, 142, 147) };
+    static readonly string file = Path.Combine(Path.GetDirectoryName(Prefs.FilePath), "tags.txt");
+    static Dictionary<string, string> all;           // path: its colors, as "03"
+    static readonly object gate = new object();
+    public static event Action Changed;
+
+    static Dictionary<string, string> Read()
+    {
+        if (all != null) { return all; }
+        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (File.Exists(file))
+            {
+                foreach (string l in File.ReadAllLines(file))
+                {
+                    int i = l.IndexOf('\t');
+                    if (i > 0 && l.Substring(0, i).All(c => c >= '0' && c <= '6')) { d[l.Substring(i + 1)] = l.Substring(0, i); }
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("tags: " + ex.Message); }
+        return all = d;
+    }
+
+    static void Save()
+    {
+        try { File.WriteAllLines(file, all.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase).Select(x => x.Value + "\t" + x.Key).ToArray(), new UTF8Encoding(false)); }
+        catch (Exception ex) { Log.Write("tags not saved: " + ex.Message); }
+    }
+    static void Tell() { var c = Changed; if (c != null) { c(); } }
+
+    public static string Of(string path) { lock (gate) { string t; return path != null && Read().TryGetValue(path, out t) ? t : ""; } }
+    public static bool Any { get { lock (gate) { return Read().Count > 0; } } }
+    public static List<string> With(int color) { lock (gate) { return Read().Where(x => color < 0 || x.Value.IndexOf((char)('0' + color)) >= 0).Select(x => x.Key).ToList(); } }
+    public static bool Used(int color) { return With(color).Count > 0; }
+
+    // on for all of them, or off when all have it already
+    public static void Flip(List<string> paths, int color)
+    {
+        lock (gate)
+        {
+            Read();
+            string c = ((char)('0' + color)).ToString();
+            bool on = !paths.All(p => Of(p).Contains(c));
+            foreach (string p in paths)
+            {
+                string t = Of(p).Replace(c, "");
+                if (on) { t = new string((t + c).OrderBy(x => x).ToArray()); }
+                if (t.Length > 0) { all[p] = t; } else { all.Remove(p); }
+            }
+            Save();
+        }
+        Tell();
+    }
+
+    // a file or a folder with all that is in it has a new place
+    public static void Moved(string from, string to)
+    {
+        lock (gate)
+        {
+            var hit = Read().Where(x => x.Key.Equals(from, StringComparison.OrdinalIgnoreCase) || x.Key.StartsWith(from.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (hit.Count == 0) { return; }
+            foreach (var x in hit) { all.Remove(x.Key); all[to.TrimEnd('\\') + x.Key.Substring(from.TrimEnd('\\').Length)] = x.Value; }
+            Save();
+        }
+        Tell();
+    }
+
+    public static void Dots(Graphics g, string tags, float right, float middle, float d, Color ring)
+    {
+        for (int i = tags.Length - 1, n = 0; i >= 0 && n < 3; i--, n++)
+        {
+            var r = new RectangleF(right - d - n * d * 0.6f, middle - d / 2, d, d);
+            using (var b = new SolidBrush(Colors[tags[i] - '0'])) { g.FillEllipse(b, r); }
+            using (var p = new Pen(ring, Math.Max(1, d / 9))) { g.DrawEllipse(p, r); }
+        }
+    }
+}
+
+// the row of colors in a menu
+class TagRow : ToolStripLabel
+{
+    readonly List<string> paths;
+    readonly float scale;
+    int hot = -1;
+    public TagRow(List<string> paths, float scale) { this.paths = paths; this.scale = scale; AutoSize = false; Size = new Size((int)(218 * scale), (int)(30 * scale)); Margin = new Padding(0); AccessibleName = "Tags"; }
+    float Step { get { return 26 * scale; } }
+    int At(int x) { int i = (int)Math.Floor((x - 9 * scale) / Step); return i >= 0 && i < 7 ? i : -1; }
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); int n = At(e.X); if (n != hot) { hot = n; Invalidate(); } }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = -1; Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        int n = At(e.X);
+        if (n < 0) { return; }
+        var top = Owner as ToolStripDropDown;
+        if (top != null) { top.Close(ToolStripDropDownCloseReason.ItemClicked); }
+        Tags.Flip(paths, n);
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        for (int i = 0; i < 7; i++)
+        {
+            float d = (i == hot ? 19 : 16) * scale, cx = 9 * scale + Step * (i + 0.5f), cy = Height / 2f;
+            using (var b = new SolidBrush(Tags.Colors[i])) { g.FillEllipse(b, cx - d / 2, cy - d / 2, d, d); }
+            string c = ((char)('0' + i)).ToString();
+            bool on = paths.All(p => Tags.Of(p).Contains(c));
+            if (!on) { continue; }
+            using (var p = new Pen(Color.White, 1.8f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                g.DrawLines(p, new[] { new PointF(cx - 3.6f * scale, cy + 0.2f * scale), new PointF(cx - 1 * scale, cy + 3 * scale), new PointF(cx + 4 * scale, cy - 3.4f * scale) });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the right-click menu of files
+// The same menu on the desktop and in Files, in the order of a Mac's: Open, Move to Trash, Get Info, Rename, Compress,
+// Duplicate, Make Alias, Quick Look, Copy, Share, tags, Quick Actions, Copy To, Move To, Common, Launch With.
+// JanOS Settings > Right-Click Menus chooses the parts (menu_off=share,tags,copyto,common,launch,capture,rotate,markup,pdf,convert).
+static class FileMenu
+{
+    public class Of
+    {
+        public List<string> Paths;
+        public Control Owner;               // whose thread does the drawing
+        public float Scale;
+        public Action Open, Rename, Look, Done;
+    }
+
+    public static bool Shows(string part) { return Array.IndexOf(Prefs.Get("menu_off", "").ToLowerInvariant().Split(','), part) < 0; }
+    public static void Show(string part, bool on)
+    {
+        var l = Prefs.Get("menu_off", "").ToLowerInvariant().Split(',').Where(x => x.Length > 0 && x != part).ToList();
+        if (!on) { l.Add(part); }
+        Prefs.Set("menu_off", string.Join(",", l.ToArray()));
+    }
+
+    static readonly string[] Turnable = { ".jpg", ".jpeg", ".png", ".bmp" };
+    static readonly string[] Drawable = { ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff" };
+    static bool Is(string p, string[] kinds) { return Array.IndexOf(kinds, Path.GetExtension(p).ToLowerInvariant()) >= 0; }
+    static string Quoted(string p) { string n = p.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ? Path.GetFileNameWithoutExtension(p) : Path.GetFileName(p.TrimEnd((char)92)); if (n.Length > 28) { n = n.Substring(0, 25) + "\u2026"; } return "\u201C" + n.Replace("&", "&&") + "\u201D"; }
+
+    static void Say(Of o, string head, string text) { AskBox.Run(o.Owner.Visible ? o.Owner : null, o.Scale, Color.FromArgb(255, 149, 0), "\uE7BA", head, text, "OK", null, 0); }
+
+    // work that takes a moment, on a thread of its own; it is finished even when JanOS Desktop quits
+    static void Work(Of o, string what, Action act)
+    {
+        var t = new Thread(() =>
+        {
+            string err = null;
+            try { act(); } catch (Exception ex) { err = ex.Message; Log.Write(what + ": " + ex.Message); }
+            try { o.Owner.BeginInvoke(new Action(() => { if (o.Done != null) { o.Done(); } if (err != null) { Say(o, what + " did not work", err); } })); } catch (Exception) { }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+    }
+
+    public static string Unused(string folder, string name, string ending)
+    {
+        string p = Path.Combine(folder, name + ending);
+        for (int n = 2; File.Exists(p) || Directory.Exists(p); n++) { p = Path.Combine(folder, name + " " + n + ending); }
+        return p;
+    }
+
+    public static void Fill(ContextMenuStrip m, Of o)
+    {
+        var l = o.Paths;
+        bool one = l.Count == 1, folder = one && Directory.Exists(l[0]);
+        string first = l[0], where = Path.GetDirectoryName(first.TrimEnd('\\')) ?? first;
+        bool drive = l.Any(p => Path.GetDirectoryName(p.TrimEnd('\\')) == null);
+        Menus.Add(m, "Open", o.Open);
+        if (one && !folder)
+        {
+            var with = Menus.Sub(m, "Open With");
+            Menus.Fill(with, () => OpenWith.Fill(with, first));
+        }
+        if (!drive)
+        {
+            Menus.Line(m);
+            Menus.Add(m, "Move to Trash", () => { FileWork.ToTrash(o.Owner.Handle, l, () => Back(o)); });
+        }
+        Menus.Line(m);
+        Menus.Add(m, "Get Info", () => { foreach (string p in l.Take(6)) { FileWork.Info(o.Owner.Handle, p); } });
+        if (one && !drive) { Menus.Add(m, "Rename", o.Rename); }
+        if (!drive)
+        {
+            Menus.Add(m, "Compress " + (one ? Quoted(first) : l.Count + " Items"), () => Work(o, "Compressing", () => Zip.Make(l, Unused(where, one ? (folder ? Path.GetFileName(first) : Path.GetFileNameWithoutExtension(first)) : "Archive", ".zip"))));
+            if (one && Path.GetExtension(first).Equals(".zip", StringComparison.OrdinalIgnoreCase)) { Menus.Add(m, "Uncompress", () => Work(o, "Uncompressing", () => Zip.Open(first, Unused(where, Path.GetFileNameWithoutExtension(first), "")))); }
+            Menus.Add(m, "Duplicate", () => FileWork.CopyTo(o.Owner.Handle, l, where, () => Back(o)));
+            Menus.Add(m, "Make Alias", () => Work(o, "Making an alias", () => { foreach (string p in l) { Alias.Make(p, Unused(where, (Directory.Exists(p) ? Path.GetFileName(p) : Path.GetFileNameWithoutExtension(p)) + " alias", ".lnk")); } }));
+        }
+        if (one && o.Look != null) { Menus.Add(m, "Quick Look", o.Look); }
+        Menus.Line(m);
+        Menus.Add(m, "Copy", () => FilesWindow.ToClipboard(l, false));
+#if !NOMEDIA
+        if (Shows("share") && l.All(File.Exists)) { Menus.Add(m, "Share\u2026", () => ShareSheet.Open(o.Owner, l)); }
+#endif
+        if (Shows("tags") && !drive)
+        {
+            Menus.Line(m);
+            m.Items.Add(new TagRow(l, o.Scale));
+            Menus.Add(m, "Tags\u2026", () => FilesWindow.Open("tags", o.Scale));
+        }
+        Menus.Line(m);
+        var quick = Menus.Sub(m, "Quick Actions");
+        if (l.All(p => Is(p, Turnable)) && Shows("rotate"))
+        {
+            Menus.Add(quick, "Rotate Left", () => Work(o, "Rotating", () => { foreach (string p in l) { Pictures.Turn(p, RotateFlipType.Rotate270FlipNone); } }));
+            Menus.Add(quick, "Rotate Right", () => Work(o, "Rotating", () => { foreach (string p in l) { Pictures.Turn(p, RotateFlipType.Rotate90FlipNone); } }));
+        }
+        if (one && Is(first, Drawable) && Shows("markup")) { Menus.Add(quick, "Markup", () => Apps.Open("mspaint.exe", "\"" + first + "\"")); }
+        if (l.All(p => Is(p, Drawable)))
+        {
+            if (Shows("pdf")) { Menus.Add(quick, "Create PDF", () => Work(o, "Making the PDF", () => Pictures.Pdf(l, Unused(where, Path.GetFileNameWithoutExtension(first), ".pdf")))); }
+            if (Shows("convert"))
+            {
+                var c = Menus.Sub(quick, "Convert Image");
+                foreach (string k in new[] { "JPEG|.jpg", "PNG|.png", "TIFF|.tif" })
+                {
+                    var q = k.Split('|');
+                    Menus.Add(c, q[0], () => Work(o, "Converting", () => { foreach (string p in l) { Pictures.Convert(p, Unused(where, Path.GetFileNameWithoutExtension(p), q[1])); } }));
+                }
+            }
+        }
+        if (quick.Items.Count > 0) { Menus.Line(quick); }
+        Menus.Add(quick, "Customize\u2026", () => SettingsWindow.Show("menus", o.Scale));
+        if (Shows("copyto") && !drive)
+        {
+            var c = Menus.Sub(m, "Copy To");
+            Menus.Fill(c, () => Places(c, o, where, false));
+            var v = Menus.Sub(m, "Move To");
+            Menus.Fill(v, () => Places(v, o, where, true));
+        }
+        if (Shows("common"))
+        {
+            var c = Menus.Sub(m, "Common");
+            if (one && !folder && Shield.CanCheck) { Menus.Add(c, "Check with JanOS Protect", () => Checked(o, first)); Menus.Line(c); }
+            Menus.Add(c, one ? "Copy Path" : "Copy Paths", () => Clipboard.SetText(string.Join(Environment.NewLine, l.ToArray())));
+            Menus.Add(c, one ? "Copy Name" : "Copy Names", () => Clipboard.SetText(string.Join(Environment.NewLine, l.Select(p => Path.GetFileName(p)).ToArray())));
+            if (!drive)
+            {
+                Menus.Add(c, "Cut", () => FilesWindow.ToClipboard(l, true));
+                Menus.Line(c);
+                bool hid = l.All(p => (File.GetAttributes(p) & FileAttributes.Hidden) != 0);
+                Menus.Add(c, hid ? "Unhide" : "Hide", () => { foreach (string p in l) { var a = File.GetAttributes(p); File.SetAttributes(p, hid ? a & ~FileAttributes.Hidden : a | FileAttributes.Hidden); } Back(o); });
+                Menus.Line(c);
+                Menus.Add(c, "Delete Immediately\u2026", () =>
+                {
+                    string what = one ? Quoted(first).Replace("&&", "&") : l.Count + " items";
+                    if (AskBox.Run(o.Owner.Visible ? o.Owner : null, o.Scale, Color.FromArgb(255, 69, 58), "\uE74D", "Delete " + what + " for good?", "It does not go to the Trash. This cannot be undone.", "Delete", "Cancel", 0) == null) { return; }
+                    FileWork.Gone(o.Owner.Handle, l, () => Back(o));
+                });
+            }
+        }
+        if (Shows("launch") && one)
+        {
+            var c = Menus.Sub(m, "Launch With");
+            string dir = folder ? first : where;
+            Menus.Add(c, "Terminal", () => Terminal(dir));
+            if (!folder) { Menus.Add(c, "Notepad", () => Apps.Open("notepad.exe", "\"" + first + "\"")); }
+            foreach (var x in Editors) { string exe = x.Value; Menus.Add(c, x.Key, () => Apps.Open(exe, "\"" + first + "\"")); }
+        }
+    }
+
+    static void Checked(Of o, string file)
+    {
+        Program.RunHidden("protect check \"" + file + "\"", (code, text) => o.Owner.BeginInvoke(new Action(() =>
+        {
+            text = (text ?? "").Trim();
+            var tile = code == 0 ? Color.FromArgb(52, 199, 89) : code == 3 ? Color.FromArgb(255, 69, 58) : Color.FromArgb(255, 149, 0);
+            AskBox.Run(o.Owner.Visible ? o.Owner : null, o.Scale, tile, "\uEA18", Quoted(file).Replace("&&", "&"), text.Length > 0 && text.Length < 400 ? text : "The file could not be checked.", "OK", null, 0);
+        })));
+    }
+
+    static void Back(Of o) { try { o.Owner.BeginInvoke(new Action(() => { if (o.Done != null) { o.Done(); } if (DockBar.Current != null) { DockBar.Current.SoonRefresh(); } })); } catch (Exception) { } }
+
+    public static void Terminal(string folder)
+    {
+        try { Process.Start(new ProcessStartInfo("powershell.exe") { WorkingDirectory = folder, UseShellExecute = true }); } catch (Exception ex) { Log.Write("terminal: " + ex.Message); }
+    }
+
+    // code editors this PC has
+    static List<KeyValuePair<string, string>> editors;
+    static List<KeyValuePair<string, string>> Editors
+    {
+        get
+        {
+            if (editors != null) { return editors; }
+            string mine = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Programs"), here = Environment.ExpandEnvironmentVariables("%ProgramFiles%");
+            return editors = new[] { @"Visual Studio Code|Microsoft VS Code\Code.exe", @"Cursor|cursor\Cursor.exe", @"Sublime Text|Sublime Text\sublime_text.exe", @"Notepad++|Notepad++\notepad++.exe" }
+                .Select(x => x.Split('|')).Select(x => new KeyValuePair<string, string>(x[0], new[] { Path.Combine(mine, x[1]), Path.Combine(here, x[1]) }.FirstOrDefault(File.Exists))).Where(x => x.Value != null).ToList();
+        }
+    }
+
+    static void Places(ContextMenuStrip m, Of o, string where, bool move)
+    {
+        Func<Environment.SpecialFolder, string> F = f => Environment.GetFolderPath(f);
+        var l = new List<string[]> { new[] { "Desktop", F(Environment.SpecialFolder.DesktopDirectory) }, new[] { "Documents", F(Environment.SpecialFolder.MyDocuments) }, new[] { "Downloads", FilesWindow.Downloads },
+            new[] { "Pictures", F(Environment.SpecialFolder.MyPictures) }, new[] { "Movies", F(Environment.SpecialFolder.MyVideos) }, new[] { "Music", F(Environment.SpecialFolder.MyMusic) }, new[] { "Home", F(Environment.SpecialFolder.UserProfile) } };
+        Action<string> go = to => { if (move) { FileWork.MoveTo(o.Owner.Handle, o.Paths, to, () => Back(o)); } else { FileWork.CopyTo(o.Owner.Handle, o.Paths, to, () => Back(o)); } };
+        foreach (var x in l) { string to = x[1]; if (to.Length > 0) { Menus.Add(m, x[0], () => go(to)).Enabled = !(move && to.TrimEnd('\\').Equals(where.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)); } }
+        var usb = new List<DriveInfo>();
+        try { usb = DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Removable && d.IsReady).ToList(); } catch (Exception) { }
+        if (usb.Count > 0) { Menus.Line(m); }
+        foreach (var d in usb) { string to = d.Name; Menus.Add(m, "USB drive (" + to.TrimEnd('\\') + ")", () => go(to)); }
+        Menus.Line(m);
+        Menus.Add(m, "Choose Folder\u2026", () =>
+        {
+            using (var f = new FolderBrowserDialog { Description = move ? "Move to" : "Copy to", SelectedPath = where }) { if (f.ShowDialog(o.Owner) == DialogResult.OK) { go(f.SelectedPath); } }
+        });
+    }
+}
+
+// the apps Windows suggests for a file, by its ending
+static class OpenWith
+{
+    [ComImport, Guid("973810ae-9599-4b88-9e4d-6ee98c9552da"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEnumHandlers { [PreserveSig] int Next(int n, [MarshalAs(UnmanagedType.Interface)] out IHandler h, out int got); }
+    [ComImport, Guid("F04061AC-1659-4a3f-A954-775AA57FC083"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IHandler
+    {
+        void GetName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+        void GetUIName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+        void GetIconLocation([MarshalAs(UnmanagedType.LPWStr)] out string path, out int index);
+        [PreserveSig] int IsRecommended();
+        void MakeDefault([MarshalAs(UnmanagedType.LPWStr)] string name);
+        [PreserveSig] int Invoke(IntPtr data);
+    }
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IItem { void BindToHandler(IntPtr ctx, [MarshalAs(UnmanagedType.LPStruct)] Guid handler, [MarshalAs(UnmanagedType.LPStruct)] Guid iid, out IntPtr made); }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHAssocEnumHandlers(string ending, int filter, [MarshalAs(UnmanagedType.Interface)] out IEnumHandlers list);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHCreateItemFromParsingName(string path, IntPtr ctx, [MarshalAs(UnmanagedType.LPStruct)] Guid iid, [MarshalAs(UnmanagedType.Interface)] out IItem item);
+
+    public static void Fill(ContextMenuStrip m, string path)
+    {
+        try
+        {
+            IEnumHandlers list;
+            if (SHAssocEnumHandlers(Path.GetExtension(path), 1, out list) == 0)
+            {
+                IHandler h;
+                int got;
+                var seen = new HashSet<string>();
+                while (seen.Count < 12 && list.Next(1, out h, out got) == 0 && got == 1)
+                {
+                    string name;
+                    h.GetUIName(out name);
+                    if (string.IsNullOrEmpty(name) || !seen.Add(name)) { continue; }
+                    var mine = h;
+                    Menus.Add(m, name.Replace("&", "&&"), () => Run(mine, path));
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("open with: " + ex.Message); }
+        if (m.Items.Count > 0) { Menus.Line(m); }
+        Menus.Add(m, "Other\u2026", () => Apps.Open("rundll32.exe", "shell32.dll,OpenAs_RunDLL " + path));
+    }
+
+    static void Run(IHandler h, string path)
+    {
+        IItem item;
+        Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(path, IntPtr.Zero, typeof(IItem).GUID, out item));
+        IntPtr data;
+        item.BindToHandler(IntPtr.Zero, new Guid("B8C0BD9F-ED24-455c-83E6-D5390C4FE8C4"), new Guid("0000010e-0000-0000-C000-000000000046"), out data);
+        try { Marshal.ThrowExceptionForHR(h.Invoke(data)); } finally { Marshal.Release(data); }
+    }
+}
+
+// a shortcut, with Windows' own maker of them
+static class Alias
+{
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class Maker { }
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ILink
+    {
+        void GetPath(IntPtr a, int b, IntPtr c, uint d); void GetIDList(out IntPtr a); void SetIDList(IntPtr a); void GetDescription(IntPtr a, int b); void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string a);
+        void GetWorkingDirectory(IntPtr a, int b); void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string a); void GetArguments(IntPtr a, int b); void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string a);
+        void GetHotkey(out short a); void SetHotkey(short a); void GetShowCmd(out int a); void SetShowCmd(int a); void GetIconLocation(IntPtr a, int b, out int c); void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string a, int b);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string a, uint b); void Resolve(IntPtr a, uint b); void SetPath([MarshalAs(UnmanagedType.LPWStr)] string a);
+    }
+    public static void Make(string target, string lnk)
+    {
+        var l = (ILink)new Maker();
+        try
+        {
+            l.SetPath(target);
+            if (File.Exists(target)) { l.SetWorkingDirectory(Path.GetDirectoryName(target)); }
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)l).Save(lnk, true);
+        }
+        finally { Marshal.ReleaseComObject(l); }
+    }
+}
+
+static class Zip
+{
+    static object Call(string method, params object[] args)
+    {
+        var a = Assembly.Load("System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089");
+        try { return a.GetType("System.IO.Compression.ZipFile", true).InvokeMember(method, BindingFlags.InvokeMethod | BindingFlags.Public | BindingFlags.Static, null, null, args); }
+        catch (TargetInvocationException ex) { throw ex.InnerException ?? ex; }
+    }
+
+    public static void Make(List<string> what, string zip)
+    {
+        var modes = Assembly.Load("System.IO.Compression, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089").GetType("System.IO.Compression.ZipArchiveMode", true);
+        string part = zip + ".part";
+        try
+        {
+            dynamic z = Call("Open", part, Enum.ToObject(modes, 1));
+            try { foreach (string p in what) { Put(z, p, Path.GetFileName(p.TrimEnd('\\'))); } } finally { z.Dispose(); }
+            File.Move(part, zip);
+        }
+        catch (Exception) { try { File.Delete(part); } catch (Exception) { } throw; }
+    }
+
+    static void Put(dynamic z, string path, string name)
+    {
+        if (Directory.Exists(path))
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 && !Cloud(path)) { return; }        // a link to another place, which could lead back here
+            var inside = Directory.GetFileSystemEntries(path);
+            if (inside.Length == 0) { z.CreateEntry(name + "/"); }
+            foreach (string p in inside) { Put(z, p, name + "/" + Path.GetFileName(p)); }
+            return;
+        }
+        dynamic e = z.CreateEntry(name);
+        var t = File.GetLastWriteTime(path);
+        if (t.Year >= 1980 && t.Year < 2107) { e.LastWriteTime = new DateTimeOffset(t); }
+        using (Stream to = e.Open()) using (var from = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { from.CopyTo(to, 81920); }
+    }
+    static bool Cloud(string path) { string c = Environment.GetEnvironmentVariable("OneDrive"); return !string.IsNullOrEmpty(c) && path.StartsWith(c, StringComparison.OrdinalIgnoreCase); }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint how, uint flags, IntPtr template);
+
+    // Windows marks files from the internet: what comes out of a marked archive gets the same mark, so SmartScreen and
+    // Office still warn about it
+    public static void Open(string zip, string folder)
+    {
+        Call("ExtractToDirectory", zip, folder);
+        byte[] mark = null;
+        using (var h = CreateFile(zip + ":Zone.Identifier", 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+        {
+            if (!h.IsInvalid) { using (var f = new FileStream(h, FileAccess.Read)) { mark = new byte[Math.Min(f.Length, 4096)]; f.Read(mark, 0, mark.Length); } }
+        }
+        if (mark == null) { return; }
+        foreach (string p in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+        {
+            using (var h = CreateFile(p + ":Zone.Identifier", 0x40000000, 0, IntPtr.Zero, 2, 0, IntPtr.Zero))
+            {
+                if (!h.IsInvalid) { using (var f = new FileStream(h, FileAccess.Write)) { f.Write(mark, 0, mark.Length); } }
+            }
+        }
+    }
+}
+
+static class Pictures
+{
+    static Image Read(string p) { return Image.FromStream(new MemoryStream(File.ReadAllBytes(p))); }
+    static void Upright(Image i)
+    {
+        if (!i.PropertyIdList.Contains(0x112)) { return; }
+        int o = i.GetPropertyItem(0x112).Value[0];
+        var turns = new[] { RotateFlipType.RotateNoneFlipNone, RotateFlipType.RotateNoneFlipNone, RotateFlipType.RotateNoneFlipX, RotateFlipType.Rotate180FlipNone, RotateFlipType.Rotate180FlipX,
+            RotateFlipType.Rotate90FlipX, RotateFlipType.Rotate90FlipNone, RotateFlipType.Rotate270FlipX, RotateFlipType.Rotate270FlipNone };
+        if (o > 1 && o < turns.Length) { i.RotateFlip(turns[o]); }
+        i.RemovePropertyItem(0x112);
+    }
+    static void Jpeg(Image i, Stream to, long quality)
+    {
+        using (var q = new EncoderParameters(1))
+        {
+            q.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+            i.Save(to, ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid), q);
+        }
+    }
+    static void Write(string file, byte[] what)
+    {
+        string part = file + ".part";
+        try { File.WriteAllBytes(part, what); if (File.Exists(file)) { File.Replace(part, file, null); } else { File.Move(part, file); } }
+        catch (Exception) { try { File.Delete(part); } catch (Exception) { } throw; }
+    }
+
+    public static void Turn(string file, RotateFlipType how)
+    {
+        using (var i = Read(file))
+        using (var to = new MemoryStream())
+        {
+            var kind = i.RawFormat;
+            Upright(i);
+            i.RotateFlip(how);
+            if (kind.Guid == ImageFormat.Jpeg.Guid) { Jpeg(i, to, 95); } else { i.Save(to, kind.Guid == ImageFormat.Bmp.Guid ? ImageFormat.Bmp : ImageFormat.Png); }
+            Write(file, to.ToArray());
+        }
+    }
+
+    static Bitmap OnWhite(Image i)
+    {
+        var b = new Bitmap(i.Width, i.Height, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(b)) { g.Clear(Color.White); g.DrawImage(i, new Rectangle(0, 0, b.Width, b.Height), 0, 0, i.Width, i.Height, GraphicsUnit.Pixel); }
+        if (i.HorizontalResolution > 1 && i.VerticalResolution > 1) { b.SetResolution(i.HorizontalResolution, i.VerticalResolution); }
+        return b;
+    }
+
+    public static void Convert(string from, string to)
+    {
+        using (var i = Read(from))
+        using (var s = new MemoryStream())
+        {
+            Upright(i);
+            string ext = Path.GetExtension(to);
+            if (ext == ".jpg") { using (var b = OnWhite(i)) { Jpeg(b, s, 92); } }
+            else { i.Save(s, ext == ".tif" ? ImageFormat.Tiff : ImageFormat.Png); }
+            Write(to, s.ToArray());
+        }
+    }
+
+    // one page a picture, as big as the picture is
+    public static void Pdf(List<string> from, string to)
+    {
+        var s = new MemoryStream();
+        var at = new List<long>();
+        Action<string> put = t => { var b = Encoding.ASCII.GetBytes(t); s.Write(b, 0, b.Length); };
+        Action<string> start = t => { at.Add(s.Position); put(at.Count + " 0 obj\n" + t); };
+        put("%PDF-1.4\n");
+        start("<</Type/Catalog/Pages 2 0 R>>\nendobj\n");
+        start("<</Type/Pages/Count " + from.Count + "/Kids[" + string.Join(" ", from.Select((f, n) => (3 + n * 3) + " 0 R").ToArray()) + "]>>\nendobj\n");
+        foreach (string f in from)
+        {
+            using (var i = Read(f))
+            {
+                Upright(i);
+                using (var b = OnWhite(i))
+                using (var j = new MemoryStream())
+                {
+                    Jpeg(b, j, 92);
+                    double k = Math.Min(72.0 / Math.Max(1, b.HorizontalResolution), 14000.0 / Math.Max(b.Width, b.Height));
+                    string w = (b.Width * k).ToString("0.##", CultureInfo.InvariantCulture), h = (b.Height * k).ToString("0.##", CultureInfo.InvariantCulture), draw = "q " + w + " 0 0 " + h + " 0 0 cm /I Do Q";
+                    int n = at.Count + 1;
+                    start("<</Type/Page/Parent 2 0 R/MediaBox[0 0 " + w + " " + h + "]/Contents " + (n + 1) + " 0 R/Resources<</XObject<</I " + (n + 2) + " 0 R>>>>>>\nendobj\n");
+                    start("<</Length " + draw.Length + ">>\nstream\n" + draw + "\nendstream\nendobj\n");
+                    start("<</Type/XObject/Subtype/Image/Width " + b.Width + "/Height " + b.Height + "/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length " + j.Length + ">>\nstream\n");
+                    j.WriteTo(s);
+                    put("\nendstream\nendobj\n");
+                }
+            }
+        }
+        long table = s.Position;
+        put("xref\n0 " + (at.Count + 1) + "\n0000000000 65535 f \n");
+        foreach (long p in at) { put(p.ToString("0000000000", CultureInfo.InvariantCulture) + " 00000 n \n"); }
+        put("trailer\n<</Size " + (at.Count + 1) + "/Root 1 0 R>>\nstartxref\n" + table + "\n%%EOF\n");
+        Write(to, s.ToArray());
+    }
+}
+
+#if !NOMEDIA
+// Windows' own share sheet (mail, nearby PCs, apps) for files
+static class ShareSheet
+{
+    [ComImport, Guid("3A3DCD6C-3EAB-43DC-BCDE-45671CE800C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IInterop { IntPtr GetForWindow(IntPtr window, [MarshalAs(UnmanagedType.LPStruct)] Guid iid); void ShowShareUIForWindow(IntPtr window); }
+    static readonly HashSet<IntPtr> known = new HashSet<IntPtr>();
+    static List<Windows.Storage.IStorageItem> items;
+    static string title;
+    static object keep;
+
+    public static void Open(Control owner, List<string> files)
+    {
+        IntPtr w = owner.Handle;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                var l = new List<Windows.Storage.IStorageItem>();
+                foreach (string f in files) { l.Add(WinRT.Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(f))); }
+                owner.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        items = l;
+                        title = files.Count == 1 ? Path.GetFileName(files[0]) : files.Count + " files";
+                        var f = (IInterop)System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeMarshal.GetActivationFactory(typeof(Windows.ApplicationModel.DataTransfer.DataTransferManager));
+                        if (known.Add(w))
+                        {
+                            IntPtr p = f.GetForWindow(w, new Guid("a5caee9b-8708-49d1-8d36-67d25a8da00c"));
+                            var m = (Windows.ApplicationModel.DataTransfer.DataTransferManager)Marshal.GetObjectForIUnknown(p);
+                            Marshal.Release(p);
+                            m.DataRequested += (s, e) => { e.Request.Data.Properties.Title = title; e.Request.Data.SetStorageItems(items); };
+                            keep = m;
+                            owner.HandleDestroyed += (s, e) => known.Remove(w);
+                        }
+                        f.ShowShareUIForWindow(w);
+                    }
+                    catch (Exception ex) { Log.Write("share: " + ex.Message + (keep == null ? " (no window)" : "")); }
+                }));
+            }
+            catch (Exception ex) { Log.Write("share: " + ex.Message); }
+        });
+    }
+}
+#endif
+
+// ---------------------------------------------------------------- right-click on the desktop
+// The desktop is Windows' own (File Explorer draws it). JanOS takes only the right click on it and shows its own menu,
+// for the desktop or for the chosen files; Shift with the click, or Show More Options, gives Windows' menu.
+// The mouse hook looks at button presses only, on a thread of its own, and lets every movement pass at once.
+// desk_menu=0 turns it off. ctrl_click=1: Control and a click is a right click everywhere, as on a Mac.
+static class Desk
+{
+    delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct MOUSE { public Native.POINT At; public uint Data, Flags, Time; public UIntPtr Extra; }
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Native.POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint kind);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref Native.POINT p);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    static readonly UIntPtr Mine = new UIntPtr(0x4A4F5332);
+    static readonly HookProc proc = OnMouse;
+    static IntPtr hook;
+    static Thread thread;
+    static Control pump;
+    static Control ui;
+    static float scale;
+    static volatile bool menu, ctrl;
+    static int taken;            // 1: a right click on the desktop, 2: Control and a click there, 3: elsewhere
+
+    public static bool On { get { return Prefs.Get("desk_menu", "1") != "0"; } }
+    public static bool CtrlClick { get { return Prefs.Get("ctrl_click", "0") == "1"; } }
+
+    public static void Start(Control window, float factor) { ui = window; scale = factor; Choices(); }
+
+    public static void Choices()
+    {
+        if (ui == null) { return; }
+        menu = On;
+        ctrl = CtrlClick;
+        if (menu || ctrl)
+        {
+            if (thread != null) { return; }
+            thread = new Thread(() =>
+            {
+                pump = new Control();
+                var made = pump.Handle;
+                hook = SetWindowsHookEx(14, proc, GetModuleHandle(null), 0);
+                if (hook == IntPtr.Zero) { Log.Write("right-click on the desktop stays Windows' own: error " + Marshal.GetLastWin32Error()); return; }
+                Application.Run();
+                UnhookWindowsHookEx(hook);
+                hook = IntPtr.Zero;
+            });
+            thread.IsBackground = true;
+            thread.Priority = ThreadPriority.AboveNormal;
+            thread.Name = "Right click";
+            thread.Start();
+        }
+        else if (thread != null)
+        {
+            var p = pump;
+            thread = null;
+            if (p != null) { try { p.BeginInvoke(new Action(Application.ExitThread)); } catch (Exception) { } }
+        }
+    }
+
+    static bool Held(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+    static bool OnDesktop(Native.POINT p)
+    {
+        IntPtr h = WindowFromPoint(p);
+        string c = Apps.ClassOf(h);
+        if (c != "SysListView32" && c != "SHELLDLL_DefView" && c != "WorkerW" && c != "Progman") { return false; }
+        string top = Apps.ClassOf(GetAncestor(h, 2));
+        return top == "Progman" || top == "WorkerW";
+    }
+
+    static IntPtr OnMouse(int code, IntPtr w, IntPtr l)
+    {
+        int m = w.ToInt32();
+        if (code == 0 && m != 0x200 && (m == 0x204 || m == 0x205 || m == 0x201 || m == 0x202))
+        {
+            var e = (MOUSE)Marshal.PtrToStructure(l, typeof(MOUSE));
+            if (e.Extra != Mine && Handle(m, e.At)) { return new IntPtr(1); }
+        }
+        return CallNextHookEx(hook, code, w, l);
+    }
+
+    // true: the click goes no further
+    static bool Handle(int m, Native.POINT p)
+    {
+        if (m == 0x204)
+        {
+            taken = menu && !Held(0x10) && OnDesktop(p) ? 1 : 0;
+            // the open menu does not see this click, so it is told
+            if (taken == 1) { try { ui.BeginInvoke(new Action(Close)); } catch (Exception) { } }
+            return taken == 1;
+        }
+        if (m == 0x201)
+        {
+            taken = !ctrl || !Held(0x11) || Held(0x10) || Held(0x12) ? 0 : menu && OnDesktop(p) ? 2 : 3;
+            return taken != 0;
+        }
+        bool mine = m == 0x205 ? taken == 1 : taken >= 2;
+        if (!mine) { return false; }
+        int how = taken;
+        taken = 0;
+        if (how == 3) { pump.BeginInvoke(new Action(() => { mouse_event(8, 0, 0, 0, Mine); mouse_event(16, 0, 0, 0, Mine); })); }
+        else { try { ui.BeginInvoke(new Action(() => Open(new Point(p.X, p.Y)))); } catch (Exception) { } }
+        return true;
+    }
+
+    // Windows' own menu at a place
+    static void Windows0(Point at)
+    {
+        var was = Cursor.Position;
+        SetCursorPos(at.X, at.Y);
+        mouse_event(8, 0, 0, 0, Mine);
+        mouse_event(16, 0, 0, 0, Mine);
+        var t = new System.Windows.Forms.Timer { Interval = 120 };
+        t.Tick += (s, e) => { t.Dispose(); if (Cursor.Position == at) { SetCursorPos(was.X, was.Y); } };
+        t.Start();
+    }
+
+    // ---- File Explorer's desktop, asked over COM
+    [ComImport, Guid("6d5140c1-7436-11ce-8034-00aa006009fa"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IServices { [return: MarshalAs(UnmanagedType.IUnknown)] object QueryService([MarshalAs(UnmanagedType.LPStruct)] Guid service, [MarshalAs(UnmanagedType.LPStruct)] Guid iid); }
+    [ComImport, Guid("000214E2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IBrowser
+    {
+        void GetWindow(out IntPtr h); void Help(bool on); void InsertMenus(IntPtr a, IntPtr b); void SetMenu(IntPtr a, IntPtr b, IntPtr c); void RemoveMenus(IntPtr a); void SetStatus(IntPtr a); void EnableModeless(bool a);
+        void Translate(IntPtr a, short b); void Browse(IntPtr a, uint b); void GetStream(uint a, out IntPtr b); void GetControl(uint a, out IntPtr b); void SendControl(uint a, uint b, IntPtr c, IntPtr d, out IntPtr e);
+        void QueryActiveShellView([MarshalAs(UnmanagedType.IUnknown)] out object view);
+    }
+    [ComImport, Guid("cde725b0-ccc9-4519-917e-325d72fab4ce"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IView
+    {
+        void GetMode(out uint m); void SetMode(uint m); void GetFolder([MarshalAs(UnmanagedType.LPStruct)] Guid iid, out IntPtr f); void Item(int i, out IntPtr pidl); void Count(uint which, out int n);
+        void Items(uint which, [MarshalAs(UnmanagedType.LPStruct)] Guid iid, out IntPtr l); void Marked(out int i); void Focused(out int i); void Position(IntPtr pidl, out Native.POINT p); void Spacing(ref Native.POINT p);
+        void DefaultSpacing(out Native.POINT p); [PreserveSig] int AutoArrange(); void Select(int i, uint flags);
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHGetNameFromIDList(IntPtr pidl, uint kind, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+
+    static dynamic Window()
+    {
+        dynamic all = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
+        object where = 0, root = null;
+        int h = 0;
+        return all.FindWindowSW(ref where, ref root, 8, ref h, 1);
+    }
+    static IView ViewOf(object window)
+    {
+        object view;
+        ((IBrowser)((IServices)window).QueryService(new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"), typeof(IBrowser).GUID)).QueryActiveShellView(out view);
+        return (IView)view;
+    }
+
+    class State { public List<string> Chosen = new List<string>(); public int IconSize = 48; public string Sort = ""; }
+
+    // what is under the pointer is chosen, as with a click; null: File Explorer does not answer
+    static State Look(Point at)
+    {
+        dynamic w = Window();
+        IView v = ViewOf((object)w);
+        dynamic doc = w.Document;
+        var s = new State();
+        try { s.IconSize = (int)doc.IconSize; } catch (Exception) { }
+        try { s.Sort = (string)doc.SortColumns; } catch (Exception) { }
+        IntPtr list = Program.DesktopList();
+        if (list == IntPtr.Zero || !Native.IsWindowVisible(list)) { return s; }
+        var p = new Native.POINT { X = at.X, Y = at.Y };
+        ScreenToClient(list, ref p);
+        var gap = new Native.POINT();
+        v.Spacing(ref gap);
+        int icon = (int)(s.IconSize * scale), n, hit = -1;
+        string name = null;
+        v.Count(2, out n);
+        for (int i = 0; i < n && hit < 0; i++)
+        {
+            IntPtr id;
+            v.Item(i, out id);
+            try
+            {
+                Native.POINT q;
+                v.Position(id, out q);
+                int side = Math.Max(0, (gap.X - icon) / 2 - 2), label = q.Y + icon;
+                bool onIcon = p.X >= q.X - 6 && p.X < q.X + icon + 6 && p.Y >= q.Y - 4 && p.Y <= label;
+                bool onName = p.X >= q.X - side && p.X < q.X + icon + side && p.Y > label && p.Y < q.Y + Math.Min(gap.Y - 4, icon + (int)(42 * scale));
+                if (onIcon || onName) { hit = i; SHGetNameFromIDList(id, 0x80028000, out name); }
+            }
+            finally { Marshal.FreeCoTaskMem(id); }
+        }
+        if (hit < 0) { try { v.Select(-1, 4); } catch (Exception) { try { v.Select(0, 4); v.Select(0, 0); } catch (Exception) { } } return s; }
+        foreach (dynamic x in doc.SelectedItems()) { s.Chosen.Add((string)x.Path); }
+        if (name != null && !s.Chosen.Contains(name, StringComparer.OrdinalIgnoreCase)) { v.Select(hit, 1 | 4 | 16); s.Chosen = new List<string> { name }; }
+        return s;
+    }
+
+    // on a thread that may wait for File Explorer
+    static void Ask(Action act)
+    {
+        var t = new Thread(() => { try { act(); } catch (Exception ex) { Log.Write("desktop: " + ex.Message); } }) { IsBackground = true };
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+    }
+
+    static Holder holder;
+    class Holder : Form
+    {
+        public ContextMenuStrip Menu0;
+        public Holder() { FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; Size = new Size(1, 1); Opacity = 0.01; Text = "JanOS Desktop Menu"; }
+        // the pointer goes through it: it is where the click was, and the next click there is for the desktop
+        protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x20 | 0x80000; return cp; } }
+        protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); if (Menu0 != null && !Menu0.IsDisposed && Menu0.Visible) { Menu0.Close(); } }
+    }
+
+    static void Close()
+    {
+        var m = holder == null ? null : holder.Menu0;
+        if (m == null || m.IsDisposed) { return; }
+        foreach (var i in m.Items.OfType<ToolStripMenuItem>()) { if (i.HasDropDownItems && i.DropDown.Visible) { i.DropDown.Close(); } }
+        m.Close();
+    }
+
+    public static void Open(Point at)
+    {
+        Close();
+        Ask(() =>
+        {
+            State s = null;
+            try { s = Look(at); } catch (Exception ex) { Log.Write("desktop menu: " + ex.Message); }
+            ui.BeginInvoke(new Action(() => { if (s == null) { Windows0(at); } else { Show(at, s); } }));
+        });
+    }
+
+    static string Folder { get { return Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); } }
+
+    static void Show(Point at, State s)
+    {
+        if (holder == null) { holder = new Holder(); }
+        holder.Bounds = new Rectangle(at, new Size(1, 1));
+        if (!holder.Visible) { holder.Show(); }
+        WinKey.Front(holder.Handle);
+        var m = Menus.New();
+        holder.Menu0 = m;
+        if (s.Chosen.Count > 0) { ItemMenu(m, at, s); } else { BlankMenu(m, at, s); }
+        m.Closed += (a, b) => { if (holder.Menu0 == m) { holder.Menu0 = null; } if (Program.DeskTest) { Log.Write("desktop menu closed: " + b.CloseReason); } };
+        Menus.Once(m);
+        m.Show(at);
+        if (Program.DeskTest) { Log.Write("desktop menu: " + m.Items.Count + " items, visible " + m.Visible + ", at " + m.Bounds + ", front " + (Native.GetForegroundWindow() == holder.Handle)); }
+    }
+
+    static void ItemMenu(ContextMenuStrip m, Point at, State s)
+    {
+        var l = s.Chosen;
+        if (l.Any(p => p.StartsWith("::")))
+        {
+            // This PC, the Trash and others that are not files
+            bool trash = l.Count == 1 && l[0].StartsWith("::{645FF040", StringComparison.OrdinalIgnoreCase);
+            Menus.Add(m, "Open", () => { foreach (string p in l) { if (trash && FilesWindow.On) { FilesWindow.Open("trash", scale); } else { Apps.Open("explorer.exe", File.Exists(p) || Directory.Exists(p) ? "\"" + p + "\"" : "shell:" + p); } } });
+            if (trash) { Menus.Line(m); Menus.Add(m, "Empty Trash\u2026", () => { Native.SHEmptyRecycleBin(holder.Handle, null, 0); if (DockBar.Current != null) { DockBar.Current.SoonRefresh(); } }); }
+        }
+        else
+        {
+            FileMenu.Fill(m, new FileMenu.Of
+            {
+                Paths = l, Owner = holder, Scale = scale,
+                Open = () => { foreach (string p in l) { if (Directory.Exists(p) && FilesWindow.On) { FilesWindow.Open(p, scale); } else { Apps.Open(p); } } },
+                Rename = () => Edit(l[0]),
+                Look = () => QuickLook.Toggle(null, l[0], scale)
+            });
+        }
+        Menus.Line(m);
+        Menus.Add(m, "Show More Options", () => Windows0(at));
+    }
+
+    static void BlankMenu(ContextMenuStrip m, Point at, State s)
+    {
+        Menus.Add(m, "New Folder", () => { string p = FileMenu.Unused(Folder, "untitled folder", ""); Directory.CreateDirectory(p); Edit(p); });
+        var n = Menus.Sub(m, "New File");
+        foreach (string k in new[] { "Text Document|.txt", "Rich Text Document|.rtf", "Markdown File|.md", "Web Page|.html" })
+        {
+            var q = k.Split('|');
+            Menus.Add(n, q[0], () => { string p = FileMenu.Unused(Folder, "untitled", q[1]); File.WriteAllText(p, q[1] == ".rtf" ? "{\\rtf1\\ansi }" : "", Encoding.ASCII); Edit(p); });
+        }
+        Menus.Add(m, "Paste", () => FilesWindow.FromClipboard(holder.Handle, Folder, null), null).Enabled = Clipboard.ContainsFileDropList();
+        Menus.Line(m);
+        Menus.Add(m, "Get Info", () => FileWork.Info(holder.Handle, Folder));
+        Menus.Add(m, "Change Wallpaper\u2026", () => SettingsWindow.Show("wallpaper", scale));
+        Menus.Add(m, "Desktop && Dock Settings\u2026", () => SettingsWindow.Show("dock", scale));
+        Menus.Add(m, "Display Settings\u2026", () => SettingsWindow.Show("displays", scale));
+        Menus.Line(m);
+        var v = Menus.Sub(m, "View");
+        foreach (string k in new[] { "Large Icons|96", "Medium Icons|48", "Small Icons|32" })
+        {
+            var q = k.Split('|');
+            int size = int.Parse(q[1]);
+            Menus.Add(v, (s.IconSize == size ? "\u2713 " : "") + q[0], () => Ask(() => { dynamic w = Window(); dynamic d = w.Document; d.IconSize = size; }));
+        }
+        Menus.Line(v);
+        IntPtr list = Program.DesktopList();
+        bool shown = list != IntPtr.Zero && Native.IsWindowVisible(list);
+        Menus.Add(v, (shown ? "\u2713 " : "") + "Show Desktop Icons", () => Program.DesktopIcons(!shown));
+        var by = Menus.Sub(m, "Sort By");
+        foreach (string k in new[] { "Name|System.ItemNameDisplay|", "Kind|System.ItemTypeText|", "Date Modified|System.DateModified|-", "Size|System.Size|-" })
+        {
+            var q = k.Split('|');
+            Menus.Add(by, ((s.Sort ?? "").Contains(q[1]) ? "\u2713 " : "") + q[0], () => Ask(() => { dynamic w = Window(); dynamic d = w.Document; d.SortColumns = "prop:" + q[2] + q[1] + ";"; }));
+        }
+        Menus.Add(m, "Refresh", () => Ask(() => { dynamic w = Window(); w.Refresh(); }));
+        Menus.Line(m);
+        Menus.Add(m, "Undo", () => { Focus(); Apps.Keys(0x11, 0x5A); });
+        if (FileMenu.Shows("capture"))
+        {
+            var c = Menus.Sub(m, "Screen Capture");
+            Menus.Add(c, "Capture Selected Portion\u2026", () => Apps.Open("ms-screenclip:"));
+            Menus.Add(c, "Capture Entire Screen", () => { var t = new System.Windows.Forms.Timer { Interval = 350 }; t.Tick += (a, b) => { t.Dispose(); Capture(); }; t.Start(); });
+        }
+        if (FileMenu.Shows("launch")) { Menus.Add(m, "Open in Terminal", () => FileMenu.Terminal(Folder)); }
+        Menus.Line(m);
+        Menus.Add(m, "Show More Options", () => Windows0(at));
+    }
+
+    static void Capture()
+    {
+        try
+        {
+            var r = SystemInformation.VirtualScreen;
+            string p = FileMenu.Unused(Folder, "Screenshot " + DateTime.Now.ToString("yyyy-MM-dd 'at' HH.mm.ss", CultureInfo.InvariantCulture), ".png");
+            using (var b = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb)) { using (var g = Graphics.FromImage(b)) { g.CopyFromScreen(r.Location, Point.Empty, r.Size); } b.Save(p, ImageFormat.Png); }
+            NoticeBoard.Add("Screenshot", "Saved to the desktop", Path.GetFileName(p), p);
+        }
+        catch (Exception ex) { Log.Write("screenshot: " + ex.Message); }
+    }
+
+    static void Focus()
+    {
+        IntPtr list = Program.DesktopList();
+        if (list != IntPtr.Zero) { WinKey.Front(GetAncestor(list, 2)); }
+    }
+
+    // the name of a file on the desktop can be typed, as after F2; a new one takes File Explorer a moment to show
+    static void Edit(string path)
+    {
+        Focus();
+        Ask(() =>
+        {
+            for (int k = 0; k < 20; k++)
+            {
+                dynamic w = Window();
+                dynamic d = w.Document;
+                foreach (dynamic i in d.Folder.Items())
+                {
+                    if (!path.Equals((string)i.Path, StringComparison.OrdinalIgnoreCase)) { continue; }
+                    try { d.SelectItem(i, 3 | 4 | 8 | 16); return; } catch (Exception) { }
+                }
+                Thread.Sleep(100);
+            }
+            Log.Write("desktop: the new item is not shown yet");
+        });
+    }
+}
+
+// what JanOS Protect wrote in its log, for its page in Settings
+static class Shield
+{
+    public static readonly string LogFile = Path.Combine(Path.GetDirectoryName(Prefs.FilePath), @"protect\protect.log");
+    public static bool Running;
+    public static int Blocked;
+    public static List<string[]> Last = new List<string[]>();       // kind (B blocked, S suspicious), day, file, why
+    static DateTime read, seen;
+
+    public static void Forget() { seen = DateTime.MinValue; }
+    // the shield runs as a small program or, where Windows does not let that run, as a script; both hold this name
+    public static bool On()
+    {
+        try { Mutex m; if (Mutex.TryOpenExisting("Local\\JanOSProtect", out m)) { m.Dispose(); return true; } }
+        catch (UnauthorizedAccessException) { return true; }
+        var p = Process.GetProcessesByName("JanOSProtect");
+        foreach (var x in p) { x.Dispose(); }
+        return p.Length > 0;
+    }
+    // an older JanOS Protect beside this desktop has no "protect check"
+    static bool? can;
+    public static bool CanCheck
+    {
+        get
+        {
+            if (!can.HasValue)
+            {
+                try { can = File.ReadAllText(Path.Combine(Path.GetDirectoryName(Prefs.FilePath), @"app\src\protect.ps1")).Contains("Invoke-ProtectCheck"); } catch (Exception) { can = false; }
+            }
+            return can.Value;
+        }
+    }
+    public static void Read()
+    {
+        if ((DateTime.UtcNow - seen).TotalSeconds < 3) { return; }
+        seen = DateTime.UtcNow;
+        Running = On();
+        try
+        {
+            var t = File.GetLastWriteTimeUtc(LogFile);
+            if (t == read) { return; }
+            read = t;
+            var l = new List<string[]>();
+            int n = 0;
+            if (File.Exists(LogFile))
+            {
+                foreach (string line in File.ReadAllLines(LogFile))
+                {
+                    var m = Regex.Match(line, @"^(\d{4}-\d\d-\d\d) \S+ (BLOCKED|FOUND|SUSPICIOUS) (.*) : (.*?)( \((moved|could not).*)?$");
+                    if (!m.Success) { continue; }
+                    bool bad = m.Groups[2].Value != "SUSPICIOUS";
+                    if (bad) { n++; }
+                    string what = m.Groups[4].Value, why = m.Groups[3].Value, name = what;
+                    try { if (what.IndexOf(":\\", StringComparison.Ordinal) == 1 && !why.StartsWith("new sign-in")) { name = Path.GetFileName(what); } } catch (Exception) { }
+                    l.Add(new[] { bad ? "B" : "S", m.Groups[1].Value, name, char.ToUpper(why[0]) + why.Substring(1) });
+                }
+            }
+            l.Reverse();
+            Last = l.Take(5).ToList();
+            Blocked = n;
+        }
+        catch (Exception ex) { Log.Write("protect page: " + ex.Message); }
+    }
+}
+
+// ---------------------------------------------------------------- the touchpad
+// Windows 11 24H2 and newer let a program read and change the touchpad's settings (TOUCHPAD_PARAMETERS, 11 numbers).
+static class Touchpad
+{
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfo(uint action, uint size, int[] value, uint winIni);
+    static int[] Read() { var v = new int[11]; v[0] = 1; return SystemParametersInfo(0xAE, 44, v, 0) ? v : null; }
+    static void Write(Action<int[]> change)
+    {
+        var v = Read();
+        if (v == null) { return; }
+        change(v);
+        if (!SystemParametersInfo(0xAF, 44, v, 3)) { Log.Write("touchpad: Windows did not take the change, error " + Marshal.GetLastWin32Error()); }
+    }
+    public static bool There { get { var v = Read(); return v != null && (v[3] & 1) != 0; } }
+    public const int WithMouse = 0, Taps = 2, TapDrag = 3, TwoFingerTap = 4, Corner = 5, Scroll = 7, Zoom = 8, Reversed = 9;
+    public static bool Get(int bit) { var v = Read(); return v != null && (v[4] & (1 << bit)) != 0; }
+    public static void Set(int bit, bool on) { Write(v => v[4] = on ? v[4] | (1 << bit) : v[4] & ~(1 << bit)); }
+    public static int Speed { get { var v = Read(); return v == null ? 10 : v[6]; } set { Write(v => v[6] = Math.Max(1, Math.Min(20, value))); } }
+    public static int Touch { get { var v = Read(); return v == null ? 2 : Math.Max(0, Math.Min(3, v[5])); } set { Write(v => v[5] = value); } }     // 0 the lightest touch - 3 the firmest
+}
+
+// ---------------------------------------------------------------- Files
+// JanOS's own file window: a sidebar of places, icons or a list, search, and the usual work with files (open, rename,
+// copy, move, drag, Trash, Put Back). Space shows a quick look at a file. It replaces File Explorer in the Dock, on
+// Windows+E and for Downloads and the Trash (files=0 gives those back to File Explorer).
+class FilesWindow : Form
+{
+    public const int IconSize = 64;
+    class Entry { public string Name, Path, Kind, From; public bool Folder, Cloud, App; public long Size = -1; public DateTime When; }
+    class Place { public string Name, Glyph, Where; public int Group; }
+    static readonly List<FilesWindow> all = new List<FilesWindow>();
+    public static float UiScale = 1;
+    public static bool On { get { return Prefs.Get("files", "1") != "0"; } }
+
+    public static string Downloads
+    {
+        get
+        {
+            string d = Reg.Get(@"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "{374DE290-123F-4565-9164-39C4925E467B}", null) as string;
+            d = d == null ? null : Environment.ExpandEnvironmentVariables(d);
+            return d != null && Directory.Exists(d) ? d : Path.Combine(Home, "Downloads");
+        }
+    }
+    static string Home { get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } }
+
+    public static void Open(string where, float scale) { Open(where, scale, null); }
+    static void Open(string where, float scale, string select)
+    {
+        UiScale = scale;
+        // a window that shows this place already comes to the front
+        string real = where == "home" ? Home : where;
+        var w = all.FirstOrDefault(f => !f.IsDisposed && f.here.Equals(real, StringComparison.OrdinalIgnoreCase));
+        if (w == null) { w = new FilesWindow(scale); w.Go(real, false); }
+        if (select != null) { w.toSelect = select; w.Load(); }
+        w.Front();
+    }
+
+    // from the Dock and Windows+E: the window used last, or a new one
+    public static void Bring(float scale)
+    {
+        if (!On) { Apps.Open(Apps.Explorer); return; }
+        var w = all.LastOrDefault(f => !f.IsDisposed);
+        if (w != null) { w.Front(); } else { Open("home", scale); }
+    }
+
+    public static void Reveal(string path)
+    {
+        if (On && (File.Exists(path) || Directory.Exists(path))) { Open(Path.GetDirectoryName(path) ?? path, UiScale, path); }
+        else { Apps.Open("explorer.exe", "/select,\"" + path + "\""); }
+    }
+
+    public static bool Picture(string file)
+    {
+        var w = all.LastOrDefault(f => !f.IsDisposed && f.Visible);
+        if (w == null) { return false; }
+        using (var img = new Bitmap(w.ClientSize.Width, w.ClientSize.Height)) { w.DrawToBitmap(img, new Rectangle(Point.Empty, img.Size)); img.Save(file, ImageFormat.Png); }
+        return true;
+    }
+    public static void PaintHidden() { foreach (var w in all.ToList()) { using (var img = new Bitmap(w.ClientSize.Width, w.ClientSize.Height)) { w.DrawToBitmap(img, new Rectangle(Point.Empty, img.Size)); } } }
+    public static void TestLook(string file) { var w = all.LastOrDefault(); if (w != null) { w.Select(file); w.Look(); } }
+
+    readonly float scale;
+    readonly Font font, side, small, title, semibold;
+    readonly TextField find = new TextField();
+    readonly List<KeyValuePair<Rectangle, Action>> clicks = new List<KeyValuePair<Rectangle, Action>>();
+    readonly List<KeyValuePair<Rectangle, string>> drops = new List<KeyValuePair<Rectangle, string>>();   // folders in the sidebar
+    readonly Stack<string> back = new Stack<string>(), ahead = new Stack<string>();
+    readonly System.Windows.Forms.Timer again = new System.Windows.Forms.Timer { Interval = 300 }, findSoon = new System.Windows.Forms.Timer { Interval = 220 };
+    List<Entry> entries = new List<Entry>();
+    List<Place> places = new List<Place>();
+    readonly HashSet<string> chosen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, Bitmap> pictures = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> asked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    static HashSet<string> cut = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    FileSystemWatcher watcher;
+    string here = "", message = "", free = "", toSelect, typed = "", dropOver;
+    int seq, focus = -1, anchor = -1, typedAt, contentH;
+    bool list, finding, loading, hidden, band, mayDrag;
+    string sort = "name";
+    bool sortDown;
+    float scroll, goal;
+    Point mouse = new Point(-1, -1), pressAt, bandTo;
+    TextBox editor;
+    Entry editing;
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+    int SideW { get { return S(222); } }
+    Rectangle View { get { return new Rectangle(SideW + S(10), S(64), ClientSize.Width - SideW - S(18), ClientSize.Height - S(64) - S(30)); } }
+    int HeadH { get { return list ? S(28) : 0; } }
+    int RowH { get { return S(30); } }
+    int Cols { get { return Math.Max(1, (View.Width - S(12)) / S(136)); } }
+    int CellW { get { return (View.Width - S(12)) / Cols; } }
+    int CellH { get { return S(128); } }
+    bool Real { get { return here.Length > 2 && (here[1] == ':' || here.StartsWith(@"\\")); } }    // a folder on a disk, not Recents, Trash...
+    bool Finding { get { return finding && find.Text.Trim().Length > 0; } }
+
+    static Color Pick(int dark, int light) { int c = Theme.Dark ? dark : light; return Color.FromArgb(255, (c >> 16) & 255, (c >> 8) & 255, c & 255); }
+    static Color Bg { get { return Pick(0x1E1E20, 0xFFFFFF); } }
+    static Color Ink { get { return Pick(0xF0F0F2, 0x1C1C1E); } }
+    static Color Dim { get { return Pick(0x98989E, 0x7C7C82); } }
+    static Color Soft(int a) { return Theme.Dark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(a * 2 / 3, 0, 0, 0); }
+
+    FilesWindow(float scale)
+    {
+        this.scale = scale;
+        Text = "Files";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        AllowDrop = !Program.Hidden;
+        font = new Font("Segoe UI", S(13.5f), GraphicsUnit.Pixel);
+        side = new Font("Segoe UI", S(14), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI Semibold", S(12), GraphicsUnit.Pixel);
+        semibold = new Font("Segoe UI Semibold", S(13), GraphicsUnit.Pixel);
+        title = new Font("Segoe UI Semibold", S(16.5f), GraphicsUnit.Pixel);
+        var area = Displays.Free(Displays.Here);
+        MinimumSize = new Size(S(560), S(360));
+        // as big as the screen it is on when it is made large
+        Move += (s, e) =>
+        {
+            if (WindowState != FormWindowState.Normal || Program.Hidden) { return; }
+            var on = Displays.At(new Point(Left + Width / 2, Top + Height / 2));
+            var free = Displays.Free(on);
+            var full = new Rectangle(free.X - on.X, free.Y - on.Y, free.Width, free.Height);
+            if (MaximizedBounds != full) { MaximizedBounds = full; }
+        };
+        Size = new Size(Math.Min(S(950), area.Width - S(40)), Math.Min(S(620), area.Height - S(40)));
+        int step = all.Count % 6 * S(26);
+        Location = Program.Hidden ? new Point(-32000, -32000) : new Point(area.Left + (area.Width - Width) / 2 + step, area.Top + (area.Height - Height) / 2 + step);
+        ShowInTaskbar = !Program.Hidden;
+        try { using (var b = new Bitmap(Tiles.Get("janos:files", 32))) { Icon = Icon.FromHandle(b.GetHicon()); } } catch (Exception) { }
+        list = Prefs.Get("files_view", "icons") == "list";
+        hidden = Prefs.Get("files_hidden", "0") == "1";
+        string s0 = Prefs.Get("files_sort", "name");
+        sortDown = s0.EndsWith("-");
+        sort = s0.TrimEnd('-');
+        again.Tick += (s, e) => { again.Stop(); Load(); };
+        findSoon.Tick += (s, e) => { findSoon.Stop(); Load(); };
+        find.Changed += () => { findSoon.Stop(); findSoon.Start(); Invalidate(); };
+        all.Add(this);
+        Action tagged = () => Ui(() => { ReadPlaces(); if (here.StartsWith("tag")) { Load(); } });
+        Tags.Changed += tagged;
+        FormClosed += (s, e) => { Tags.Changed -= tagged; all.Remove(this); again.Stop(); findSoon.Stop(); if (watcher != null) { watcher.Dispose(); } QuickLook.CloseFor(this); };
+        Activated += (s, e) => { all.Remove(this); all.Add(this); Invalidate(); };
+        Deactivate += (s, e) => Invalidate();
+        Resize += (s, e) => { ScrollTo(goal, true); Invalidate(); };
+        ReadPlaces();
+    }
+
+    protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; cp.Style |= 0x00020000 | 0x00010000; return cp; } }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ReadPlaces();   // again: the drives come from another thread, which needs the window
+        int round = 2;
+        Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);
+    }
+
+    void Front()
+    {
+        if (!Visible) { Show(); }
+        if (Program.Hidden) { return; }
+        if (WindowState == FormWindowState.Minimized) { Native.ShowWindow(Handle, 9); }
+        Activate();
+        Native.SetForegroundWindow(Handle);
+    }
+
+    // the top strip moves the window, its edges change its size
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x219) { again.Stop(); again.Start(); ReadPlaces(); }      // a drive came or went
+        base.WndProc(ref m);
+        if (m.Msg != 0x84 || m.Result.ToInt32() != 1) { return; }
+        var p = PointToClient(new Point((short)(m.LParam.ToInt64() & 0xFFFF), (short)((m.LParam.ToInt64() >> 16) & 0xFFFF)));
+        int e = S(5);
+        if (WindowState == FormWindowState.Normal)
+        {
+            bool l = p.X < e, r = p.X >= ClientSize.Width - e, t = p.Y < e, b = p.Y >= ClientSize.Height - e;
+            int at = t ? (l ? 13 : r ? 14 : 12) : b ? (l ? 16 : r ? 17 : 15) : l ? 10 : r ? 11 : 0;
+            if (at != 0) { m.Result = new IntPtr(at); return; }
+        }
+        if (p.Y < S(60) && !clicks.Any(c => c.Key.Contains(p))) { m.Result = new IntPtr(2); }
+    }
+
+    void Ui(Action a) { try { if (IsHandleCreated && !IsDisposed) { BeginInvoke(a); } } catch (Exception) { } }
+
+    // ---- places
+    void ReadPlaces()
+    {
+        Func<Environment.SpecialFolder, string> F = f => Environment.GetFolderPath(f);
+        var p = new List<Place> {
+            new Place { Name = "Recents", Glyph = "\uE823", Where = "recents", Group = 0 },
+            new Place { Name = "Applications", Glyph = "\uE71D", Where = "applications", Group = 1 },
+            new Place { Name = "Downloads", Glyph = "\uE896", Where = Downloads, Group = 1 },
+            new Place { Name = "Movies", Glyph = "\uE8B2", Where = F(Environment.SpecialFolder.MyVideos), Group = 1 },
+            new Place { Name = "Music", Glyph = "\uE8D6", Where = F(Environment.SpecialFolder.MyMusic), Group = 1 },
+            new Place { Name = "Pictures", Glyph = "\uE8B9", Where = F(Environment.SpecialFolder.MyPictures), Group = 1 },
+            new Place { Name = "Desktop", Glyph = "\uE7F4", Where = F(Environment.SpecialFolder.DesktopDirectory), Group = 1 },
+            new Place { Name = "Documents", Glyph = "\uE8A5", Where = F(Environment.SpecialFolder.MyDocuments), Group = 1 },
+            new Place { Name = Path.GetFileName(Home), Glyph = "\uE80F", Where = Home, Group = 1 } };
+        p.RemoveAll(x => string.IsNullOrEmpty(x.Where));
+        string cloud = Environment.GetEnvironmentVariable("OneDrive");
+        if (!string.IsNullOrEmpty(cloud) && Directory.Exists(cloud)) { p.Add(new Place { Name = "OneDrive", Glyph = "\uE753", Where = cloud, Group = 2 }); }
+        places = p;
+        Invalidate();
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            var d = new List<Place>();
+            foreach (var x in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (!x.IsReady) { continue; }
+                    string label = x.VolumeLabel.Length > 0 ? x.VolumeLabel : (x.DriveType == DriveType.Removable ? "USB drive" : x.DriveType == DriveType.Network ? "Network drive" : "Local Disk");
+                    d.Add(new Place { Name = label + " (" + x.Name.TrimEnd('\\') + ")", Glyph = x.DriveType == DriveType.Removable ? "\uE88E" : "\uEDA2", Where = x.Name, Group = 2 });
+                }
+                catch (Exception) { }
+            }
+            d.Add(new Place { Name = "Trash", Glyph = "\uE74D", Where = "trash", Group = 2 });
+            for (int i = 0; i < Tags.Names.Length; i++) { if (Tags.Used(i)) { d.Add(new Place { Name = Tags.Names[i], Glyph = "", Where = "tag:" + i, Group = 3 }); } }
+            Ui(() => { places = p.Concat(d).ToList(); Invalidate(); });
+        });
+    }
+
+    string PlaceName(string where)
+    {
+        if (where == "recents") { return "Recents"; }
+        if (where == "applications") { return "Applications"; }
+        if (where == "trash") { return "Trash"; }
+        if (where == "tags") { return "Tags"; }
+        if (where.StartsWith("tag:")) { return Tags.Names[where[4] - '0']; }
+        var p = places.FirstOrDefault(x => x.Where.TrimEnd('\\').Equals(where.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
+        if (p != null) { return p.Name; }
+        string n = Path.GetFileName(where.TrimEnd('\\'));
+        return n.Length > 0 ? n : where;
+    }
+
+    void Go(string to, bool keep = true)
+    {
+        if (to.Length == 2 && to[1] == ':') { to += "\\"; }
+        if (keep && here.Length > 0 && !to.Equals(here, StringComparison.OrdinalIgnoreCase)) { back.Push(here); ahead.Clear(); }
+        Arrive(to);
+    }
+
+    void Arrive(string to)
+    {
+        EndEdit(false);
+        here = to;
+        finding = false;
+        find.Set("");
+        findSoon.Stop();
+        chosen.Clear();
+        focus = anchor = -1;
+        scroll = goal = 0;
+        entries = new List<Entry>();
+        Text = PlaceName(to);
+        Watch();
+        Load();
+    }
+
+    void Watch()
+    {
+        if (watcher != null) { watcher.Dispose(); watcher = null; }
+        if (!Real) { return; }
+        try
+        {
+            watcher = new FileSystemWatcher(here) { NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
+            Action soon = () => Ui(() => { if (!again.Enabled) { again.Start(); } });
+            watcher.Changed += (s, e) => soon();
+            watcher.Created += (s, e) => soon();
+            watcher.Deleted += (s, e) => soon();
+            watcher.Renamed += (s, e) => soon();
+            watcher.EnableRaisingEvents = true;
+        }
+        catch (Exception ex) { Log.Write("files watch: " + ex.Message); }
+    }
+
+    // ---- reading a place, in the background
+    new void Load()
+    {
+        int my = ++seq;
+        string where = here, q = finding ? find.Text.Trim() : "";
+        bool all0 = hidden;
+        loading = true;
+        ThreadStart read = () =>
+        {
+            string err = "", room = "";
+            List<Entry> found;
+            try { found = q.Length > 0 ? Find(where, q, all0) : List(where, all0); }
+            catch (UnauthorizedAccessException) { found = new List<Entry>(); err = "This folder cannot be opened: this account has no permission."; }
+            catch (DirectoryNotFoundException) { found = new List<Entry>(); err = "This folder is not there any more."; }
+            catch (Exception ex) { found = new List<Entry>(); err = ex.Message; }
+            try { if (where.Length > 1 && where[1] == ':') { room = ThisPC.Size(new DriveInfo(where.Substring(0, 2)).AvailableFreeSpace) + " available"; } } catch (Exception) { }
+            Ui(() =>
+            {
+                if (my != seq) { return; }
+                loading = false;
+                message = err;
+                free = room;
+                entries = Sorted(found);
+                chosen.RemoveWhere(c => !entries.Any(x => x.Path.Equals(c, StringComparison.OrdinalIgnoreCase)));
+                if (toSelect != null) { Select(toSelect); toSelect = null; }
+                ScrollTo(goal, true);
+                Invalidate();
+            });
+        };
+        // Recents and the Trash are read through the shell, which wants such a thread
+        var t = new Thread(read) { IsBackground = true };
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        Invalidate();
+    }
+
+    static List<Entry> List(string where, bool hidden)
+    {
+        if (where == "applications") { return AppList(); }
+        if (where == "recents") { return ShellList("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}", false); }
+        if (where == "trash") { return ShellList("shell:RecycleBinFolder", true); }
+        if (where.StartsWith("tag")) { return Tags.With(where == "tags" ? -1 : where[4] - '0').Where(p => File.Exists(p) || Directory.Exists(p)).Select(p => Make(Directory.Exists(p) ? (FileSystemInfo)new DirectoryInfo(p) : new FileInfo(p))).ToList(); }
+        var l = new List<Entry>();
+        foreach (var i in new DirectoryInfo(where).EnumerateFileSystemInfos())
+        {
+            var a = i.Attributes;
+            if ((a & FileAttributes.System) != 0 && (a & FileAttributes.Hidden) != 0) { continue; }
+            if (!hidden && ((a & FileAttributes.Hidden) != 0 || i.Name.StartsWith("."))) { continue; }
+            l.Add(Make(i));
+        }
+        return l;
+    }
+
+    static Entry Make(FileSystemInfo i)
+    {
+        bool dir = (i.Attributes & FileAttributes.Directory) != 0;
+        var e = new Entry { Name = i.Name, Path = i.FullName, Folder = dir, When = i.LastWriteTime, Kind = dir ? "Folder" : SearchBox.TypeName(i.FullName),
+            Cloud = ((int)i.Attributes & (0x400000 | 0x1000)) != 0 };       // kept online: nothing is downloaded for a picture of it
+        if (!dir) { try { e.Size = ((FileInfo)i).Length; } catch (Exception) { } }
+        string ext = Path.GetExtension(i.Name);
+        if (!dir && (ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase) || ext.Equals(".url", StringComparison.OrdinalIgnoreCase))) { e.Name = Path.GetFileNameWithoutExtension(i.Name); e.Kind = "Shortcut"; }
+        return e;
+    }
+
+    static List<Entry> AppList()
+    {
+        if (AppIndex.All.Count == 0)
+        {
+            var ready = new ManualResetEvent(false);
+            Action ok = () => ready.Set();
+            AppIndex.Loaded += ok;
+            AppIndex.Refresh();
+            ready.WaitOne(15000);
+            AppIndex.Loaded -= ok;
+        }
+        return AppIndex.All.Where(a => !Regex.IsMatch((a.Target ?? "") + "|" + a.Id, @"\.(html?|url|txt|pdf|rtf|chm|cmd)(\||$)|https?:", RegexOptions.IgnoreCase))
+            .Select(a => new Entry { Name = a.Name, Path = a.Id, Kind = "Application", App = true }).ToList();
+    }
+
+    static List<Entry> ShellList(string where, bool trash)
+    {
+        var l = new List<Entry>();
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+        try
+        {
+            dynamic folder = shell.NameSpace(where);
+            foreach (dynamic i in folder.Items())
+            {
+                string path = i.Path;
+                bool dir = i.IsFolder && Directory.Exists(path);
+                if (!trash && (dir || !File.Exists(path))) { continue; }
+                Entry e;
+                if (trash)
+                {
+                    e = new Entry { Name = i.Name, Path = path, Folder = dir, Kind = dir ? "Folder" : SearchBox.TypeName(path) };
+                    e.From = i.ExtendedProperty("System.Recycle.DeletedFrom") as string;
+                    object when = i.ExtendedProperty("System.Recycle.DateDeleted");
+                    if (when is DateTime) { e.When = ((DateTime)when).ToLocalTime(); }
+                    if (!dir) { try { e.Size = new FileInfo(path).Length; } catch (Exception) { } }
+                }
+                else { e = Make(new FileInfo(path)); }
+                l.Add(e);
+            }
+        }
+        finally { Marshal.ReleaseComObject(shell); }
+        return l;
+    }
+
+    // names in this place that match, then the rest of the account's files from Windows' search index
+    static List<Entry> Find(string where, string q, bool hidden)
+    {
+        var l = List(where, hidden).Where(e => e.Name.IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0).ToList();
+        if (where == "applications" || where == "trash") { return l; }
+        var seen = new HashSet<string>(l.Select(e => e.Path), StringComparer.OrdinalIgnoreCase);
+        foreach (var f in FileSearch.Find(q, 80))
+        {
+            if (!seen.Add(f[0])) { continue; }
+            if (Directory.Exists(f[0])) { l.Add(Make(new DirectoryInfo(f[0]))); } else if (File.Exists(f[0])) { l.Add(Make(new FileInfo(f[0]))); }
+        }
+        return l;
+    }
+
+    List<Entry> Sorted(List<Entry> l)
+    {
+        if (here == "recents" && !Finding && sort == "name") { return l; }           // newest first, as Windows gives them
+        Comparison<Entry> by = (a, b) => FileWork.StrCmpLogicalW(a.Name, b.Name);
+        Comparison<Entry> first = by;
+        if (sort == "date") { first = (a, b) => b.When.CompareTo(a.When); }
+        else if (sort == "size") { first = (a, b) => b.Size.CompareTo(a.Size); }
+        else if (sort == "kind") { first = (a, b) => string.Compare(a.Kind, b.Kind, StringComparison.CurrentCultureIgnoreCase); }
+        int turn = sortDown ? -1 : 1;
+        l.Sort((a, b) =>
+        {
+            if (a.Folder != b.Folder) { return a.Folder ? -1 : 1; }
+            int c = first(a, b) * turn;
+            return c != 0 ? c : by(a, b);
+        });
+        return l;
+    }
+
+    void SortBy(string how)
+    {
+        if (sort == how) { sortDown = !sortDown; } else { sort = how; sortDown = false; }
+        Prefs.Set("files_sort", sort + (sortDown ? "-" : ""));
+        entries = Sorted(entries);
+        Invalidate();
+    }
+
+    // ---- pictures of files: thumbnails and icons, made in the background and kept (at most 500)
+    Bitmap PictureOf(Entry e, int size)
+    {
+        if (e.App) { var a = Tiles.Ready(e.Path, size); if (a == null) { Tiles.Later(e.Path, size, () => Ui(Invalidate)); } return a; }
+        string ext = Path.GetExtension(e.Path).ToLowerInvariant();
+        bool own = e.Folder || ext.Length == 0 || Array.IndexOf(new[] { ".exe", ".lnk", ".url", ".ico" }, ext) >= 0;
+        bool thumb = !e.Folder && !e.Cloud && size > S(24) && Array.IndexOf(new[] { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".avif", ".heic", ".tif", ".tiff", ".svg", ".mp4", ".mov", ".mkv", ".avi", ".webm", ".pdf", ".psd" }, ext) >= 0;
+        string key = (own || thumb ? e.Path + "|" + e.When.Ticks : ext) + "|" + size;
+        Bitmap b;
+        lock (pictures)
+        {
+            if (pictures.TryGetValue(key, out b)) { return b; }
+            if (!asked.Add(key)) { return null; }
+        }
+        string path = e.Path;
+        string place = here;
+        Tiles.Work(() =>
+        {
+            Bitmap made = null;
+            // a folder left behind: its pictures are not needed any more
+            if (place == here) { made = (e.Folder ? Tiles.FolderPicture(path, size) : null) ?? (thumb ? Icons.Thumbnail(path, size) : Icons.Raw(path, size)); }
+            lock (pictures)
+            {
+                asked.Remove(key);
+                if (made != null) { if (pictures.Count > 500) { pictures.Clear(); } pictures[key] = made; }
+            }
+            Ui(Invalidate);
+        });
+        return null;
+    }
+
+    // ---- drawing
+    void Hot(Rectangle r, Action a) { clicks.Add(new KeyValuePair<Rectangle, Action>(r, a)); }
+    void Fill(Graphics g, RectangleF r, float round, Color c) { using (var p = Theme.Round(r, round)) using (var b = new SolidBrush(c)) { g.FillPath(b, p); } }
+    void Write(Graphics g, string t, Font f, Color c, Rectangle r, TextFormatFlags more = 0)
+    {
+        TextRenderer.DrawText(g, t, f, r, c, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.PreserveGraphicsClipping | ((more & TextFormatFlags.WordBreak) != 0 ? 0 : TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter) | more);
+    }
+    void Symbol(Graphics g, string s, Rectangle r, float px, Color c)
+    {
+        using (var f = new Font(Glyphs.IconFont, S(px), GraphicsUnit.Pixel))
+        using (var b = new SolidBrush(c))
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { var h = g.TextRenderingHint; g.TextRenderingHint = TextRenderingHint.AntiAlias; g.DrawString(s, f, b, r, fmt); g.TextRenderingHint = h; }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Bg);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        clicks.Clear();
+        drops.Clear();
+        DrawEntries(g);
+        DrawSidebar(g);
+        DrawToolbar(g);
+        DrawStatus(g);
+        using (var p = new Pen(Soft(56))) { g.DrawRectangle(p, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1); }
+    }
+
+    void DrawSidebar(Graphics g)
+    {
+        var r = new Rectangle(S(8), S(8), SideW - S(8), ClientSize.Height - S(16));
+        using (var path = Theme.Round(r, S(16)))
+        using (var b = new SolidBrush(Pick(0x29292C, 0xF3F4F7)))
+        using (var p = new Pen(Soft(34))) { g.FillPath(b, path); g.DrawPath(p, path); }
+        Color[] dots = { Color.FromArgb(255, 95, 87), Color.FromArgb(254, 188, 46), Color.FromArgb(40, 200, 64) };
+        Action[] acts = { Close, () => Apps.Minimize(Handle), () => WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized };
+        string[] marks = { "\u00D7", "\u2212", "+" };
+        bool near = new Rectangle(S(18), S(16), S(72), S(28)).Contains(mouse), active = ContainsFocus || Program.Hidden;
+        for (int i = 0; i < 3; i++)
+        {
+            var d = new Rectangle(S(24) + i * S(21), S(24), S(13), S(13));
+            using (var b = new SolidBrush(active || near ? dots[i] : Soft(60))) { g.FillEllipse(b, d); }
+            if (near) { using (var f = new Font("Segoe UI Semibold", S(11), GraphicsUnit.Pixel)) using (var b = new SolidBrush(Color.FromArgb(150, 0, 0, 0))) using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(marks[i], f, b, new RectangleF(d.X, d.Y - S(1), d.Width, d.Height), fmt); } }
+            Hot(Rectangle.Inflate(d, S(4), S(5)), acts[i]);
+        }
+        int y = S(54), group = 0;
+        string[] heads = { null, "Favorites", "Locations", "Tags" };
+        var old = g.Clip;
+        g.SetClip(new Rectangle(r.X, S(50), r.Width, r.Height - S(50)));
+        foreach (var p in places)
+        {
+            if (p.Group != group) { group = p.Group; Write(g, heads[group], small, Dim, new Rectangle(S(22), y + S(8), SideW - S(40), S(20))); y += S(32); }
+            var row = new Rectangle(S(15), y, SideW - S(22), S(30));
+            bool on = p.Where.TrimEnd('\\').Equals(here.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+            if (dropOver == p.Where) { Fill(g, row, S(8), Color.FromArgb(150, Theme.Accent)); }
+            else if (on) { Fill(g, row, S(8), Soft(36)); }
+            else if (row.Contains(mouse)) { Fill(g, row, S(8), Soft(15)); }
+            if (p.Group == 3) { using (var b = new SolidBrush(Tags.Colors[p.Where[4] - '0'])) { g.FillEllipse(b, row.X + S(12), row.Y + (row.Height - S(12)) / 2, S(12), S(12)); } }
+            else { Symbol(g, p.Glyph, new Rectangle(row.X + S(7), row.Y, S(22), row.Height), 16, on ? Theme.Accent : Ink); }
+            Write(g, p.Name, side, Ink, new Rectangle(row.X + S(38), row.Y, row.Width - S(44), row.Height));
+            var to = p.Where;
+            Hot(row, () => Go(to));
+            if (to.Length > 1 && to != "recents" && to != "applications" && p.Group != 3) { drops.Add(new KeyValuePair<Rectangle, string>(row, to)); }
+            y += S(31);
+        }
+        g.Clip = old;
+    }
+
+    void Pill(Graphics g, Rectangle r) { using (var path = Theme.Round(r, r.Height / 2f)) using (var b = new SolidBrush(Pick(0x2C2C30, 0xFFFFFF))) using (var p = new Pen(Soft(40))) { g.FillPath(b, path); g.DrawPath(p, path); } }
+
+    // one round button, or a part of a pill
+    void Tool(Graphics g, Rectangle r, string glyph, bool can, Action act)
+    {
+        if (can && r.Contains(mouse)) { Fill(g, Rectangle.Inflate(r, -S(3), -S(3)), r.Height / 2f - S(3), Soft(26)); }
+        Symbol(g, glyph, r, 15, can ? Ink : Color.FromArgb(90, Dim));
+        Hot(r, () => { if (can) { act(); } });
+    }
+
+    void DrawToolbar(Graphics g)
+    {
+        int h = S(36), y = S(14), x = SideW + S(14);
+        var nav = new Rectangle(x, y, S(80), h);
+        Pill(g, nav);
+        var l = new Rectangle(nav.X, y, nav.Width / 2, h);
+        var r = new Rectangle(l.Right, y, nav.Width / 2, h);
+        Glyphs.Chevron(g, new Rectangle(l.X + S(10), y + S(9), l.Width - S(16), h - S(18)), back.Count > 0 ? Ink : Color.FromArgb(90, Dim), scale, true);
+        Glyphs.Chevron(g, new Rectangle(r.X + S(6), y + S(9), r.Width - S(16), h - S(18)), ahead.Count > 0 ? Ink : Color.FromArgb(90, Dim), scale, false);
+        using (var p = new Pen(Soft(40))) { g.DrawLine(p, r.X, y + S(9), r.X, y + h - S(9)); }
+        Hot(l, Back);
+        Hot(r, Forward);
+
+        // from the right: search, actions, sort, view
+        int right = ClientSize.Width - S(14);
+        if (finding)
+        {
+            var box = new Rectangle(right - S(210), y, S(210), h);
+            Pill(g, box);
+            Program.DrawMagnifier(g, new Rectangle(box.X + S(12), box.Y + S(11), S(14), S(14)), Dim, scale);
+            find.Draw(g, side, Ink, Dim, new RectangleF(box.X + S(34), box.Y, box.Width - S(62), box.Height), "Search", true);
+            var x0 = new Rectangle(box.Right - S(28), y, S(24), h);
+            Symbol(g, "\uE711", x0, 10, Dim);
+            Hot(box, () => { });
+            clicks.Insert(0, new KeyValuePair<Rectangle, Action>(x0, () => { finding = false; find.Set(""); Load(); }));
+            right = box.X - S(10);
+        }
+        else
+        {
+            var box = new Rectangle(right - h, y, h, h);
+            Pill(g, box);
+            if (box.Contains(mouse)) { Fill(g, Rectangle.Inflate(box, -S(3), -S(3)), h / 2f - S(3), Soft(26)); }
+            Program.DrawMagnifier(g, new Rectangle(box.X + S(11), box.Y + S(11), S(14), S(14)), Ink, scale);
+            Hot(box, StartFind);
+            right = box.X - S(10);
+        }
+        bool wide = ClientSize.Width > S(700);
+        int one = S(38);
+        var act = new Rectangle(right - one * (wide ? 4 : 1), y, one * (wide ? 4 : 1), h);
+        Pill(g, act);
+        bool any = chosen.Count > 0;
+        if (wide)
+        {
+            Tool(g, new Rectangle(act.X, y, one, h), "\uE8F4", Real && !Finding, NewFolder);
+            Tool(g, new Rectangle(act.X + one, y, one, h), "\uE7B3", chosen.Count == 1 && here != "applications", Look);
+            if (here == "trash") { Tool(g, new Rectangle(act.X + one * 2, y, one, h), "\uE7A7", any, PutBack); }
+            else { Tool(g, new Rectangle(act.X + one * 2, y, one, h), "\uE74D", any && here != "applications", TrashThem); }
+        }
+        var dots = new Rectangle(act.Right - one, y, one, h);
+        Tool(g, dots, "\uE712", true, () => ShowMenu(new Point(dots.X, dots.Bottom + S(4))));
+        right = act.X - S(10);
+        var view = new Rectangle(right - S(54), y, S(54), h);
+        Pill(g, view);
+        Tool(g, view, list ? "\uE8FD" : "\uF0E2", true, () =>
+        {
+            var m = Menus.New();
+            Menus.Add(m, (list ? "" : "\u2713 ") + "as Icons", () => SetView(false), "Ctrl+1");
+            Menus.Add(m, (list ? "\u2713 " : "") + "as List", () => SetView(true), "Ctrl+2");
+            Menus.Line(m);
+            foreach (var k in new[] { "name|Name", "date|Date Modified", "size|Size", "kind|Kind" })
+            {
+                var q = k.Split('|');
+                Menus.Add(m, (sort == q[0] ? "\u2713 " : "") + "Sort by " + q[1], () => SortBy(q[0]));
+            }
+            Menus.Line(m);
+            Menus.Add(m, (hidden ? "\u2713 " : "") + "Show Hidden Files", ToggleHidden, "Ctrl+H");
+            m.Closed += (s, e) => BeginInvoke(new Action(m.Dispose));
+            m.Show(this, new Point(view.X, view.Bottom + S(4)));
+        });
+        string head = Finding ? "Searching \u201C" + find.Text.Trim() + "\u201D" : PlaceName(here);
+        Write(g, head, title, Ink, new Rectangle(nav.Right + S(14), y, Math.Max(0, view.X - nav.Right - S(24)), h));
+    }
+
+    void DrawStatus(Graphics g)
+    {
+        string t = chosen.Count > 0 ? chosen.Count + " of " + entries.Count + " selected" : entries.Count + (entries.Count == 1 ? " item" : " items");
+        if (chosen.Count > 0) { long n = entries.Where(x => chosen.Contains(x.Path) && x.Size > 0).Sum(x => x.Size); if (n > 0) { t += ", " + ThisPC.Size(n); } }
+        if (free.Length > 0) { t += ", " + free; }
+        Write(g, t, font, Dim, new Rectangle(View.X, ClientSize.Height - S(30), View.Width, S(24)), TextFormatFlags.HorizontalCenter);
+    }
+
+    Rectangle CellAt(int i)
+    {
+        var v = View;
+        int y0 = v.Y + HeadH + S(6) - (int)Math.Round(scroll);
+        return list ? new Rectangle(v.X, y0 + i * RowH, v.Width - S(8), RowH) : new Rectangle(v.X + i % Cols * CellW, y0 + i / Cols * CellH, CellW, CellH);
+    }
+
+    void DrawEntries(Graphics g)
+    {
+        var v = View;
+        contentH = list ? entries.Count * RowH + HeadH + S(12) : (entries.Count + Cols - 1) / Cols * CellH + S(12);
+        var old = g.Clip;
+        g.SetClip(new Rectangle(v.X, v.Y + HeadH, v.Width, v.Height - HeadH));
+        if (entries.Count == 0 && !(loading && message.Length == 0))
+        {
+            string t = message.Length > 0 ? message : Finding ? "Nothing with that name" : here == "trash" ? "The Trash is empty" : "This folder is empty";
+            Write(g, t, side, Dim, new Rectangle(v.X + S(20), v.Y + v.Height / 2 - S(40), v.Width - S(40), S(40)), TextFormatFlags.HorizontalCenter);
+        }
+        bool active = ContainsFocus || Program.Hidden;
+        Color sel = active ? Theme.Accent : Pick(0x55555A, 0xC8C8CE);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var c = CellAt(i);
+            if (c.Bottom < v.Y || c.Y > v.Bottom) { continue; }
+            var e = entries[i];
+            bool on = chosen.Contains(e.Path) || dropOver == e.Path;
+            if (list) { DrawRow(g, e, c, i, on, sel, active); } else { DrawCell(g, e, c, on, sel, active); }
+        }
+        if (band)
+        {
+            var b = Band();
+            using (var f = new SolidBrush(Color.FromArgb(40, Theme.Accent))) { g.FillRectangle(f, b); }
+            using (var p = new Pen(Color.FromArgb(150, Theme.Accent))) { g.DrawRectangle(p, b); }
+        }
+        g.Clip = old;
+        if (list)
+        {
+            var c = Columns();
+            string[] keys = { "name", "date", "size", "kind" }, names = { "Name", here == "trash" ? "Date Deleted" : "Date Modified", "Size", "Kind" };
+            for (int k = 0; k < 4; k++)
+            {
+                var r = new Rectangle(c[k], v.Y, c[k + 1] - c[k] - S(8), HeadH);
+                Write(g, names[k] + (sort == keys[k] ? (sortDown ? "  \u25BE" : "  \u25B4") : ""), sort == keys[k] ? small : font, sort == keys[k] ? Ink : Dim, r);
+                string key = keys[k];
+                Hot(r, () => SortBy(key));
+            }
+            using (var p = new Pen(Soft(30))) { g.DrawLine(p, v.X + S(6), v.Y + HeadH, v.Right - S(8), v.Y + HeadH); }
+        }
+        // the scroll bar: a thin line, only when there is more
+        if (contentH > v.Height)
+        {
+            float h = Math.Max(S(30), v.Height * (float)v.Height / contentH), y = v.Y + (v.Height - h) * scroll / (contentH - v.Height);
+            Fill(g, new RectangleF(v.Right - S(4), y, S(6), h), S(3), Soft(70));
+        }
+    }
+
+    int[] Columns() { var v = View; int w = v.Width - S(16); return new[] { v.X + S(40), v.X + w * 52 / 100, v.X + w * 74 / 100, v.X + w * 85 / 100, v.X + w }; }
+
+    static string When(DateTime t)
+    {
+        if (t.Year < 1980) { return "--"; }
+        string h = t.ToString("t", CultureInfo.CurrentCulture);
+        return t.Date == DateTime.Today ? "Today at " + h : t.Date == DateTime.Today.AddDays(-1) ? "Yesterday at " + h : t.ToString("d MMM yyyy", CultureInfo.CurrentCulture) + " at " + h;
+    }
+
+    void DrawPicture(Graphics g, Entry e, Rectangle at)
+    {
+        var b = PictureOf(e, at.Width);
+        if (b == null) { Fill(g, Rectangle.Inflate(at, -at.Width / 8, -at.Width / 8), at.Width / 8f, Soft(18)); return; }
+        float k = Math.Min(at.Width / (float)b.Width, at.Height / (float)b.Height);
+        var r = new RectangleF(at.X + (at.Width - b.Width * k) / 2, at.Y + (at.Height - b.Height * k) / 2, b.Width * k, b.Height * k);
+        if (cut.Contains(e.Path)) { using (var ia = new ImageAttributes()) { ia.SetColorMatrix(new ColorMatrix { Matrix33 = 0.45f }); g.DrawImage(b, Rectangle.Round(r), 0, 0, b.Width, b.Height, GraphicsUnit.Pixel, ia); } }
+        else { g.DrawImage(b, r); }
+    }
+
+    void DrawCell(Graphics g, Entry e, Rectangle c, bool on, Color sel, bool active)
+    {
+        int ic = S(IconSize);
+        var at = new Rectangle(c.X + (c.Width - ic) / 2, c.Y + S(10), ic, ic);
+        if (on) { Fill(g, Rectangle.Inflate(at, S(7), S(6)), S(10), Soft(34)); }
+        DrawPicture(g, e, at);
+        string tags = Tags.Of(e.Path);
+        if (tags.Length > 0) { Tags.Dots(g, tags, at.Right + S(3), at.Bottom - S(5), S(12), Bg); }
+        if (e == editing) { return; }
+        var room = new Rectangle(c.X + S(5), at.Bottom + S(9), c.Width - S(10), S(38));
+        const TextFormatFlags wrap = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.HorizontalCenter;
+        if (on)
+        {
+            var size = TextRenderer.MeasureText(g, e.Name, font, room.Size, wrap | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int w = Math.Min(room.Width, size.Width + S(10)), h = Math.Min(room.Height, size.Height + S(2));
+            Fill(g, new RectangleF(room.X + (room.Width - w) / 2f, room.Y - S(1), w, h), S(5), sel);
+        }
+        Write(g, e.Name, font, on && active ? Color.White : Ink, room, wrap);
+    }
+
+    void DrawRow(Graphics g, Entry e, Rectangle c, int i, bool on, Color sel, bool active)
+    {
+        if (on) { Fill(g, new RectangleF(c.X + S(4), c.Y, c.Width - S(4), c.Height - S(1)), S(6), sel); }
+        else if (i % 2 == 1) { Fill(g, new RectangleF(c.X + S(4), c.Y, c.Width - S(4), c.Height - S(1)), S(6), Soft(8)); }
+        DrawPicture(g, e, new Rectangle(c.X + S(12), c.Y + (c.Height - S(20)) / 2, S(20), S(20)));
+        var x = Columns();
+        Color ink = on && active ? Color.White : Ink, dim = on && active ? Color.FromArgb(225, 255, 255, 255) : Dim;
+        string tags = Tags.Of(e.Path);
+        if (tags.Length > 0) { Tags.Dots(g, tags, x[1] - S(12), c.Y + c.Height / 2f, S(11), on ? sel : Bg); }
+        if (e != editing) { Write(g, e.Name, font, ink, new Rectangle(x[0], c.Y, x[1] - x[0] - S(tags.Length > 0 ? 40 : 10), c.Height)); }
+        if (!e.App) { Write(g, When(e.When), font, dim, new Rectangle(x[1], c.Y, x[2] - x[1] - S(8), c.Height)); }
+        Write(g, e.Size < 0 ? "--" : ThisPC.Size(e.Size), font, dim, new Rectangle(x[2], c.Y, x[3] - x[2] - S(8), c.Height));
+        Write(g, here == "trash" && e.From != null ? "from " + e.From : e.Kind, font, dim, new Rectangle(x[3], c.Y, x[4] - x[3], c.Height));
+    }
+
+    // ---- moving about
+    void Back() { if (back.Count > 0) { ahead.Push(here); Arrive(back.Pop()); } }
+    void Forward() { if (ahead.Count > 0) { back.Push(here); Arrive(ahead.Pop()); } }
+    void Up() { if (!Real) { return; } string up = Path.GetDirectoryName(here.TrimEnd('\\')); if (up != null) { string was = here; Go(up); toSelect = was; } }
+    void SetView(bool asList) { EndEdit(false); list = asList; Prefs.Set("files_view", asList ? "list" : "icons"); scroll = goal = 0; if (focus >= 0) { ShowEntry(focus); } Invalidate(); }
+    void ToggleHidden() { hidden = !hidden; Prefs.Set("files_hidden", hidden ? "1" : "0"); Load(); }
+    void StartFind() { finding = true; find.Set(""); Invalidate(); }
+
+    void ScrollTo(float to, bool now)
+    {
+        contentH = list ? entries.Count * RowH + HeadH + S(12) : (entries.Count + Cols - 1) / Cols * CellH + S(12);
+        goal = Math.Max(0, Math.Min(Math.Max(0, contentH - View.Height), to));
+        if (now || Motion.Reduced) { scroll = goal; Invalidate(); return; }
+        Motion.Run(Glide);
+    }
+
+    bool Glide()
+    {
+        if (IsDisposed) { return false; }
+        scroll = Math.Abs(goal - scroll) < 1.5f ? goal : scroll + (goal - scroll) * 0.32f;
+        Invalidate();
+        return scroll != goal;
+    }
+
+    void ShowEntry(int i)
+    {
+        var c = CellAt(i);
+        var v = View;
+        if (c.Y < v.Y + HeadH) { ScrollTo(scroll - (v.Y + HeadH - c.Y) - S(6), false); }
+        else if (c.Bottom > v.Bottom) { ScrollTo(scroll + c.Bottom - v.Bottom + S(6), false); }
+    }
+
+    void Select(string path)
+    {
+        int i = entries.FindIndex(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+        if (i >= 0) { Choose(i, false, false); }
+    }
+
+    void Choose(int i, bool add, bool range)
+    {
+        if (entries.Count == 0) { return; }
+        i = Math.Max(0, Math.Min(entries.Count - 1, i));
+        if (range && anchor >= 0)
+        {
+            chosen.Clear();
+            for (int k = Math.Min(anchor, i); k <= Math.Min(entries.Count - 1, Math.Max(anchor, i)); k++) { chosen.Add(entries[k].Path); }
+        }
+        else if (add) { if (!chosen.Remove(entries[i].Path)) { chosen.Add(entries[i].Path); } anchor = i; }
+        else { chosen.Clear(); chosen.Add(entries[i].Path); anchor = i; }
+        focus = i;
+        ShowEntry(i);
+        QuickLook.Follow(this, chosen.Count == 1 ? entries[i].Path : null);
+        Invalidate();
+    }
+
+    List<Entry> Chosen() { return entries.Where(e => chosen.Contains(e.Path)).ToList(); }
+    List<string> ChosenFiles() { return Chosen().Where(e => !e.App).Select(e => e.Path).ToList(); }
+
+    // ---- the work
+    void OpenThem()
+    {
+        var l = Chosen();
+        if (l.Count == 0 || here == "trash") { return; }
+        if (l.Count > 12 && AskBox.Run(this, scale, Color.FromArgb(255, 149, 0), "\uE7BA", "Open " + l.Count + " items?", "Each one opens in its own window.", "Open", "Cancel", 0) == null) { return; }
+        if (l.Count == 1 && l[0].Folder) { Go(l[0].Path); return; }
+        foreach (var e in l)
+        {
+            if (e.Folder) { var w = new FilesWindow(scale); w.Go(e.Path, false); w.Front(); }
+            else if (e.App && Tiles.Kind(e.Path) == "settings") { SettingsWindow.Show("general", scale); }
+            else { Apps.Open(e.Path); }
+        }
+    }
+
+    void Look() { var l = Chosen(); if (l.Count == 1 && !l[0].App) { QuickLook.Toggle(this, l[0].Path, scale); } }
+    public void Step(int by) { Choose(focus + by, false, false); }
+
+    void NewFolder()
+    {
+        if (!Real || Finding) { return; }
+        try
+        {
+            string p = Path.Combine(here, "untitled folder");
+            for (int n = 2; Directory.Exists(p) || File.Exists(p); n++) { p = Path.Combine(here, "untitled folder " + n); }
+            Directory.CreateDirectory(p);
+            var e = Make(new DirectoryInfo(p));
+            entries = Sorted(entries.Concat(new[] { e }).ToList());
+            Select(p);
+            scroll = goal;
+            Rename();
+        }
+        catch (Exception ex) { Say("The folder was not made", ex.Message); }
+    }
+
+    void Say(string head, string text) { AskBox.Run(this, scale, Color.FromArgb(255, 149, 0), "\uE7BA", head, text, "OK", null, 0); }
+
+    void Rename()
+    {
+        var l = Chosen();
+        if (l.Count != 1 || l[0].App || here == "trash") { return; }
+        EndEdit(false);
+        editing = l[0];
+        var c = CellAt(entries.IndexOf(editing));
+        var x = Columns();
+        string full = Path.GetFileName(editing.Path);
+        editor = new TextBox { Font = font, Text = full, BorderStyle = BorderStyle.FixedSingle, BackColor = Bg, ForeColor = Ink, TextAlign = list ? HorizontalAlignment.Left : HorizontalAlignment.Center };
+        editor.Bounds = list ? new Rectangle(x[0] - S(4), c.Y + S(3), x[1] - x[0], S(24)) : new Rectangle(c.X + S(3), c.Y + S(18) + S(IconSize), c.Width - S(6), S(24));
+        editor.LostFocus += (s, e) => EndEdit(true);
+        Controls.Add(editor);
+        editor.Focus();
+        // the name without its ending is selected, as the ending seldom changes
+        int dot = editing.Folder ? -1 : full.LastIndexOf('.');
+        editor.Select(0, dot > 0 ? dot : full.Length);
+        Invalidate();
+    }
+
+    void EndEdit(bool keep)
+    {
+        if (editor == null) { return; }
+        var box = editor;
+        var e = editing;
+        editor = null;
+        editing = null;
+        string name = box.Text.Trim();
+        Controls.Remove(box);
+        box.Dispose();
+        Invalidate();
+        if (!keep || e == null || name.Length == 0 || name == Path.GetFileName(e.Path)) { return; }
+        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.EndsWith(".")) { Say("This name cannot be used", "A name cannot have \\ / : * ? \" < > | in it, or end with a dot."); return; }
+        toSelect = Path.Combine(Path.GetDirectoryName(e.Path), name);
+        FileWork.NameIt(Handle, e.Path, name, () => Ui(Load));
+    }
+
+    void TrashThem()
+    {
+        var l = ChosenFiles();
+        if (l.Count == 0 || here == "trash" || here == "applications") { return; }
+        QuickLook.CloseFor(this);
+        FileWork.ToTrash(Handle, l, () => Ui(() => { Load(); if (DockBar.Current != null) { DockBar.Current.SoonRefresh(); } }));
+    }
+
+    void PutBack()
+    {
+        var l = new HashSet<string>(ChosenFiles(), StringComparer.OrdinalIgnoreCase);
+        if (l.Count == 0) { return; }
+        var t = new Thread(() =>
+        {
+            try
+            {
+                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                var hits = new List<object>();
+                foreach (dynamic i in shell.NameSpace("shell:RecycleBinFolder").Items()) { if (l.Contains((string)i.Path)) { hits.Add(i); } }
+                foreach (dynamic i in hits) { i.InvokeVerb("undelete"); }
+            }
+            catch (Exception ex) { Log.Write("put back: " + ex.Message); }
+            Ui(() => { Load(); if (DockBar.Current != null) { DockBar.Current.SoonRefresh(); } });
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+    }
+
+    void EmptyTrash()
+    {
+        Native.SHEmptyRecycleBin(Handle, null, 0);       // Windows asks first
+        Load();
+        if (DockBar.Current != null) { DockBar.Current.SoonRefresh(); }
+    }
+
+    static DataObject Bundle(List<string> files, bool move)
+    {
+        var d = new DataObject();
+        var c = new System.Collections.Specialized.StringCollection();
+        c.AddRange(files.ToArray());
+        d.SetFileDropList(c);
+        d.SetData("Preferred DropEffect", new MemoryStream(BitConverter.GetBytes(move ? 2 : 5)));     // what File Explorer reads: move, or copy
+        return d;
+    }
+
+    void CopyThem(bool move)
+    {
+        var l = ChosenFiles();
+        if (l.Count == 0 || here == "trash") { return; }
+        ToClipboard(l, move);
+    }
+
+    public static void ToClipboard(List<string> l, bool move)
+    {
+        try { Clipboard.SetDataObject(Bundle(l, move), true); } catch (Exception ex) { Log.Write("clipboard: " + ex.Message); return; }
+        cut = new HashSet<string>(move ? l : new List<string>(), StringComparer.OrdinalIgnoreCase);
+        foreach (var w in all) { w.Invalidate(); }
+    }
+
+    void Paste()
+    {
+        if (Real && !Finding) { FromClipboard(Handle, here, () => Ui(Load)); }
+        Invalidate();
+    }
+
+    public static void FromClipboard(IntPtr owner, string to, Action done)
+    {
+        if (!Clipboard.ContainsFileDropList()) { return; }
+        var l = Clipboard.GetFileDropList().Cast<string>().ToList();
+        var how = Clipboard.GetDataObject().GetData("Preferred DropEffect") as MemoryStream;
+        bool move = how != null && (how.ReadByte() & 2) != 0;
+        if (move)
+        {
+            Clipboard.Clear();
+            cut.Clear();
+            if (l.Any(p => string.Equals(Path.GetDirectoryName(p), to.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))) { return; }
+            FileWork.MoveTo(owner, l, to, done);
+        }
+        else { FileWork.CopyTo(owner, l, to, done); }
+    }
+
+    void Duplicate() { var l = ChosenFiles(); if (l.Count > 0 && Real) { FileWork.CopyTo(Handle, l, Path.GetDirectoryName(l[0]), () => Ui(Load)); } }
+
+    void Info() { var l = ChosenFiles(); string p = l.Count > 0 ? l[0] : (Real ? here : null); if (p != null) { FileWork.Info(Handle, p); } }
+
+    void ShowMenu(Point at)
+    {
+        var m = Menus.New();
+        var l = Chosen();
+        bool one = l.Count == 1;
+        if (here == "trash")
+        {
+            if (l.Count > 0) { Menus.Add(m, "Put Back", PutBack); Menus.Line(m); }
+            Menus.Add(m, "Empty Trash\u2026", EmptyTrash);
+        }
+        else if (l.Count > 0)
+        {
+            Menus.Add(m, "Open", OpenThem);
+            if (one && l[0].App)
+            {
+                var dock = DockBar.Current;
+                string id = l[0].Path;
+                if (dock != null) { bool has = dock.Keeps(id); Menus.Add(m, has ? "Remove from Dock" : "Keep in Dock", () => dock.Keep(id, !has)); }
+            }
+            else if (l.All(x => !x.App))
+            {
+                m.Items.Clear();
+                FileMenu.Fill(m, new FileMenu.Of { Paths = l.Select(x => x.Path).ToList(), Owner = this, Scale = scale, Open = OpenThem, Rename = Rename, Look = Look, Done = Load });
+                Menus.Line(m);
+                if (one && l[0].Folder) { Menus.Add(m, "Open in New Window", () => { var w = new FilesWindow(scale); w.Go(l[0].Path, false); w.Front(); }); }
+                if (one && (Finding || !Real)) { Menus.Add(m, "Show in Its Folder", () => Reveal(l[0].Path)); }
+                Menus.Add(m, "Show in File Explorer", () => Apps.Open("explorer.exe", "/select,\"" + l[0].Path + "\""));
+            }
+        }
+        else
+        {
+            if (Real)
+            {
+                Menus.Add(m, "New Folder", NewFolder, "Ctrl+Shift+N");
+                Menus.Add(m, "Paste", Paste, "Ctrl+V").Enabled = Clipboard.ContainsFileDropList();
+                Menus.Line(m);
+            }
+            Menus.Add(m, list ? "View as Icons" : "View as List", () => SetView(!list));
+            Menus.Add(m, hidden ? "Hide Hidden Files" : "Show Hidden Files", ToggleHidden, "Ctrl+H");
+            if (Real)
+            {
+                Menus.Line(m);
+                Menus.Add(m, "Get Info", Info, "Ctrl+I");
+                Menus.Add(m, "Open in Terminal", () => FileMenu.Terminal(here));
+                Menus.Add(m, "Open in File Explorer", () => Apps.Open("explorer.exe", "\"" + here + "\""));
+            }
+        }
+        Menus.Once(m);
+        m.Show(this, at);
+    }
+
+    // ---- keys
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        Keys code = keyData & Keys.KeyCode;
+        bool ctrl = (keyData & Keys.Control) != 0, shift = (keyData & Keys.Shift) != 0, alt = (keyData & Keys.Alt) != 0;
+        if (editor != null)
+        {
+            if (code == Keys.Enter) { EndEdit(true); return true; }
+            if (code == Keys.Escape) { EndEdit(false); return true; }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+        if (alt && code == Keys.Left) { Back(); return true; }
+        if (alt && code == Keys.Right) { Forward(); return true; }
+        if (alt && code == Keys.Up) { Up(); return true; }
+        if (alt) { return base.ProcessCmdKey(ref msg, keyData); }
+        if (ctrl)
+        {
+            bool text = finding && find.Text.Length > 0;
+            if (code == Keys.F) { StartFind(); return true; }
+            if (code == Keys.N && shift) { NewFolder(); return true; }
+            if (code == Keys.N) { var w = new FilesWindow(scale); w.Go(Home, false); w.Front(); return true; }
+            if (code == Keys.W) { Close(); return true; }
+            if (code == Keys.H) { ToggleHidden(); return true; }
+            if (code == Keys.D1) { SetView(false); return true; }
+            if (code == Keys.D2) { SetView(true); return true; }
+            if (code == Keys.I) { Info(); return true; }
+            if (code == Keys.D) { Duplicate(); return true; }
+            if (code == Keys.A && !text) { foreach (var x in entries) { chosen.Add(x.Path); } Invalidate(); return true; }
+            if (code == Keys.C && chosen.Count > 0) { CopyThem(false); return true; }
+            if (code == Keys.X && chosen.Count > 0) { CopyThem(true); return true; }
+            if (code == Keys.V && !(finding && Clipboard.ContainsText())) { Paste(); return true; }
+        }
+        if (code == Keys.F5) { Load(); return true; }
+        if (code == Keys.F2) { Rename(); return true; }
+        if (code == Keys.Enter) { OpenThem(); return true; }
+        if (code == Keys.Escape) { if (finding) { finding = false; find.Set(""); Load(); } else { chosen.Clear(); QuickLook.CloseFor(this); Invalidate(); } return true; }
+        if (code == Keys.Space && !ctrl && !finding && Environment.TickCount - typedAt > 1000) { Look(); return true; }
+        int row = list ? 1 : Cols;
+        if (code == Keys.Down) { Choose(focus < 0 ? 0 : focus + row, false, shift); return true; }
+        if (code == Keys.Up) { Choose(focus < 0 ? 0 : focus - row, false, shift); return true; }
+        if (!finding || find.Text.Length == 0)
+        {
+            if (!list && code == Keys.Right) { Choose(focus + 1, false, shift); return true; }
+            if (!list && code == Keys.Left) { Choose(focus < 0 ? 0 : focus - 1, false, shift); return true; }
+            if (code == Keys.Home) { Choose(0, false, shift); return true; }
+            if (code == Keys.End) { Choose(entries.Count - 1, false, shift); return true; }
+        }
+        if (code == Keys.PageDown) { ScrollTo(goal + View.Height * 0.9f, false); return true; }
+        if (code == Keys.PageUp) { ScrollTo(goal - View.Height * 0.9f, false); return true; }
+        if (code == Keys.Delete && (!finding || chosen.Count > 0)) { TrashThem(); return true; }
+        if (code == Keys.Back && !finding) { Back(); return true; }
+        if (finding && find.Key(keyData)) { Invalidate(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    // typing goes to the first name that starts like that, or into Search when it is open
+    protected override void OnKeyPress(KeyPressEventArgs e)
+    {
+        base.OnKeyPress(e);
+        if (editor != null || char.IsControl(e.KeyChar)) { return; }
+        if (finding) { find.Char(e.KeyChar); Invalidate(); return; }
+        typed = Environment.TickCount - typedAt > 1000 ? e.KeyChar.ToString() : typed + e.KeyChar;
+        typedAt = Environment.TickCount;
+        int i = entries.FindIndex(x => x.Name.StartsWith(typed, StringComparison.CurrentCultureIgnoreCase));
+        if (i >= 0) { Choose(i, false, false); }
+    }
+
+    // ---- the pointer
+    int At(Point p)
+    {
+        if (!View.Contains(p) || p.Y < View.Y + HeadH) { return -1; }
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var c = CellAt(i);
+            if (!list) { c.Inflate(-Math.Max(0, (c.Width - S(112)) / 2), -S(4)); }
+            if (c.Contains(p)) { return i; }
+        }
+        return -1;
+    }
+
+    Rectangle Band() { return Rectangle.FromLTRB(Math.Min(pressAt.X, bandTo.X), Math.Min(pressAt.Y, bandTo.Y), Math.Max(pressAt.X, bandTo.X), Math.Max(pressAt.Y, bandTo.Y)); }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        EndEdit(true);
+        if (e.Button == MouseButtons.XButton1) { Back(); return; }
+        if (e.Button == MouseButtons.XButton2) { Forward(); return; }
+        pressAt = e.Location;
+        mayDrag = band = false;
+        if (clicks.Any(c => c.Key.Contains(e.Location)) || !View.Contains(e.Location)) { return; }
+        int i = At(e.Location);
+        bool ctrl = (ModifierKeys & Keys.Control) != 0, shift = (ModifierKeys & Keys.Shift) != 0;
+        if (i < 0)
+        {
+            if (!ctrl && !shift) { chosen.Clear(); }
+            if (e.Button == MouseButtons.Left) { band = true; bandTo = e.Location; Capture = true; }
+            Invalidate();
+            return;
+        }
+        if (e.Button == MouseButtons.Right) { if (!chosen.Contains(entries[i].Path)) { Choose(i, false, false); } return; }
+        if (e.Button != MouseButtons.Left) { return; }
+        if (!chosen.Contains(entries[i].Path) || ctrl || shift) { Choose(i, ctrl, shift); }
+        mayDrag = !entries[i].App && here != "trash";
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        mouse = e.Location;
+        if (band)
+        {
+            bandTo = e.Location;
+            var b = Band();
+            chosen.Clear();
+            for (int i = 0; i < entries.Count; i++) { var c = CellAt(i); if (!list) { c.Inflate(-(c.Width - S(90)) / 2, -S(10)); } if (c.IntersectsWith(b)) { chosen.Add(entries[i].Path); } }
+            Invalidate();
+            return;
+        }
+        if (mayDrag && e.Button == MouseButtons.Left && (Math.Abs(e.X - pressAt.X) > S(6) || Math.Abs(e.Y - pressAt.Y) > S(6)))
+        {
+            mayDrag = false;
+            var l = ChosenFiles();
+            if (l.Count > 0) { DoDragDrop(Bundle(l, false), DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link); Load(); }
+            return;
+        }
+        if (e.X < SideW || e.Y < S(60)) { Invalidate(new Rectangle(0, 0, ClientSize.Width, S(60))); Invalidate(new Rectangle(0, 0, SideW, ClientSize.Height)); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); mouse = new Point(-1, -1); Invalidate(); }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        bool wasBand = band && (Math.Abs(e.X - pressAt.X) > S(3) || Math.Abs(e.Y - pressAt.Y) > S(3));
+        band = false;
+        Capture = false;
+        if (e.Button == MouseButtons.Right && View.Contains(e.Location)) { ShowMenu(e.Location); return; }
+        if (e.Button != MouseButtons.Left || wasBand) { Invalidate(); return; }
+        foreach (var c in clicks.ToList())
+        {
+            if (c.Key.Contains(e.Location) && c.Key.Contains(pressAt)) { try { c.Value(); } catch (Exception ex) { Log.Write("files: " + ex.Message); } Invalidate(); return; }
+        }
+        // a click on one of several chosen files leaves only that one
+        int i = At(e.Location);
+        if (mayDrag && i >= 0 && chosen.Count > 1 && ModifierKeys == Keys.None) { Choose(i, false, false); }
+        mayDrag = false;
+        Invalidate();
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        if (e.Button == MouseButtons.Left && At(e.Location) >= 0) { mayDrag = false; OpenThem(); }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); if (editor == null) { ScrollTo(goal - e.Delta * S(100) / 120f, false); } }
+
+    // ---- files dropped here, from this window, another one or another app
+    string DropPlace(Point screen)
+    {
+        var p = PointToClient(screen);
+        foreach (var d in drops) { if (d.Key.Contains(p)) { return d.Value; } }
+        int i = At(p);
+        if (i >= 0 && entries[i].Folder && here != "trash") { return entries[i].Path; }
+        return Real && !Finding ? here : (here == "trash" ? "trash" : null);
+    }
+
+    protected override void OnDragOver(DragEventArgs e)
+    {
+        base.OnDragOver(e);
+        e.Effect = DragDropEffects.None;
+        string was = dropOver;
+        dropOver = null;
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            var from = e.Data.GetData(DataFormats.FileDrop) as string[];
+            string to = DropPlace(new Point(e.X, e.Y));
+            if (to != null && from != null && from.Length > 0 && !from.Contains(to, StringComparer.OrdinalIgnoreCase))
+            {
+                bool copyKey = (e.KeyState & 8) != 0, moveKey = (e.KeyState & 4) != 0;
+                bool inIt = from.All(f => string.Equals(Path.GetDirectoryName(f), to.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
+                bool sameDisk = to == "trash" || string.Equals(Path.GetPathRoot(from[0]), Path.GetPathRoot(to), StringComparison.OrdinalIgnoreCase);
+                var want = copyKey ? DragDropEffects.Copy : (moveKey || sameDisk ? DragDropEffects.Move : DragDropEffects.Copy);
+                if (to == "trash") { want = DragDropEffects.Move; }
+                if (!(inIt && want == DragDropEffects.Move) && (e.AllowedEffect & want) != 0) { e.Effect = want; if (to != here) { dropOver = to; } }
+            }
+        }
+        if (was != dropOver) { Invalidate(); }
+    }
+
+    protected override void OnDragLeave(EventArgs e) { base.OnDragLeave(e); dropOver = null; Invalidate(); }
+
+    protected override void OnDragDrop(DragEventArgs e)
+    {
+        base.OnDragDrop(e);
+        dropOver = null;
+        var from = e.Data.GetData(DataFormats.FileDrop) as string[];
+        string to = DropPlace(new Point(e.X, e.Y));
+        if (from == null || to == null || e.Effect == DragDropEffects.None) { return; }
+        bool move = e.Effect == DragDropEffects.Move;
+        // JanOS does the move itself: the app the files came from must not delete them as well
+        if (move) { e.Effect = DragDropEffects.None; }
+        Action done = () => Ui(Load);
+        if (to == "trash") { FileWork.ToTrash(Handle, from, done); }
+        else if (move) { FileWork.MoveTo(Handle, from, to, done); }
+        else { FileWork.CopyTo(Handle, from, to, done); }
+    }
+}
+
+// Quick Look (Space in Files): a picture, the start of a text, or a file's icon with its size and date. Arrows go on to
+// the next file, Space or Esc closes it, Enter opens the file.
+class QuickLook : Form
+{
+    static QuickLook current;
+    static readonly string[] Texts = { ".txt", ".md", ".log", ".json", ".xml", ".csv", ".ini", ".cfg", ".yml", ".yaml", ".toml", ".cs", ".js", ".ts", ".tsx", ".jsx", ".py", ".ps1", ".cmd", ".bat", ".sh", ".html", ".css", ".c", ".h", ".cpp", ".java", ".sql", ".php", ".rb", ".go", ".rs", ".reg", ".inf", ".srt" };
+    static readonly string[] Pictures = { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".avif", ".heic", ".tif", ".tiff", ".ico", ".svg", ".pdf", ".mp4", ".mov", ".mkv", ".avi", ".webm", ".psd" };
+    readonly float scale;
+    readonly FilesWindow owner;
+    readonly Font head, body, small;
+    string path = "", text, sub = "";
+    Bitmap picture;
+    int seq, top;
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+
+    public static void Toggle(FilesWindow owner, string path, float scale)
+    {
+        if (current != null && !current.IsDisposed) { bool same = current.owner == owner && current.path == path; current.Close(); if (same) { return; } }
+        current = new QuickLook(owner, scale);
+        current.Load(path);
+        if (Program.Hidden) { current.Show(); } else if (owner == null) { current.Show(); current.Activate(); } else { current.Show(owner); }
+    }
+    public static void Follow(FilesWindow owner, string path) { if (path != null && current != null && !current.IsDisposed && current.owner == owner && path != current.path) { current.Load(path); } }
+    public static void CloseFor(FilesWindow owner) { if (current != null && !current.IsDisposed && current.owner == owner) { current.Close(); } }
+    public static bool Picture(string file)
+    {
+        if (current == null || current.IsDisposed || !current.Visible) { return false; }
+        using (var img = new Bitmap(current.Width, current.Height)) { current.DrawToBitmap(img, new Rectangle(Point.Empty, img.Size)); img.Save(file, ImageFormat.Png); }
+        return true;
+    }
+
+    QuickLook(FilesWindow owner, float scale)
+    {
+        this.owner = owner;
+        this.scale = scale;
+        Text = "Quick Look";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        DoubleBuffered = true;
+        head = new Font("Segoe UI Semibold", S(14), GraphicsUnit.Pixel);
+        body = new Font("Consolas", S(13), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
+        FormClosed += (s, e) => { if (picture != null) { picture.Dispose(); picture = null; } };
+        Place(S(620), S(440));
+    }
+
+    protected override bool ShowWithoutActivation { get { return Program.Hidden; } }
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; cp.ExStyle |= 0x80; return cp; } }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); int round = 2; Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); }
+
+    void Place(int w, int h)
+    {
+        var a = Displays.Free(Displays.Here);
+        w = Math.Min(w, a.Width * 9 / 10);
+        h = Math.Min(h, a.Height * 9 / 10);
+        Bounds = Program.Hidden ? new Rectangle(-32000, -32000, w, h) : new Rectangle(a.X + (a.Width - w) / 2, a.Y + (a.Height - h) / 2, w, h);
+    }
+
+    new void Load(string p)
+    {
+        path = p;
+        text = null;
+        top = 0;
+        sub = "Reading\u2026";
+        int my = ++seq;
+        var a = Displays.Free(Displays.Here);
+        int most = Math.Min(a.Width, a.Height) * 8 / 10;
+        Tiles.Work(() =>
+        {
+            Bitmap b = null;
+            string t = null, s = "";
+            bool big = false;
+            try
+            {
+                string ext = Path.GetExtension(p).ToLowerInvariant();
+                if (Directory.Exists(p))
+                {
+                    int n = Directory.EnumerateFileSystemEntries(p).Take(10000).Count();
+                    s = "Folder, " + n + (n == 1 ? " item" : " items");
+                }
+                else
+                {
+                    var f = new FileInfo(p);
+                    s = SearchBox.TypeName(p) + ", " + ThisPC.Size(f.Length) + ", " + f.LastWriteTime.ToString("d MMM yyyy", CultureInfo.CurrentCulture);
+                    bool online = ((int)f.Attributes & (0x400000 | 0x1000)) != 0;
+                    if (online) { s += ", kept online"; }
+                    else if (Texts.Contains(ext) || f.Name.StartsWith("."))
+                    {
+                        using (var r = new StreamReader(new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), true)) { var c = new char[60000]; int n = r.ReadBlock(c, 0, c.Length); t = new string(c, 0, n).Replace("\t", "    ") + (r.Peek() >= 0 ? "\n\u2026" : ""); }
+                    }
+                    else if (Pictures.Contains(ext))
+                    {
+                        try { if (f.Length < 80 << 20) { using (var i = Image.FromStream(new MemoryStream(File.ReadAllBytes(p)), false, true)) { b = Fit(i, most); s += ", " + i.Width + " \u00D7 " + i.Height; big = true; } } } catch (ArgumentException) { }
+                        if (b == null) { b = Icons.Thumbnail(p, Math.Min(most, 1024)); big = b.Width > S(200); }
+                    }
+                }
+                if (b == null && t == null) { b = Icons.Raw(p, S(128)); }
+            }
+            catch (Exception ex) { s = ex.Message; }
+            try
+            {
+                Action show = () =>
+                {
+                    if (my != seq || IsDisposed) { if (b != null) { b.Dispose(); } return; }
+                    if (picture != null) { picture.Dispose(); }
+                    picture = b;
+                    text = t;
+                    sub = s;
+                    if (big) { Place(Math.Max(S(360), b.Width + S(24)), b.Height + S(84)); } else { Place(t != null ? S(760) : S(480), t != null ? S(600) : S(320)); }
+                    Invalidate();
+                };
+                BeginInvoke(show);
+            }
+            catch (Exception) { }
+        });
+    }
+
+    // turned the way the camera noted, and no bigger than the screen
+    static Bitmap Fit(Image i, int most)
+    {
+        if (i.PropertyIdList.Contains(0x112))
+        {
+            int o = i.GetPropertyItem(0x112).Value[0];
+            if (o == 3) { i.RotateFlip(RotateFlipType.Rotate180FlipNone); } else if (o == 6) { i.RotateFlip(RotateFlipType.Rotate90FlipNone); } else if (o == 8) { i.RotateFlip(RotateFlipType.Rotate270FlipNone); }
+        }
+        double k = Math.Min(1, Math.Min(most * 1.5 / i.Width, most / (double)i.Height));
+        var b = new Bitmap(Math.Max(1, (int)(i.Width * k)), Math.Max(1, (int)(i.Height * k)), PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(b)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.PixelOffsetMode = PixelOffsetMode.HighQuality; g.DrawImage(i, 0, 0, b.Width, b.Height); }
+        return b;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        Color bg = Theme.Dark ? Color.FromArgb(40, 40, 44) : Color.FromArgb(246, 246, 248), ink = Theme.MenuText, dim = Theme.MenuDim;
+        g.Clear(bg);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        const TextFormatFlags one = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter;
+        TextRenderer.DrawText(g, Path.GetFileName(path.TrimEnd('\\')), head, new Rectangle(S(50), S(6), Width - S(100), S(26)), ink, one);
+        TextRenderer.DrawText(g, sub, small, new Rectangle(S(20), Height - S(34), Width - S(40), S(24)), dim, one);
+        using (var b = new SolidBrush(Color.FromArgb(255, 95, 87))) { g.FillEllipse(b, S(16), S(13), S(13), S(13)); }
+        var room = new Rectangle(S(12), S(38), Width - S(24), Height - S(78));
+        if (text != null)
+        {
+            using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(28, 28, 31) : Color.White)) { g.FillRectangle(b, room); }
+            var old = g.Clip;
+            g.SetClip(room);
+            TextRenderer.DrawText(g, text, body, new Rectangle(room.X + S(12), room.Y + S(10) - top, room.Width - S(24), 200000), ink, TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.PreserveGraphicsClipping);
+            g.Clip = old;
+        }
+        else if (picture != null) { g.DrawImage(picture, room.X + (room.Width - picture.Width) / 2, room.Y + (room.Height - picture.Height) / 2, picture.Width, picture.Height); }
+        using (var p = new Pen(Theme.Line)) { g.DrawRectangle(p, 0, 0, Width - 1, Height - 1); }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); if (text != null) { top = Math.Max(0, top - e.Delta * S(60) / 120); Invalidate(); } }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); if (new Rectangle(S(10), S(7), S(26), S(26)).Contains(e.Location)) { Close(); } }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == 0x84 && m.Result.ToInt32() == 1)
+        {
+            var p = PointToClient(new Point((short)(m.LParam.ToInt64() & 0xFFFF), (short)((m.LParam.ToInt64() >> 16) & 0xFFFF)));
+            if (p.Y < S(36) && p.X > S(40)) { m.Result = new IntPtr(2); }
+        }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        Keys code = keyData & Keys.KeyCode;
+        if (code == Keys.Space || code == Keys.Escape) { Close(); return true; }
+        if (code == Keys.Enter) { string p = path; Close(); if (Directory.Exists(p)) { FilesWindow.Open(p, scale); } else { Apps.Open(p); } return true; }
+        if (code == Keys.Down || code == Keys.Right) { if (owner != null) { owner.Step(1); } return true; }
+        if (code == Keys.Up || code == Keys.Left) { if (owner != null) { owner.Step(-1); } return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 }
 
@@ -4943,6 +10966,78 @@ static class Sound
         catch (Exception ex) { Log.Write("sound devices: " + ex.Message); }
         finally { if (en != null) { Marshal.ReleaseComObject(en); } }
         return list;
+    }
+
+    [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionManager2
+    {
+        [PreserveSig] int GetAudioSessionControl(IntPtr id, int flags, out IntPtr control);
+        [PreserveSig] int GetSimpleAudioVolume(IntPtr id, int flags, out IntPtr volume);
+        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator all);
+    }
+    [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionEnumerator
+    {
+        [PreserveSig] int GetCount(out int n);
+        [PreserveSig] int GetSession(int i, [MarshalAs(UnmanagedType.IUnknown)] out object session);
+    }
+    [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionControl2
+    {
+        [PreserveSig] int GetState(out int state);
+        [PreserveSig] int GetDisplayName(out IntPtr s);
+        [PreserveSig] int SetDisplayName(IntPtr s, IntPtr ctx);
+        [PreserveSig] int GetIconPath(out IntPtr s);
+        [PreserveSig] int SetIconPath(IntPtr s, IntPtr ctx);
+        [PreserveSig] int GetGroupingParam(out Guid g);
+        [PreserveSig] int SetGroupingParam(IntPtr g, IntPtr ctx);
+        [PreserveSig] int RegisterAudioSessionNotification(IntPtr n);
+        [PreserveSig] int UnregisterAudioSessionNotification(IntPtr n);
+        [PreserveSig] int GetSessionIdentifier(out IntPtr s);
+        [PreserveSig] int GetSessionInstanceIdentifier(out IntPtr s);
+        [PreserveSig] int GetProcessId(out uint pid);
+    }
+
+    // the processes that play or record sound now, on any device; null when Windows does not say
+    public static HashSet<uint> Users()
+    {
+        var found = new HashSet<uint>();
+        IMMDeviceEnumerator en = null;
+        try
+        {
+            en = Enumerator();
+            IMMDeviceCollection all;
+            if (en.EnumAudioEndpoints(2, 1, out all) != 0) { return null; }
+            int n;
+            all.GetCount(out n);
+            for (int i = 0; i < n; i++)
+            {
+                IMMDevice d;
+                if (all.Item(i, out d) != 0) { return null; }
+                object o;
+                var id = new Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
+                if (d.Activate(ref id, 23, IntPtr.Zero, out o) != 0) { return null; }
+                IAudioSessionEnumerator list;
+                if (((IAudioSessionManager2)o).GetSessionEnumerator(out list) != 0) { return null; }
+                int m;
+                list.GetCount(out m);
+                for (int k = 0; k < m; k++)
+                {
+                    object s;
+                    if (list.GetSession(k, out s) != 0) { continue; }
+                    int state;
+                    uint pid;
+                    var c = (IAudioSessionControl2)s;
+                    if (c.GetState(out state) == 0 && state == 1 && c.GetProcessId(out pid) >= 0) { found.Add(pid); }
+                    Marshal.ReleaseComObject(s);
+                }
+                Marshal.ReleaseComObject(list); Marshal.ReleaseComObject(o); Marshal.ReleaseComObject(d);
+            }
+            Marshal.ReleaseComObject(all);
+            return found;
+        }
+        catch (Exception ex) { Log.Write("who plays sound: " + ex.Message); return null; }
+        finally { if (en != null) { Marshal.ReleaseComObject(en); } }
     }
 
     static T WithVolume<T>(bool output, Func<IAudioEndpointVolume, T> act, T fallback)
@@ -5675,6 +11770,14 @@ static class ThisPC
     public static TimeSpan Uptime() { return TimeSpan.FromMilliseconds(GetTickCount64()); }
 
     public static long Memory() { var m = new MEMORYSTATUSEX { Length = Marshal.SizeOf(typeof(MEMORYSTATUSEX)) }; return GlobalMemoryStatusEx(ref m) ? m.Total : 0; }
+    [DllImport("kernel32.dll")] static extern bool GetPhysicallyInstalledSystemMemory(out long kb);
+    // memory is counted in 1024s (a 16 GB PC has 17.2 billion bytes), disks in 1000s
+    public static string Installed()
+    {
+        long kb;
+        if (!GetPhysicallyInstalledSystemMemory(out kb)) { kb = Memory() / 1024; }
+        return Math.Round(kb / 1048576.0, kb < 8 * 1048576L ? 1 : 0).ToString(CultureInfo.CurrentCulture) + " GB";
+    }
     public static int MemoryLoad() { var m = new MEMORYSTATUSEX { Length = Marshal.SizeOf(typeof(MEMORYSTATUSEX)) }; return GlobalMemoryStatusEx(ref m) ? m.Load : 0; }
 
     public static string Wmi(string cls, string prop)
@@ -5847,14 +11950,800 @@ static class ThisPC
     public static void SetFirstDay(int d) { Reg.Set(@"Control Panel\International", "iFirstDayOfWeek", d.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String); Reg.Announce("intl"); }
 }
 
-// Minimizing a window: JanOS shows it pouring into its icon in the Dock, with a genie curve. Windows' compositor
-// (DWM) draws the window's last picture in strips, so the graphics chip does the work and the processor stays free.
-// The strips are drawn on a see-through, click-through window over the screen, for half a second. Off when
-// animations are off, and when Windows animates minimizing itself (then both would show).
+// ---------------------------------------------------------------- window buttons
+// Red, yellow and green buttons on the windows of every app. No other program is changed: JanOS lays a thin window of
+// its own over the place where the app has its Windows buttons, in the title bar's color, and follows the app's window.
+// It asks each window where those buttons are (WM_NCHITTEST, as Windows' snap layouts do), so apps that draw their own
+// title bar (browsers, chat apps) work too; a window that does not answer keeps its own buttons.
+// They swipe: drag them, or slide two fingers sideways over them, to the other side of the title bar.
+//   buttons=0 off; buttons_side=auto, left or right; buttons_apps=<program>:<side>,... the ones that were swiped;
+//   buttons_size=small, medium or large; buttons_color=graphite; buttons_order=mac (red first on the right side too)
+// All of it runs on a thread of its own, so a busy app never makes the menu bar or the Dock wait.
+static class WindowButtons
+{
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Native.POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint kind);
+    [DllImport("gdi32.dll")] static extern int GetPixel(IntPtr dc, int x, int y);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Native.RECT value, int size);
+
+    static readonly Dictionary<IntPtr, Bar> bars = new Dictionary<IntPtr, Bar>();
+    static readonly Dictionary<IntPtr, int> due = new Dictionary<IntPtr, int>();       // windows to look at again, and when
+    static readonly List<IntPtr> hooks = new List<IntPtr>();
+    static readonly Native.WinEventProc proc = OnEvent;
+    static Control home;                 // a control of the buttons' thread
+    static Control ui;                   // and one of JanOS Desktop's own
+    static System.Windows.Forms.Timer clock;
+    static float scale = 1;
+    static volatile bool on;
+    // the choices, copied when the settings change
+    static string side = "auto", size = "medium";
+    static bool graphite, macOrder;
+    static Dictionary<string, string> apps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    static int S(float v) { return (int)Math.Round(v * scale); }
+
+    public static bool On { get { return Prefs.Get("buttons", "1") != "0"; } }
+
+    public static void Start(Control main, float factor)
+    {
+        if (home != null) { Choices(); return; }
+        ui = main;
+        scale = factor;
+        Read();
+        var ready = new ManualResetEvent(false);
+        var t = new Thread(() =>
+        {
+            home = new Control();
+            var made = home.Handle;
+            clock = new System.Windows.Forms.Timer { Interval = 40 };
+            clock.Tick += (s, e) => LookAgain();
+            Application.ThreadException += (s, e) => Log.Write("window buttons: " + e.Exception.Message);
+            ready.Set();
+            Follow();
+            Application.Run();
+            Leave();
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Name = "Window buttons";
+        t.Start();
+        ready.WaitOne(3000);
+    }
+
+    // on JanOS Desktop's thread, when the settings changed
+    public static void Choices()
+    {
+        if (home == null) { return; }
+        Read();
+        try { home.BeginInvoke(new Action(() => { Follow(); foreach (var b in bars) { b.Value.Settle(); Again(b.Key, 500); } })); } catch (Exception) { }
+    }
+
+    // after the minimize animation: a title bar's color read while it was over the window is not the title bar's
+    public static void LookAtAll()
+    {
+        if (home == null || !on) { return; }
+        try { home.BeginInvoke(new Action(() => { foreach (var h in bars.Keys.ToList()) { Again(h, 60); } })); } catch (Exception) { }
+    }
+
+    static void Read()
+    {
+        side = Prefs.Get("buttons_side", "auto").ToLowerInvariant();
+        size = Prefs.Get("buttons_size", "medium").ToLowerInvariant();
+        graphite = Prefs.Get("buttons_color", "") == "graphite";
+        macOrder = Prefs.Get("buttons_order", "") == "mac";
+        var a = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string one in Prefs.Get("buttons_apps", "").Split(','))
+        {
+            int i = one.LastIndexOf(':');
+            if (i > 0) { a[one.Substring(0, i).Trim()] = one.Substring(i + 1).Trim().ToLowerInvariant(); }
+        }
+        apps = a;
+        on = On;
+    }
+
+    static void Follow()
+    {
+        if (!on) { Leave(); return; }
+        if (hooks.Count > 0) { return; }
+        // in front; minimized and back; closed, shown, hidden; moved or renamed; cloaked (another desktop) and back
+        foreach (var r in new[] { new uint[] { 3, 3 }, new uint[] { 0x16, 0x17 }, new uint[] { 0x8001, 0x8003 }, new uint[] { 0x800B, 0x800C }, new uint[] { 0x8017, 0x8018 } })
+        {
+            hooks.Add(Native.SetWinEventHook(r[0], r[1], IntPtr.Zero, proc, 0, 0, 2));     // 2: not JanOS's own windows
+        }
+        Native.EnumWindows((h, l) => { if (Fits(h)) { Again(h, 0); } return true; }, IntPtr.Zero);
+    }
+
+    static void Leave()
+    {
+        foreach (var h in hooks) { Native.UnhookWinEvent(h); }
+        hooks.Clear();
+        due.Clear();
+        foreach (var b in bars.Values.ToList()) { b.End(); }
+        bars.Clear();
+    }
+
+    static bool Fits(IntPtr h)
+    {
+        if (!Apps.IsAppWindow(h) || Native.IsIconic(h)) { return false; }
+        uint pid;
+        Native.GetWindowThreadProcessId(h, out pid);
+        return pid != Apps.Self;
+    }
+
+    static void Again(IntPtr h, int wait)
+    {
+        int at = Environment.TickCount + wait, old;
+        if (!due.TryGetValue(h, out old) || at - old < 0) { due[h] = at; }
+        if (!clock.Enabled) { clock.Start(); }
+    }
+
+    static void LookAgain()
+    {
+        int now = Environment.TickCount;
+        foreach (var h in due.Where(d => now - d.Value >= 0).Select(d => d.Key).ToList())
+        {
+            due.Remove(h);
+            try { Look(h); } catch (Exception ex) { Log.Write("window buttons: " + ex.Message); }
+        }
+        if (due.Count == 0) { clock.Stop(); }
+    }
+
+    static void Forget(IntPtr h)
+    {
+        Bar b;
+        due.Remove(h);
+        calmSince.Remove(h);
+        if (bars.TryGetValue(h, out b)) { bars.Remove(h); b.End(); }
+    }
+
+    static void OnEvent(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time)
+    {
+        if (obj != 0 || child != 0 || h == IntPtr.Zero || !on) { return; }       // the pointer and the carets move too
+        try
+        {
+            Bar b;
+            bars.TryGetValue(h, out b);
+            switch (ev)
+            {
+                case 3:
+                    if (b == null) { if (Fits(h)) { Again(h, 0); Again2(h); } }
+                    foreach (var x in bars.Values) { x.Front(x == b); }
+                    if (b != null) { Again(h, 90); Again2(h); }                             // its title bar changes color when it comes to the front
+                    break;
+                case 0x16: case 0x8003: case 0x8017: if (b != null) { b.Cover(false); } break;
+                case 0x8001: if (b != null) { Forget(h); } break;
+                case 0x17: case 0x8018: Again(h, 0); if (Fits(h)) { Again2(h); } break;       // a Store app comes this way, before it has drawn itself
+                case 0x8002: if (Native.GetWindow(h, 4) == IntPtr.Zero && Fits(h)) { Again(h, 0); Again2(h); } break;
+                case 0x800B: if (b != null) { b.Moved(); } break;
+                case 0x800C: if (b != null) { b.Renamed(); } else if (GetAncestor(h, 2) == h && Fits(h)) { Again(h, 60); Again2(h); } break;
+            }
+        }
+        catch (Exception ex) { Log.Write("window buttons: " + ex.Message); }
+    }
+
+    // a new window often makes its title bar a moment after it shows
+    // (Store apps show an empty window of another color for some seconds)
+    static void Again2(IntPtr h)
+    {
+        if (!later.Add(h)) { return; }
+        int n = 0;
+        var t = new System.Windows.Forms.Timer { Interval = 700 };
+        t.Tick += (s, e) =>
+        {
+            bool there = on && Native.IsWindowVisible(h);
+            if (there) { Again(h, 0); }
+            if (!there || ++n == 5) { later.Remove(h); t.Stop(); t.Dispose(); } else { t.Interval = n == 1 ? 1500 : n == 2 ? 3500 : n == 3 ? 7000 : 14000; }
+        };
+        t.Start();
+    }
+    static readonly HashSet<IntPtr> later = new HashSet<IntPtr>();
+
+    static bool FrameOf(IntPtr h, out Rectangle r)
+    {
+        Native.RECT f;
+        r = Rectangle.Empty;
+        if (DwmGetWindowAttribute(h, 9, out f, 16) != 0) { return false; }
+        r = Rectangle.FromLTRB(f.Left, f.Top, f.Right, f.Bottom);
+        // a full window of a Store app reaches a little past the edges of the screen's free part, under the menu bar
+        if (Native.IsZoomed(h)) { var seen = Rectangle.Intersect(r, Screen.FromHandle(h).WorkingArea); if (seen.Width > S(150)) { r = seen; } }
+        return r.Width > S(150) && r.Height > S(60);
+    }
+
+    // which part of the window is at a point of the screen (2 title bar, 3 its icon, 8 minimize, 9 maximize, 20 close); -1: no answer
+    static int AskOne(IntPtr h, int x, int y)
+    {
+        IntPtr r;
+        return SendMessageTimeout(h, 0x84, IntPtr.Zero, new IntPtr((y << 16) | (x & 0xFFFF)), 2, 80, out r) == IntPtr.Zero ? -1 : r.ToInt32();
+    }
+
+    // File Explorer, Terminal and Store apps have windows inside for their title bar and for what they draw in it. The
+    // window itself says "title bar" where those hold tabs, a menu or a back arrow, or does not tell about the buttons.
+    struct Inner { public IntPtr Handle; public Rectangle At; }
+    static readonly List<Inner> inner = new List<Inner>();              // those in the title bar being looked at, the upper ones first
+
+    static void Inside(IntPtr h, Rectangle f)
+    {
+        inner.Clear();
+        var row = new Rectangle(f.X, f.Y, f.Width, S(40));
+        EnumChildWindows(h, (c, l) =>
+        {
+            Native.RECT q;
+            // a switched-off one gets no clicks (browsers draw on such a window)
+            if (inner.Count >= 12 || !Native.IsWindowVisible(c) || (Native.GetWindowLong(c, -16) & 0x08000000) != 0 || !GetWindowRect(c, out q)) { return true; }
+            var at = Rectangle.FromLTRB(q.Left, q.Top, q.Right, q.Bottom);
+            if (at.IntersectsWith(row)) { inner.Add(new Inner { Handle = c, At = at }); }
+            return true;
+        }, IntPtr.Zero);
+    }
+    delegate bool ChildProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, ChildProc p, IntPtr l);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Native.RECT r);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+
+    static int Hit(IntPtr h, int x, int y)
+    {
+        int own = AskOne(h, x, y);
+        if (own == -1 || own == 8 || own == 9 || own == 20) { return own; }
+        int first = 0;
+        foreach (var c in inner)
+        {
+            if (!c.At.Contains(x, y)) { continue; }
+            int hit = AskOne(c.Handle, x, y);
+            if (hit == 8 || hit == 9 || hit == 20) { return hit; }
+            if (first == 0 && hit > 0) { first = hit; }
+        }
+        return first != 0 ? first : own;
+    }
+
+    // Does the app draw something in its title bar between two places? Asked of the window's own picture, without JanOS's
+    // buttons and whatever covers it. null: it gives no picture.
+    static bool? Drawn(IntPtr h, Rectangle f, int height, int from, int to)
+    {
+        Native.RECT q;
+        if (to <= from || !GetWindowRect(h, out q)) { return null; }
+        int dx = f.X - q.Left, dy = f.Y - q.Top, top = S(5), rows = Math.Max(1, height - S(9));
+        using (var b = new Bitmap(dx + to, dy + height, PixelFormat.Format32bppRgb))
+        {
+            using (var g = Graphics.FromImage(b))
+            {
+                IntPtr dc = g.GetHdc();
+                bool ok = PrintWindow(h, dc, 2);
+                g.ReleaseHdc(dc);
+                if (!ok) { return null; }
+            }
+            var d = b.LockBits(new Rectangle(dx + from, dy + top, to - from, rows), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                var line = new int[to - from];
+                int back = 0, ink = 0;
+                for (int y = 0; y < rows; y++)
+                {
+                    Marshal.Copy(new IntPtr(d.Scan0.ToInt64() + (long)y * d.Stride), line, 0, line.Length);
+                    if (y == 0) { back = line[line.Length - 1]; }
+                    foreach (int c in line)
+                    {
+                        if (Math.Abs((c & 255) - (back & 255)) + Math.Abs(((c >> 8) & 255) - ((back >> 8) & 255)) + Math.Abs(((c >> 16) & 255) - ((back >> 16) & 255)) > 60) { ink++; }
+                    }
+                }
+                return ink > S(6);
+            }
+            finally { b.UnlockBits(d); }
+        }
+    }
+
+    // Zone: how far from the right edge its buttons begin. Plain: a title bar drawn by Windows. Titled: drawn by the app,
+    // with nothing but its title. Free: the left end has room.
+    class Shape { public int Zone, Height; public bool Plain, Free, Titled; }
+
+    static Shape Ask(IntPtr h, Rectangle f)
+    {
+        Inside(h, f);
+        int y = f.Top + S(10), found = 0, close = 0, step = Math.Max(2, S(4));
+        for (int x = f.Right - S(6); x > Math.Max(f.Left, f.Right - S(270)); x -= step)
+        {
+            int hit = Hit(h, x, y);
+            if (hit == -1) { return null; }
+            if (hit == 20 || hit == 8 || hit == 9) { found = x; if (hit == 20 && close == 0) { close = x; } }
+            else if (close == 0 && f.Right - x > S(30)) { return null; }        // no close button in the corner
+            else if (close != 0 && found - x > S(10)) { break; }
+        }
+        if (close == 0) { return null; }
+        for (int i = 0; i < step && Hit(h, found - 1, y) >= 8 && found > f.Left; i++) { found--; }
+        var s = new Shape { Zone = f.Right - found };
+        int low = y;
+        while (low < f.Top + S(60) && Hit(h, close, low + 2) == 20) { low += 2; }
+        s.Height = Math.Max(S(24), low + 2 - f.Top);
+        // the left end is free when it is only title bar and icon
+        s.Free = true;
+        for (int x = f.Left + S(10); x <= f.Left + S(82) && s.Free; x += S(9)) { int hit = Hit(h, x, f.Top + s.Height / 2); s.Free = hit == 2 || hit == 3; }
+        // a title bar drawn by Windows: the app's own part begins under it
+        var p = new Native.POINT();
+        ClientToScreen(h, ref p);
+        s.Plain = s.Free && p.Y - f.Top >= s.Height - S(6);
+        if (s.Plain)
+        {
+            int mid = f.Left + Math.Max(S(90), (f.Width - s.Zone) / 2), end = y;
+            while (end < f.Top + S(60) && Hit(h, mid, end + 1) == 2) { end++; }
+            s.Height = Math.Max(s.Height, end + 1 - f.Top);
+        }
+        else if (s.Free)
+        {
+            // the app draws its own: is there a title where the buttons would go, and only that?
+            int over = S(82), right = f.Width - s.Zone, half = Math.Max(over, right / 2);
+            if (Drawn(h, f, s.Height, S(4), over) != false)
+            {
+                bool only = true;
+                for (int x = over; x < right && only; x += S(24)) { int hit = Hit(h, f.Left + x, f.Top + s.Height / 2); only = hit == 2 || hit == 3; }
+                s.Titled = only && Apps.TitleOf(h).Length > 0 && Drawn(h, f, s.Height, half, right - S(2)) == false;
+                s.Free = s.Titled;
+            }
+        }
+        return s;
+    }
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Native.POINT p);
+
+    static void Look(IntPtr h)
+    {
+        Rectangle f;
+        if (!Fits(h) || !FrameOf(h, out f)) { Bar gone; if (bars.TryGetValue(h, out gone)) { gone.Cover(false); } return; }
+        Bar b;
+        bars.TryGetValue(h, out b);
+        var s = Ask(h, f);
+        // Windows 11 lights up a button it is asked about: nothing is under the pointer
+        foreach (var c in inner) { Native.PostMessage(c.Handle, 0x2A2, IntPtr.Zero, IntPtr.Zero); }
+        if (s == null) { if (b != null) { b.Cover(false); } return; }            // full screen, or it does not say
+        if (!s.Plain && s.Free && !Calm(h)) { s.Free = s.Titled = false; }
+        else if (!s.Free) { calmSince.Remove(h); }
+        if (b == null)
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            b = new Bar(h, Path.GetFileName(Apps.ExeOfPid(pid) ?? "?"));
+            bars[h] = b;
+        }
+        b.Fit(s, f);
+    }
+
+    // A Store app shows an empty window with only its name while it starts, and draws its own title bar (a back arrow, a
+    // search field) when it is ready, sometimes many seconds later. The left end counts as free only after the app's own
+    // part is there and it has stayed free for a while; until then the buttons are at the right.
+    static readonly Dictionary<IntPtr, int> calmSince = new Dictionary<IntPtr, int>();
+    static bool Calm(IntPtr h)
+    {
+        if (ClassOf(h) != "ApplicationFrameWindow") { return true; }
+        int now = Environment.TickCount, since;
+        if (!inner.Any(c => ClassOf(c.Handle) == "Windows.UI.Core.CoreWindow")) { calmSince.Remove(h); return false; }
+        if (!calmSince.TryGetValue(h, out since)) { calmSince[h] = since = now; }
+        if (now - since >= 3000) { return true; }
+        Again(h, 3050 - (now - since));
+        return false;
+    }
+
+    static string ClassOf(IntPtr h) { var s = new StringBuilder(64); GetClassName(h, s, 64); return s.ToString(); }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+
+    // the same where another window covers it: the window draws itself once more, for JanOS only
+    static Color? Under(IntPtr h, int x, int y)
+    {
+        Native.RECT r;
+        if (!Native.GetWindowRect(h, out r) || x < r.Left || y < r.Top || x >= r.Right || y - r.Top > S(60)) { return null; }
+        using (var b = new Bitmap(x - r.Left + 1, y - r.Top + 1, PixelFormat.Format32bppRgb))
+        {
+            using (var g = Graphics.FromImage(b)) { IntPtr dc = g.GetHdc(); bool ok = PrintWindow(h, dc, 2); g.ReleaseHdc(dc); if (!ok) { return null; } }
+            var c = b.GetPixel(b.Width - 1, b.Height - 1);
+            return Color.FromArgb(c.R, c.G, c.B);
+        }
+    }
+
+    // the color of a window's title bar at a point
+    static Color? ColorAt(IntPtr h, int x, int y)
+    {
+        if (GetAncestor(WindowFromPoint(new Native.POINT { X = x, Y = y }), 2) != h) { return Under(h, x, y); }
+        IntPtr dc = Native.GetDC(IntPtr.Zero);
+        int c = GetPixel(dc, x, y);
+        Native.ReleaseDC(IntPtr.Zero, dc);
+        return c == -1 ? (Color?)null : Color.FromArgb(c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
+    }
+
+    static void Save(string exe, string where)
+    {
+        try
+        {
+            ui.BeginInvoke(new Action(() =>
+            {
+                var a = new Dictionary<string, string>(apps, StringComparer.OrdinalIgnoreCase);
+                a[exe] = where;
+                Prefs.Set("buttons_apps", string.Join(",", a.Select(x => x.Key + ":" + x.Value).ToArray()));
+            }));
+        }
+        catch (Exception) { }
+    }
+
+    static readonly Color[] Fills = { Color.FromArgb(255, 95, 87), Color.FromArgb(254, 188, 46), Color.FromArgb(40, 200, 64) };
+    static readonly Color[] Edges = { Color.FromArgb(224, 68, 62), Color.FromArgb(222, 161, 35), Color.FromArgb(26, 171, 41) };
+
+    // the three buttons; x: their left end; lit: colors (the window in front, or the pointer is over them)
+    static void Draw(Graphics g, float x, float middle, float d, float pitch, bool redFirst, bool lit, bool marks, int pressed, bool canMin, bool canMax, bool darkBar, bool full)
+    {
+        for (int slot = 0; slot < 3; slot++)
+        {
+            int i = redFirst ? slot : 2 - slot;
+            var r = new RectangleF(x + slot * pitch, middle - d / 2, d, d);
+            bool can = i == 0 || (i == 1 ? canMin : canMax);
+            Color fill = graphite ? Color.FromArgb(142, 142, 147) : Fills[i], edge = graphite ? Color.FromArgb(118, 118, 124) : Edges[i];
+            if (!lit || !can) { fill = darkBar ? Color.FromArgb(84, 84, 88) : Color.FromArgb(206, 206, 210); edge = darkBar ? Color.FromArgb(98, 98, 102) : Color.FromArgb(188, 188, 192); }
+            if (pressed == i && can) { fill = Motion.Blend(fill, Color.Black, 0.22); }
+            using (var b = new LinearGradientBrush(new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2), Motion.Blend(fill, Color.White, 0.16), fill, LinearGradientMode.Vertical)) { g.FillEllipse(b, r); }
+            using (var p = new Pen(edge, Math.Max(1f, d / 18))) { g.DrawEllipse(p, r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1); }
+            if (!marks || !can) { continue; }
+            float cx = r.X + d / 2, cy = r.Y + d / 2, k = d * 0.23f;
+            Color ink = Color.FromArgb(150, 0, 0, 0);
+            using (var p = new Pen(ink, d * 0.115f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            {
+                if (i == 0) { g.DrawLine(p, cx - k, cy - k, cx + k, cy + k); g.DrawLine(p, cx + k, cy - k, cx - k, cy + k); }
+                else if (i == 1) { g.DrawLine(p, cx - k * 1.25f, cy, cx + k * 1.25f, cy); }
+                else
+                {
+                    // two corners pointing out, or in when the window is full already
+                    float o = full ? d * 0.05f : d * 0.27f, n = full ? d * 0.33f : -d * 0.12f;
+                    using (var b = new SolidBrush(ink))
+                    {
+                        g.FillPolygon(b, new[] { new PointF(cx - o, cy - o), new PointF(cx - n, cy - o), new PointF(cx - o, cy - n) });
+                        g.FillPolygon(b, new[] { new PointF(cx + o, cy + o), new PointF(cx + n, cy + o), new PointF(cx + o, cy + n) });
+                    }
+                }
+            }
+        }
+    }
+
+    // one app window's title bar: nothing but the buttons and the patches under them is there for the pointer
+    class Bar : Form
+    {
+        readonly IntPtr target;
+        readonly string exe;
+        Shape shape;
+        Rectangle frame;
+        Color rightBack = Color.White, leftBack = Color.White;
+        bool active, over, dragging;
+        int hot = -1, pressed = -1, downX, grab, wheel;
+        double at = -1, goal;                 // the left end of the buttons, from the window's left edge
+        readonly System.Windows.Forms.Timer glide = new System.Windows.Forms.Timer { Interval = 15 };
+        double glideFrom;
+        int glideStart;
+        Cap cap;
+
+        public Bar(IntPtr target, string exe)
+        {
+            this.target = target;
+            this.exe = exe;
+            Text = "JanOS Window Buttons";
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            glide.Tick += (s, e) => Glide();
+        }
+
+        protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80 | 0x08000000; return cp; } }
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        float D { get { return (size == "small" ? 12 : size == "large" ? 17 : 14) * scale; } }
+        float Pitch { get { return D * 1.6f; } }
+        int Wide { get { return (int)Math.Ceiling(Pitch * 2 + D); } }
+        int Pad { get { return Math.Max(S(11), (int)((shape.Height - D) / 2)); } }
+        string Side
+        {
+            get
+            {
+                string s;
+                if (apps.TryGetValue(exe, out s) && (s == "left" || s == "right")) { return s; }
+                return side == "left" || side == "right" ? side : (shape.Free ? "left" : "right");
+            }
+        }
+        double Rest { get { return Side == "left" ? Pad : frame.Width - Pad - Wide; } }
+        // red is at the outer edge on both sides, unless the Mac order is chosen
+        bool RedFirst { get { return macOrder || at + Wide / 2.0 < frame.Width / 2.0; } }
+        bool NeedsCap { get { return (shape.Plain || shape.Titled) && Side == "left" && !dragging; } }
+
+        public void Fit(Shape s, Rectangle f)
+        {
+            shape = s;
+            frame = f;
+            active = Native.GetForegroundWindow() == target;
+            Colors();
+            at = goal = Rest;
+            glide.Stop();
+            Cover(true);
+            Render();
+            Order();
+        }
+
+        void Colors()
+        {
+            int y = frame.Top + S(5);
+            var r = shape.Plain ? ColorAt(target, frame.Left + frame.Width / 2, frame.Top + 2) : ColorAt(target, frame.Right - shape.Zone - S(5), y);
+            if (r.HasValue) { rightBack = r.Value; }
+            var l = shape.Plain ? r : ColorAt(target, frame.Left + (shape.Titled ? (frame.Width - shape.Zone) * 3 / 4 : Pad * 2 + Wide + S(4)), y);
+            if (l.HasValue) { leftBack = l.Value; }
+        }
+
+        // the settings changed
+        public void Settle()
+        {
+            if (shape == null) { return; }
+            glideFrom = at; goal = Rest; glideStart = Environment.TickCount;
+            if (Motion.Reduced || !Visible) { at = goal; Render(); } else { glide.Start(); }
+        }
+
+        void Glide()
+        {
+            double t = (Environment.TickCount - glideStart) / 380.0;
+            at = glideFrom + (goal - glideFrom) * (t >= 1 ? 1 : Motion.Spring(t));
+            if (t >= 1) { glide.Stop(); }
+            Render();
+        }
+
+        public void Cover(bool show)
+        {
+            if (show == Visible) { return; }
+            if (show) { Show(); } else { over = false; hot = pressed = -1; dragging = false; Hide(); if (cap != null) { cap.Hide(); } }
+        }
+
+        public void End()
+        {
+            glide.Dispose();
+            if (cap != null) { cap.Dispose(); cap = null; }
+            Dispose();
+        }
+
+        public void Front(bool now)
+        {
+            if (shape == null || !Visible) { return; }
+            if (active != now) { active = now; Render(); }
+            Order();
+        }
+
+        public void Moved()
+        {
+            if (shape == null) { return; }
+            Rectangle f;
+            if (Native.IsIconic(target) || !FrameOf(target, out f)) { Cover(false); return; }
+            if (f == frame) { return; }
+            bool sized = f.Size != frame.Size;
+            frame = f;
+            if (!sized)
+            {
+                if (Visible) { Location = f.Location; if (cap != null && cap.Visible) { cap.Location = new Point(f.X, f.Y + CapTop); } }
+                return;
+            }
+            // the buttons keep their place from the edge; what the title bar looks like now is asked when the window rests
+            if (!dragging) { at = goal = Rest; glide.Stop(); }
+            if (Visible) { Render(); }
+            Again(target, 70);
+        }
+
+        public void Renamed() { if (Visible && shape != null && NeedsCap) { DrawCap(); } }
+
+        // just above its app's window, so any window that covers the app covers these too
+        void Order()
+        {
+            if (!Visible) { return; }
+            IntPtr p = Native.GetWindow(target, 3);
+            if (p == Handle) { return; }
+            if (cap != null && cap.Visible && p == cap.Handle && Native.GetWindow(p, 3) == Handle) { return; }
+            while (p == Handle || (cap != null && p == cap.Handle)) { p = Native.GetWindow(p, 3); }
+            bool top = (Native.GetWindowLong(target, -20) & 8) != 0;
+            if (p == IntPtr.Zero || (!top && (Native.GetWindowLong(p, -20) & 8) != 0)) { p = top ? new IntPtr(-1) : IntPtr.Zero; }
+            SetWindowPos(Handle, p, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200);
+            if (cap != null && cap.Visible) { SetWindowPos(cap.Handle, Handle, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); }
+        }
+
+        int CapTop { get { return 3; } }
+
+        // the corner of the title bar's patch, round where the window's own corner is
+        void Patch(Graphics g, Rectangle r, Color c, bool leftCorner, bool rightCorner)
+        {
+            int k = Native.IsZoomed(target) ? 0 : S(8);
+            using (var b = new SolidBrush(c))
+            {
+                if (k == 0 || (!leftCorner && !rightCorner)) { g.FillRectangle(b, r); return; }
+                using (var p = new GraphicsPath())
+                {
+                    if (leftCorner) { p.AddArc(r.X, r.Y, k * 2, k * 2, 180, 90); } else { p.AddLine(r.X, r.Y, r.X, r.Y); }
+                    if (rightCorner) { p.AddArc(r.Right - k * 2, r.Y, k * 2, k * 2, 270, 90); } else { p.AddLine(r.Right, r.Y, r.Right, r.Y); }
+                    p.AddLine(r.Right, r.Bottom, r.X, r.Bottom);
+                    p.CloseFigure();
+                    g.FillPath(b, p);
+                }
+            }
+        }
+
+        void Render()
+        {
+            if (shape == null || frame.Width < 1) { return; }
+            int w = frame.Width, h = shape.Height, edge = Native.IsZoomed(target) ? 0 : 1;
+            int style = Native.GetWindowLong(target, -16);
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    // over Windows' own buttons, wherever JanOS's are: a click there must never close the window unseen
+                    // (its last rows stay to be seen, for a line under the title bar, but take the clicks too)
+                    int thin = shape.Plain ? 0 : S(2);
+                    if (thin > 0) { using (var b = new SolidBrush(Color.FromArgb(1, 0, 0, 0))) { g.FillRectangle(b, w - shape.Zone, h - thin, shape.Zone, thin); } }
+                    Patch(g, new Rectangle(w - shape.Zone, edge, shape.Zone - edge, h - edge - thin), rightBack, false, true);
+                    if (Side == "left" && !dragging) { Patch(g, new Rectangle(edge, edge, Pad * 2 + Wide, h - edge), leftBack, true, false); }
+                    var back = at < w / 2.0 ? leftBack : rightBack;
+                    bool dark = back.GetBrightness() < 0.5f;
+                    if (dragging || glide.Enabled)
+                    {
+                        var pill = new RectangleF((float)at - S(9), h / 2f - D / 2 - S(5), Wide + S(18), D + S(10));
+                        using (var p = Theme.Round(pill, pill.Height / 2)) using (var b = new SolidBrush(Color.FromArgb(235, Motion.Blend(back, dark ? Color.White : Color.Black, 0.12)))) { g.FillPath(b, p); }
+                    }
+                    Draw(g, (float)at, h / 2f, D, Pitch, RedFirst, active || over || dragging, over || dragging, hot == pressed ? pressed : -1, (style & 0x20000) != 0, (style & 0x10000) != 0, dark, Native.IsZoomed(target));
+                }
+                Layered.Apply(this, bmp, frame.Location);
+            }
+            if (NeedsCap) { DrawCap(); } else if (cap != null && cap.Visible) { cap.Hide(); }
+        }
+
+        // a title bar drawn by Windows has its icon and title where the buttons are now: the title goes to the middle
+        void DrawCap()
+        {
+            if (cap == null) { cap = new Cap(); }
+            bool first = !cap.Visible;
+            if (first) { cap.Show(); }
+            int w = frame.Width, h = shape.Height - CapTop, edge = Native.IsZoomed(target) ? 0 : 1;
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                    Patch(g, new Rectangle(edge, 0, w - edge * 2, h), leftBack, true, true);
+                    int side2 = Pad * 2 + Wide;
+                    bool dark = leftBack.GetBrightness() < 0.5f;
+                    using (var f = new Font("Segoe UI Semibold", S(13), GraphicsUnit.Pixel))
+                    using (var b = new SolidBrush(Color.FromArgb(active ? 230 : 130, dark ? Color.White : Color.Black)))
+                    using (var fmt = new StringFormat(StringFormatFlags.NoWrap) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+                    {
+                        g.DrawString(Apps.TitleOf(target), f, b, new RectangleF(side2, -CapTop / 2f, Math.Max(1, w - side2 * 2), h), fmt);
+                    }
+                }
+                Layered.Apply(cap, bmp, new Point(frame.X, frame.Y + CapTop));
+            }
+            if (first) { Order(); }
+        }
+
+        // ---- the pointer
+        // it came to the buttons: is the title bar still what it was? (an app can change it without telling anyone)
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (!dragging && pressed < 0) { Again(target, 0); } }
+
+        int ButtonAt(int x, int y)
+        {
+            for (int slot = 0; slot < 3; slot++)
+            {
+                double l = at + slot * Pitch - (Pitch - D) / 2;
+                if (x >= l && x < l + Pitch && Math.Abs(y - shape.Height / 2f) <= D / 2 + S(5)) { return RedFirst ? slot : 2 - slot; }
+            }
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (shape == null) { return; }
+            if (pressed >= 0 && !dragging && Math.Abs(e.X - downX) > S(7)) { dragging = true; glide.Stop(); }
+            if (dragging)
+            {
+                at = Math.Max(S(4), Math.Min(frame.Width - Wide - S(4), e.X - grab));
+                Render();
+                return;
+            }
+            int now = ButtonAt(e.X, e.Y);
+            if (now != hot || !over) { hot = now; over = now >= 0; Render(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (!dragging && (over || hot >= 0)) { over = false; hot = -1; Render(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || shape == null) { return; }
+            pressed = hot = ButtonAt(e.X, e.Y);
+            downX = e.X;
+            grab = (int)(e.X - at);
+            Render();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (shape == null) { return; }
+            if (e.Button == MouseButtons.Right) { if (ButtonAt(e.X, e.Y) == 2) { Layouts(); } return; }
+            int was = pressed;
+            pressed = -1;
+            if (dragging)
+            {
+                dragging = false;
+                over = false;
+                Swipe(at + Wide / 2.0 < frame.Width / 2.0 ? "left" : "right");
+                return;
+            }
+            Render();
+            if (was >= 0 && ButtonAt(e.X, e.Y) == was) { Press(was); }
+        }
+
+        void Swipe(string to)
+        {
+            var a = new Dictionary<string, string>(apps, StringComparer.OrdinalIgnoreCase);
+            a[exe] = to;
+            apps = a;
+            Colors();
+            foreach (var b in bars.Values.Where(x => x.exe.Equals(exe, StringComparison.OrdinalIgnoreCase)).ToList()) { b.Settle(); }
+            Save(exe, to);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; }                // a click here does not take the keyboard from the app
+            if (m.Msg == 0x20E && shape != null)                                    // two fingers sideways
+            {
+                wheel += (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                if (Math.Abs(wheel) >= 120) { string to = wheel > 0 ? "right" : "left"; wheel = 0; if (to != Side) { Swipe(to); } }
+                m.Result = new IntPtr(1);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        void Press(int button)
+        {
+            int style = Native.GetWindowLong(target, -16);
+            if (button == 0) { Native.PostMessage(target, 0x112, new IntPtr(0xF060), IntPtr.Zero); }
+            else if (button == 1 && (style & 0x20000) != 0) { if (!Genie.Minimize(target)) { Native.PostMessage(target, 0x112, new IntPtr(0xF020), IntPtr.Zero); } }
+            else if (button == 2 && (style & 0x10000) != 0) { Native.PostMessage(target, 0x112, new IntPtr(Native.IsZoomed(target) ? 0xF120 : 0xF030), IntPtr.Zero); }
+        }
+
+        // right-click on green: Windows' own snap layouts for this window
+        void Layouts()
+        {
+            WinKey.Front(target);
+            Apps.Keys(0x5B, 0x5A);
+        }
+    }
+
+    class Cap : Form
+    {
+        public Cap()
+        {
+            Text = "JanOS Window Title";
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+        }
+        protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000; return cp; } }   // clicks go through it to the app's title bar
+        protected override bool ShowWithoutActivation { get { return true; } }
+    }
+}
+
+// Minimizing a window: JanOS shows it pouring into its icon in the Dock like a genie into its lamp, and out again when
+// the icon is clicked. First the side near the Dock stretches down to the icon and bends the window into a funnel, then
+// the rest slides through it. The picture is a photo of the window (Smoke, below); a window that is minimized by its app
+// or by the keyboard is gone before a photo can be taken, so Windows' compositor (DWM) draws its last picture in strips.
+// Each frame waits for the screen. Hold Shift for slow motion. It runs on a thread of its own, on a click-through window. Off when animations are off,
+// and when Windows animates minimizing itself (then both would show). minimize=scale: the window only shrinks.
 class Genie : Form
 {
     [StructLayout(LayoutKind.Sequential)]
-    struct THUMB
+    public struct THUMB
     {
         public int Flags;
         public Native.RECT Dest, Source;
@@ -5870,40 +12759,66 @@ class Genie : Form
     }
     [StructLayout(LayoutKind.Sequential)]
     struct ANIMATIONINFO { public int Size, MinAnimate; }
-    [DllImport("dwmapi.dll")] static extern int DwmRegisterThumbnail(IntPtr dest, IntPtr src, out IntPtr thumb);
-    [DllImport("dwmapi.dll")] static extern int DwmUnregisterThumbnail(IntPtr thumb);
-    [DllImport("dwmapi.dll")] static extern int DwmUpdateThumbnailProperties(IntPtr thumb, ref THUMB props);
+    [DllImport("dwmapi.dll")] public static extern int DwmRegisterThumbnail(IntPtr dest, IntPtr src, out IntPtr thumb);
+    [DllImport("dwmapi.dll")] public static extern int DwmUnregisterThumbnail(IntPtr thumb);
+    [DllImport("dwmapi.dll")] public static extern int DwmUpdateThumbnailProperties(IntPtr thumb, ref THUMB props);
     [DllImport("dwmapi.dll")] static extern int DwmQueryThumbnailSourceSize(IntPtr thumb, out Native.SIZE size);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Native.RECT value, int size);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
     [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref PLACEMENT p);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref ANIMATIONINFO info, uint ini);
-    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h, int key, byte alpha, int flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
 
-    const int Strips = 14, Duration = 480;
+    const int Duration = 620;
+    static Genie current;
     readonly Native.WinEventProc proc;
     readonly IntPtr hook;
+    readonly Control ui;
     readonly Func<string, Rectangle> target;
     readonly List<IntPtr> thumbs = new List<IntPtr>();
+    readonly Smoke smoke = new Smoke();
     Rectangle from, to;
     Size source;
-    int start;
-    bool running;
+    int sent;                // when JanOS minimized a window itself, and which: its event is not a second animation
+    IntPtr sentTo;
+    int busyUntil;
+    public static int StripCount;        // for tests: how many strips (0: 30, which old graphics chips draw at full speed)
 
-    public Genie(Func<string, Rectangle> target)
+    public static void Start(Control ui, Func<string, Rectangle> target)
     {
+        var t = new Thread(() =>
+        {
+            try { current = new Genie(ui, target); Application.Run(); }
+            catch (Exception ex) { Log.Write("minimize animation: " + ex.Message); }
+            var c = current;
+            current = null;
+            if (c != null) { Native.UnhookWinEvent(c.hook); c.smoke.Close(true); c.smoke.Dispose(); c.Dispose(); }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Name = "Minimize animation";
+        t.Start();
+    }
+
+    Genie(Control ui, Func<string, Rectangle> target)
+    {
+        this.ui = ui;
         this.target = target;
+        Text = "JanOS Minimize";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        TopMost = true;
-        BackColor = Color.FromArgb(1, 2, 3);
-        TransparencyKey = BackColor;
         Bounds = SystemInformation.VirtualScreen;
+        SetLayeredWindowAttributes(Handle, 0, 255, 2);
         proc = OnMinimize;
         hook = Native.SetWinEventHook(0x16, 0x16, IntPtr.Zero, proc, 0, 0, 0);    // EVENT_SYSTEM_MINIMIZESTART
-        FormClosed += (s, e) => Native.UnhookWinEvent(hook);
     }
 
-    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x20 | 0x80 | 0x08000000; return cp; } }   // click-through, tool window, no activation
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8 | 0x00200000; return cp; } }   // click-through, tool window, no activation, topmost, and no picture of its own: only the strips are drawn
+    protected override void OnPaintBackground(PaintEventArgs e) { }
     protected override bool ShowWithoutActivation { get { return true; } }
 
     static bool WindowsAnimates()
@@ -5912,84 +12827,511 @@ class Genie : Form
         return SystemParametersInfo(0x48, 8, ref a, 0) && a.MinAnimate != 0;
     }
 
+    static bool Plays { get { return current != null && !Motion.Reduced && !WindowsAnimates(); } }
+
+    // minimizes a window with its last picture already in place, so nothing blinks; false: the caller does it
+    public static bool Minimize(IntPtr hwnd)
+    {
+        var g = current;
+        if (g == null || !Plays || Native.IsIconic(hwnd)) { return false; }
+        try { g.BeginInvoke(new Action(() => g.Go(hwnd, true, null))); return true; } catch (Exception) { return false; }
+    }
+
+    // brings a minimized window back out of the Dock, then calls done; false: the caller does it
+    public static bool Restore(IntPtr hwnd, Action<IntPtr> done)
+    {
+        var g = current;
+        if (g == null || !Plays || !Native.IsIconic(hwnd)) { return false; }
+        try { g.BeginInvoke(new Action(() => g.Go(hwnd, false, done))); return true; } catch (Exception) { return false; }
+    }
+
     void OnMinimize(IntPtr h, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time)
     {
-        if (obj != 0 || child != 0 || hwnd == IntPtr.Zero || running || Motion.Reduced || WindowsAnimates()) { return; }
+        if (obj != 0 || child != 0 || hwnd == IntPtr.Zero || !Plays) { return; }
+        if (hwnd == sentTo && Environment.TickCount - sent < 4000) { sentTo = IntPtr.Zero; return; }
+        // several at once (Show Desktop), or one that waited for the animation before it: too late to show
+        if (Environment.TickCount - busyUntil < 60 || Environment.TickCount - (int)time > 250) { return; }
+        Go(hwnd, false, null, true);
+    }
+
+    // where the window is, or was when it was minimized
+    static Rectangle PlaceOf(IntPtr hwnd)
+    {
+        if (!Native.IsIconic(hwnd))
+        {
+            Native.RECT r;
+            if (DwmGetWindowAttribute(hwnd, 9, out r, 16) == 0) { return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom); }
+        }
+        var p = new PLACEMENT { Length = Marshal.SizeOf(typeof(PLACEMENT)) };
+        if (!GetWindowPlacement(hwnd, ref p)) { return Rectangle.Empty; }
+        var normal = Rectangle.FromLTRB(p.Normal.Left, p.Normal.Top, p.Normal.Right, p.Normal.Bottom);
+        var screen = Screen.FromRectangle(normal);
+        // the screen's work area when it was maximized, else its own place (given in work-area coordinates)
+        if ((p.Flags & 2) != 0) { return screen.WorkingArea; }
+        normal.Offset(screen.WorkingArea.X - screen.Bounds.X, screen.WorkingArea.Y - screen.Bounds.Y);
+        // a window has see-through edges for resizing at its left, right and bottom
+        int k = SystemInformation.FrameBorderSize.Width + SystemInformation.Border3DSize.Width + 1;
+        return Rectangle.FromLTRB(normal.Left + k, normal.Top, normal.Right - k, normal.Bottom - k);
+    }
+
+    void Go(IntPtr hwnd, bool minimize, Action<IntPtr> done, bool gone = false)
+    {
+        bool back = !minimize && !gone, played = false;
         try
         {
             uint pid;
             Native.GetWindowThreadProcessId(hwnd, out pid);
-            if (pid == (uint)Process.GetCurrentProcess().Id) { return; }
-            if ((GetWindowLong(hwnd, -20) & 0x80) != 0) { return; }          // tool windows have no Dock icon
-            var p = new PLACEMENT { Length = Marshal.SizeOf(typeof(PLACEMENT)) };
-            if (!GetWindowPlacement(hwnd, ref p)) { return; }
-            var normal = Rectangle.FromLTRB(p.Normal.Left, p.Normal.Top, p.Normal.Right, p.Normal.Bottom);
-            var screen = Screen.FromRectangle(normal);
-            // where it was: the screen's work area when it was maximized, else its own place (given in work-area coordinates)
-            Rectangle was = (p.Flags & 2) != 0 ? screen.WorkingArea
-                : new Rectangle(normal.X + screen.WorkingArea.X - screen.Bounds.X, normal.Y + screen.WorkingArea.Y - screen.Bounds.Y, normal.Width, normal.Height);
-            var into = target(Apps.ExeOfPid(pid));
-            if (into.IsEmpty || was.Width < 40 || was.Height < 40) { return; }
-            Play(hwnd, was, into);
+            string key = null;
+            Rectangle into = Rectangle.Empty;
+            bool tool = (Native.GetWindowLong(hwnd, -20) & 0x80) != 0;             // tool windows have no Dock icon
+            if (!tool) { ui.Invoke(new Action(() => { key = Apps.KeyOf(hwnd); if (key != null || pid != Apps.Self) { into = target(key); } })); }
+            var was = PlaceOf(hwnd);
+            if (!into.IsEmpty && was.Width >= 40 && was.Height >= 40) { Play(hwnd, was, into, back, minimize); played = true; }
         }
-        catch (Exception ex) { Log.Write("minimize animation: " + ex.Message); Stop(); }
+        catch (Exception ex) { Log.Write("minimize animation: " + ex.Message); }
+        if (!played && minimize) { sentTo = hwnd; sent = Environment.TickCount; ShowWindowAsync(hwnd, 6); }
+        if (back)
+        {
+            ShowWindowAsync(hwnd, 9);
+            // the animation's last picture stays until the window itself is there
+            for (int i = 0; i < 30 && Native.IsIconic(hwnd); i++) { Thread.Sleep(8); }
+            if (played) { for (int i = 0; i < 8; i++) { DwmFlush(); } }
+            if (done != null) { try { ui.BeginInvoke(done, hwnd); } catch (Exception) { } }
+        }
+        Clear();
+        busyUntil = Environment.TickCount;
+        WindowButtons.LookAtAll();
     }
 
-    void Play(IntPtr hwnd, Rectangle was, Rectangle into)
+    void Play(IntPtr hwnd, Rectangle was, Rectangle into, bool back, bool minimize)
     {
-        Bounds = SystemInformation.VirtualScreen;
+        Bounds = Rectangle.Inflate(Rectangle.Union(was, into), 4, 4);
+        from = new Rectangle(was.X - Left, was.Y - Top, was.Width, was.Height);
+        to = new Rectangle(into.X - Left, into.Y - Top, into.Width, into.Height);
+        // which side the Dock is on: the screen's edge nearest to the icon
+        var screen = Screen.FromRectangle(into).Bounds;
+        int low = screen.Bottom - into.Bottom, l = into.Left - screen.Left, r = screen.Right - into.Right;
+        int edge = low <= l && low <= r ? 0 : (l < r ? 1 : 2);
+        bool scaleOnly = Prefs.Get("minimize", "genie") == "scale";
+        if (!scaleOnly && StripCount == 0)
+        {
+            var photo = back ? Smoke.Kept(hwnd, !Maximized(hwnd)) : (minimize && Clear(hwnd, was) ? Smoke.Take(was, !Native.IsZoomed(hwnd)) : null);
+            if (photo != null)
+            {
+                if (back && Math.Abs(photo.W[0] - from.Width) < 30 && Math.Abs(photo.H[0] - from.Height) < 30) { from = new Rectangle(from.X + (from.Width - photo.W[0]) / 2, from.Y, photo.W[0], photo.H[0]); }
+                smoke.Open(Bounds);
+                Run(back, minimize ? hwnd : IntPtr.Zero, t => Bend(photo, t, edge), "photo", photo.W[0], photo.H[0]);
+                if (minimize) { Smoke.Keep(hwnd, photo); }
+                return;
+            }
+        }
+        // shown and painted before it gets the pictures: the frames below leave this thread no time to answer Windows
         if (!Visible) { Show(); }
-        for (int i = 0; i < Strips; i++)
+        SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10);      // above every window, or the open ones hide it
+        int strips = scaleOnly ? 1 : StripCount > 0 ? StripCount : 30;
+        for (int i = 0; i < strips; i++)
         {
             IntPtr t;
-            if (DwmRegisterThumbnail(Handle, hwnd, out t) != 0) { Stop(); return; }
+            if (DwmRegisterThumbnail(Handle, hwnd, out t) != 0) { if (i == 0) { throw new InvalidOperationException("no picture of the window"); } break; }
             thumbs.Add(t);
         }
         Native.SIZE size;
-        if (DwmQueryThumbnailSourceSize(thumbs[0], out size) != 0 || size.cx <= 0 || size.cy <= 0) { Stop(); return; }
+        if (DwmQueryThumbnailSourceSize(thumbs[0], out size) != 0 || size.cx <= 0 || size.cy <= 0) { throw new InvalidOperationException("the window's picture is empty"); }
         source = new Size(size.cx, size.cy);
-        from = new Rectangle(was.X - Left, was.Y - Top, was.Width, was.Height);
-        to = new Rectangle(into.X - Left, into.Y - Top, into.Width, into.Height);
-        start = Environment.TickCount;
-        running = true;
-        Frame();
-        Motion.Run(Frame);
+        // a minimized window's own place is known only with its see-through edges: its picture has the exact size
+        if (back && Math.Abs(source.Width - from.Width) < 30 && Math.Abs(source.Height - from.Height) < 30) { from = new Rectangle(from.X + (from.Width - source.Width) / 2, from.Y, source.Width, source.Height); }
+        Run(back, minimize ? hwnd : IntPtr.Zero, t => Frame(t, edge, scaleOnly), thumbs.Count + " strips", source.Width, source.Height);
     }
 
-    // each strip runs its own way: the bottom ones reach the icon first, which bends the window like a genie's smoke
-    bool Frame()
+    // is the whole window to be seen (its own part of the screen is its photo)?
+    static bool Clear(IntPtr hwnd, Rectangle r)
     {
-        if (!running) { return false; }
-        double t = Math.Min(1, (Environment.TickCount - start) / (double)Duration);
-        byte alpha = (byte)(255 * (t < 0.75 ? 1 : 1 - (t - 0.75) / 0.25));
-        for (int i = 0; i < thumbs.Count; i++)
+        if (Native.GetForegroundWindow() == hwnd) { return true; }
+        foreach (var p in new[] { new Point(r.X + 12, r.Y + r.Height / 2), new Point(r.Right - 12, r.Y + r.Height / 2), new Point(r.X + r.Width / 2, r.Bottom - 12), new Point(r.X + r.Width / 2, r.Y + r.Height / 2), new Point(r.X + 12, r.Bottom - 12), new Point(r.Right - 12, r.Bottom - 12) })
         {
-            double u0 = i / (double)Strips, u1 = (i + 1) / (double)Strips, um = (u0 + u1) / 2;
-            double p = Motion.EaseOut(Motion.Clamp(t * 1.55 - (1 - um) * 0.55));
-            double w = Motion.Lerp(from.Width, to.Width, p);
-            double cx = Motion.Lerp(from.X + from.Width / 2f, to.X + to.Width / 2f, p);
-            double top = Motion.Lerp((float)(from.Y + from.Height * u0), (float)(to.Y + to.Height * u0), p);
-            double bottom = Motion.Lerp((float)(from.Y + from.Height * u1), (float)(to.Y + to.Height * u1), p);
-            var props = new THUMB
-            {
-                Flags = 1 | 2 | 4 | 8,
-                Dest = new Native.RECT { Left = (int)(cx - w / 2), Top = (int)Math.Round(top), Right = (int)(cx + w / 2), Bottom = Math.Max((int)Math.Round(top) + 1, (int)Math.Round(bottom) + 1) },
-                Source = new Native.RECT { Left = 0, Top = (int)(source.Height * u0), Right = source.Width, Bottom = (int)Math.Ceiling(source.Height * u1) },
-                Opacity = alpha,
-                Visible = 1
-            };
-            DwmUpdateThumbnailProperties(thumbs[i], ref props);
+            if (GetAncestor(WindowFromPoint(new Native.POINT { X = p.X, Y = p.Y }), 2) != hwnd) { return false; }
         }
-        if (t >= 1) { Stop(); return false; }
         return true;
     }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Native.POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint kind);
 
-    void Stop()
+    static bool Maximized(IntPtr hwnd)
+    {
+        var p = new PLACEMENT { Length = Marshal.SizeOf(typeof(PLACEMENT)) };
+        return GetWindowPlacement(hwnd, ref p) && (p.Flags & 2) != 0;
+    }
+
+    // draws the way from one end to the other; leaving: the window to minimize once its picture is in its place
+    void Run(bool back, IntPtr leaving, Action<double> draw, string how, int width, int height)
+    {
+        draw(back ? 1 : 0);
+        DwmFlush();
+        if (leaving != IntPtr.Zero)
+        {
+            DwmFlush();
+            sentTo = leaving;
+            sent = Environment.TickCount;
+            ShowWindowAsync(leaving, 6);
+        }
+        double length = Duration * ((GetAsyncKeyState(0x10) & 0x8000) != 0 ? 6 : 1);
+        var clock = Stopwatch.StartNew();
+        int frames = 0;
+        double worst = 0, last = 0;
+        while (true)
+        {
+            double now = clock.Elapsed.TotalMilliseconds, t = Math.Min(1, now / length);
+            if (frames > 0) { worst = Math.Max(worst, now - last); }
+            last = now;
+            draw(back ? 1 - t : t);
+            frames++;
+            if (t >= 1) { break; }
+            if (DwmFlush() != 0) { Thread.Sleep(15); }
+        }
+        if (Program.GenieTest) { Log.Write(string.Format(CultureInfo.InvariantCulture, "genie: {0}, {1} frames in {2:0} ms, slowest {3:0.0} ms, picture {4}x{5} for {6}x{7}, icon at {8},{9}", how, frames, last, worst, width, height, from.Width, from.Height, Left + to.X + to.Width / 2, Top + to.Y + to.Height / 2)); }
+    }
+
+    static double Smooth(double t) { t = Motion.Clamp(t); return t * t * (3 - 2 * t); }
+
+    // the funnel at one moment. Along: the way to the Dock (down, left or right); across: the window's width seen from there
+    struct Way
+    {
+        public double Tail, Head, Far, Mouth, Bend, A0, A1, B0, B1;
+        public void Sides(double m, out double a, out double b)
+        {
+            double s = Smooth((m - Far) / (Mouth - Far)) * Bend;
+            a = A0 + (B0 - A0) * s;
+            b = A1 + (B1 - A1) * s;
+        }
+    }
+
+    Way WayAt(double t, int edge)
+    {
+        double near, end0, end1;
+        var y = new Way();
+        if (edge == 0) { y.Far = from.Top; near = from.Bottom; end0 = to.Top; end1 = to.Bottom; y.A0 = from.Left; y.A1 = from.Right; y.B0 = to.Left; y.B1 = to.Right; }
+        else if (edge == 2) { y.Far = from.Left; near = from.Right; end0 = to.Left; end1 = to.Right; y.A0 = from.Top; y.A1 = from.Bottom; y.B0 = to.Top; y.B1 = to.Bottom; }
+        else { y.Far = -from.Right; near = -from.Left; end0 = -to.Right; end1 = -to.Left; y.A0 = from.Top; y.A1 = from.Bottom; y.B0 = to.Top; y.B1 = to.Bottom; }
+        y.Bend = Smooth(t / 0.42);                                         // first: the near side reaches the icon, the sides curve
+        double slide = Motion.Clamp((t - 0.24) / 0.76);
+        slide = slide * slide * (3 - 2 * slide) * 0.55 + slide * slide * slide * 0.45;      // then the rest falls in, faster and faster
+        y.Head = near + (end1 - near) * y.Bend;
+        y.Tail = y.Far + (end0 - y.Far) * slide;
+        y.Mouth = Math.Max(y.Far + 1, end0 + (end1 - end0) * 0.15);
+        return y;
+    }
+
+    void Bend(Smoke.Photo photo, double t, int edge)
+    {
+        Way way = WayAt(t, edge);
+        double shift = edge == 1 ? -Width : 0;             // a Dock at the left: the way runs from right to left
+        smoke.Draw(photo, edge == 0, edge == 1, delegate(double m, out double a, out double b, out double part)
+        {
+            m += shift;
+            way.Sides(m, out a, out b);
+            part = way.Head - way.Tail < 0.01 ? -1 : (m - way.Tail) / (way.Head - way.Tail);
+        }, (byte)(t < 0.92 ? 255 : 255 * (1 - (t - 0.92) / 0.08)));
+    }
+
+    // t: 0 the window in its place, 1 in the icon
+    void Frame(double t, int edge, bool scaleOnly)
+    {
+        double alpha = t < 0.9 ? 1 : 1 - (t - 0.9) / 0.1;
+        if (scaleOnly)
+        {
+            double p = Smooth(t);
+            Strip(0, 0, 1, Rectangle.FromLTRB((int)Motion.Lerp(from.Left, to.Left, p), (int)Motion.Lerp(from.Top, to.Top, p), (int)Motion.Lerp(from.Right, to.Right, p), (int)Motion.Lerp(from.Bottom, to.Bottom, p)), true, 1 - p * p);
+            return;
+        }
+        Way way = WayAt(t, edge);
+        int n = thumbs.Count;
+        for (int i = 0; i < n; i++)
+        {
+            double u0 = i / (double)n, u1 = (i + 1) / (double)n;
+            double m0 = way.Tail + (way.Head - way.Tail) * u0, m1 = way.Tail + (way.Head - way.Tail) * u1, c0, c1;
+            way.Sides((m0 + m1) / 2, out c0, out c1);
+            Rectangle d;
+            if (edge == 0) { d = Rectangle.FromLTRB((int)Math.Round(c0), (int)Math.Round(m0), (int)Math.Round(c1), (int)Math.Round(m1) + (i < n - 1 ? 1 : 0)); }
+            else if (edge == 2) { d = Rectangle.FromLTRB((int)Math.Round(m0), (int)Math.Round(c0), (int)Math.Round(m1) + (i < n - 1 ? 1 : 0), (int)Math.Round(c1)); }
+            else { d = Rectangle.FromLTRB((int)Math.Round(-m1) - (i < n - 1 ? 1 : 0), (int)Math.Round(c0), (int)Math.Round(-m0), (int)Math.Round(c1)); }
+            if (edge == 1) { Strip(i, 1 - u1, 1 - u0, d, false, alpha); } else { Strip(i, u0, u1, d, edge == 0, alpha); }
+        }
+    }
+
+    void Strip(int i, double u0, double u1, Rectangle dest, bool rows, double alpha)
+    {
+        // Windows keeps a picture's proportions, so a strip that only gets narrower would leave a gap: each strip shows
+        // as many of the window's rows (or columns) around its own as fill it at its scale
+        Native.RECT src;
+        double mid = (u0 + u1) / 2;
+        if (rows)
+        {
+            double need = Math.Min(source.Height, Math.Max(1, dest.Height) * (double)source.Width / Math.Max(1, dest.Width));
+            double at = Math.Max(0, Math.Min(source.Height - need, source.Height * mid - need / 2));
+            src = new Native.RECT { Left = 0, Top = (int)Math.Floor(at), Right = source.Width, Bottom = Math.Min(source.Height, (int)Math.Ceiling(at + need) + 1) };
+        }
+        else
+        {
+            double need = Math.Min(source.Width, Math.Max(1, dest.Width) * (double)source.Height / Math.Max(1, dest.Height));
+            double at = Math.Max(0, Math.Min(source.Width - need, source.Width * mid - need / 2));
+            src = new Native.RECT { Left = (int)Math.Floor(at), Top = 0, Right = Math.Min(source.Width, (int)Math.Ceiling(at + need) + 1), Bottom = source.Height };
+        }
+        var props = new THUMB
+        {
+            Flags = 1 | 2 | 4 | 8,
+            Dest = new Native.RECT { Left = dest.Left, Top = dest.Top, Right = Math.Max(dest.Left + 1, dest.Right), Bottom = Math.Max(dest.Top + 1, dest.Bottom) },
+            Source = src,
+            Opacity = (byte)(255 * Motion.Clamp(alpha)),
+            Visible = 1
+        };
+        DwmUpdateThumbnailProperties(thumbs[i], ref props);
+    }
+
+    void Clear()
     {
         foreach (var t in thumbs) { DwmUnregisterThumbnail(t); }
         thumbs.Clear();
-        running = false;
+        smoke.Close(true);
         if (Visible) { Hide(); }
+    }
+}
+
+// The minimize animation's picture: one photo of the window, bent row by row into the curve, with soft edges. Smaller
+// copies of the photo are used as it gets narrower, so nothing shimmers. The last photos are kept packed (JPEG, at
+// most 8), so a window comes back out of the Dock the same way; one without a photo uses Windows' live strips.
+class Smoke : Form
+{
+    [StructLayout(LayoutKind.Sequential)] struct INFO { public Native.BITMAPINFOHEADER Head; public int Colors; }
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref INFO info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+
+    public class Photo { public int[][] Levels = new int[4][]; public int[] W = new int[4], H = new int[4]; }
+    static readonly Dictionary<IntPtr, byte[]> packed = new Dictionary<IntPtr, byte[]>();
+    static readonly List<IntPtr> order = new List<IntPtr>();
+
+    IntPtr dc, dib, old, bits;
+    int w, h;
+    double[] c0, inverse;
+    int[] line;
+
+    public Smoke()
+    {
+        Text = "JanOS Minimize";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+    }
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8; return cp; } }
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    // ---- photos
+    // of the screen where the window is; round: its corners are see-through
+    public static Photo Take(Rectangle r, bool round)
+    {
+        using (var b = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppRgb))
+        {
+            using (var g = Graphics.FromImage(b)) { g.CopyFromScreen(r.Location, Point.Empty, r.Size); }
+            return FromBitmap(b, round);
+        }
+    }
+
+    static Photo FromBitmap(Bitmap b, bool round)
+    {
+        var p = new Photo();
+        int bw = b.Width, bh = b.Height;
+        var d = b.LockBits(new Rectangle(0, 0, bw, bh), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+        var a = new int[bw * bh];
+        for (int y = 0; y < bh; y++) { Marshal.Copy(new IntPtr(d.Scan0.ToInt64() + (long)y * d.Stride), a, y * bw, bw); }
+        b.UnlockBits(d);
+        System.Threading.Tasks.Parallel.For(0, bh, y => { int i = y * bw, e = i + bw; for (; i < e; i++) { a[i] |= unchecked((int)0xFF000000); } });
+        if (round)
+        {
+            int k = Math.Min(10, Math.Min(bw, bh) / 2);
+            for (int y = 0; y < k; y++)
+            {
+                for (int x = 0; x < k; x++)
+                {
+                    double away = Math.Sqrt((k - x - 0.5) * (k - x - 0.5) + (k - y - 0.5) * (k - y - 0.5)) - k;
+                    double f = Motion.Clamp(0.5 - away);
+                    if (f >= 1) { continue; }
+                    foreach (int i in new[] { y * bw + x, y * bw + bw - 1 - x, (bh - 1 - y) * bw + x, (bh - 1 - y) * bw + bw - 1 - x }) { a[i] = Times(a[i], (int)(f * 256)); }
+                }
+            }
+        }
+        p.Levels[0] = a; p.W[0] = bw; p.H[0] = bh;
+        for (int l = 1; l < 4; l++)
+        {
+            int pw = p.W[l - 1], cw = Math.Max(1, pw / 2), ch = Math.Max(1, p.H[l - 1] / 2), ph = p.H[l - 1];
+            int[] from = p.Levels[l - 1], to = new int[cw * ch];
+            System.Threading.Tasks.Parallel.For(0, ch, y =>
+            {
+                int r0 = Math.Min(ph - 1, y * 2) * pw, r1 = Math.Min(ph - 1, y * 2 + 1) * pw;
+                for (int x = 0; x < cw; x++)
+                {
+                    int x0 = Math.Min(pw - 1, x * 2), x1 = Math.Min(pw - 1, x * 2 + 1);
+                    // the mean of four colors: a quarter of each, two bits lost
+                    uint m = (((uint)from[r0 + x0] >> 2) & 0x3F3F3F3F) + (((uint)from[r0 + x1] >> 2) & 0x3F3F3F3F) + (((uint)from[r1 + x0] >> 2) & 0x3F3F3F3F) + (((uint)from[r1 + x1] >> 2) & 0x3F3F3F3F);
+                    to[y * cw + x] = unchecked((int)(m + 0x03030303));
+                }
+            });
+            p.Levels[l] = to; p.W[l] = cw; p.H[l] = ch;
+        }
+        return p;
+    }
+
+    // a color with its alpha times f / 256
+    static int Times(int c, int f)
+    {
+        uint u = unchecked((uint)c);
+        uint rb = (((u & 0x00FF00FF) * (uint)f) >> 8) & 0x00FF00FF, ag = (((u >> 8) & 0x00FF00FF) * (uint)f) & 0xFF00FF00;
+        return unchecked((int)(rb | ag));
+    }
+
+    public static void Keep(IntPtr window, Photo p)
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                byte[] data;
+                using (var b = new Bitmap(p.W[0], p.H[0], PixelFormat.Format32bppRgb))
+                {
+                    var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+                    for (int y = 0; y < b.Height; y++) { Marshal.Copy(p.Levels[0], y * b.Width, new IntPtr(d.Scan0.ToInt64() + (long)y * d.Stride), b.Width); }
+                    b.UnlockBits(d);
+                    using (var m = new MemoryStream())
+                    using (var q = new EncoderParameters(1))
+                    {
+                        q.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                        b.Save(m, ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid), q);
+                        data = m.ToArray();
+                    }
+                }
+                lock (packed)
+                {
+                    order.Remove(window);
+                    order.Add(window);
+                    packed[window] = data;
+                    while (order.Count > 8) { packed.Remove(order[0]); order.RemoveAt(0); }
+                }
+            }
+            catch (Exception ex) { Log.Write("minimize photo: " + ex.Message); }
+        });
+    }
+
+    public static Photo Kept(IntPtr window, bool round)
+    {
+        byte[] data;
+        lock (packed) { if (!packed.TryGetValue(window, out data)) { return null; } packed.Remove(window); order.Remove(window); }
+        using (var m = new MemoryStream(data)) using (var b = new Bitmap(m)) { return FromBitmap(b, round); }
+    }
+
+    // ---- drawing
+    public void Open(Rectangle place)
+    {
+        Close(false);
+        w = place.Width;
+        h = place.Height;
+        var i = new INFO();
+        i.Head.biSize = 40; i.Head.biWidth = w; i.Head.biHeight = -h; i.Head.biPlanes = 1; i.Head.biBitCount = 32;
+        IntPtr screen = Native.GetDC(IntPtr.Zero);
+        dc = Native.CreateCompatibleDC(screen);
+        dib = CreateDIBSection(dc, ref i, 0, out bits, IntPtr.Zero, 0);
+        Native.ReleaseDC(IntPtr.Zero, screen);
+        if (dib == IntPtr.Zero) { throw new OutOfMemoryException("no room for the animation"); }
+        old = Native.SelectObject(dc, dib);
+        Location = place.Location;
+        c0 = new double[Math.Max(w, h)]; inverse = new double[Math.Max(w, h)]; line = new int[Math.Max(w, h)];
+    }
+
+    // rows: the Dock is at the bottom (a row of the picture stays a row), else columns; curve(m) gives, for a place on the
+    // way to the Dock, both sides and which part of the window is there (0-1, below 0: nothing)
+    public delegate void Curve(double m, out double a, out double b, out double part);
+
+    public void Draw(Photo p, bool rows, bool mirrored, Curve curve, byte alpha)
+    {
+        if (rows)
+        {
+            System.Threading.Tasks.Parallel.For(0, h, () => new int[w], (y, state, row) =>
+            {
+                double a, b, u;
+                curve(y + 0.5, out a, out b, out u);
+                Array.Clear(row, 0, w);
+                if (u >= 0 && u < 1 && b - a > 0.5)
+                {
+                    int l = 0;
+                    while (l < 3 && (b - a) * 1.4 < p.W[l]) { l++; }
+                    int pw = p.W[l], from = Math.Min(p.H[l] - 1, (int)(u * p.H[l])) * pw;
+                    int[] src = p.Levels[l];
+                    int x0 = Math.Max(0, (int)Math.Floor(a)), x1 = Math.Min(w, (int)Math.Ceiling(b));
+                    double k = pw / (b - a);
+                    long step = (long)(k * 65536), at = (long)((x0 + 0.5 - a) * k * 65536);
+                    for (int x = x0; x < x1; x++, at += step)
+                    {
+                        int sx = (int)(at >> 16);
+                        row[x] = src[from + (sx < 0 ? 0 : (sx >= pw ? pw - 1 : sx))];
+                    }
+                    if (x0 < x1)
+                    {
+                        if (a > x0) { row[x0] = Times(row[x0], (int)((x0 + 1 - a) * 256)); }
+                        if (b < x1) { row[x1 - 1] = Times(row[x1 - 1], (int)((b - x1 + 1) * 256)); }
+                    }
+                }
+                Marshal.Copy(row, 0, new IntPtr(bits.ToInt64() + (long)y * w * 4), w);
+                return row;
+            }, row => { });
+        }
+        else
+        {
+            // columns: what each one shows is worked out once, then every row goes through them
+            int l = 1;
+            for (int x = 0; x < w; x++)
+            {
+                double a, b, u;
+                curve(mirrored ? w - x - 0.5 : x + 0.5, out a, out b, out u);
+                bool some = u >= 0 && u < 1 && b - a > 0.5;
+                c0[x] = a;
+                inverse[x] = some ? 1 / (b - a) : 0;
+                line[x] = some ? (int)((mirrored ? 1 - u : u) * 65536) : -1;
+            }
+            int[] src0 = p.Levels[0], src1 = p.Levels[l];
+            System.Threading.Tasks.Parallel.For(0, h, () => new int[w], (y, state, row) =>
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    double v = line[x] < 0 ? -1 : (y + 0.5 - c0[x]) * inverse[x];
+                    if (v < 0 || v >= 1) { row[x] = 0; continue; }
+                    bool big = inverse[x] * p.H[0] < 1.5;
+                    int pw = big ? p.W[0] : p.W[l], ph = big ? p.H[0] : p.H[l];
+                    row[x] = (big ? src0 : src1)[(int)(v * ph) * pw + Math.Min(pw - 1, (int)(((long)line[x] * pw) >> 16))];
+                }
+                Marshal.Copy(row, 0, new IntPtr(bits.ToInt64() + (long)y * w * 4), w);
+                return row;
+            }, row => { });
+        }
+        IntPtr screen = Native.GetDC(IntPtr.Zero);
+        var size = new Native.SIZE { cx = w, cy = h };
+        var src2 = new Native.POINT();
+        var dst = new Native.POINT { X = Location.X, Y = Location.Y };
+        var blend = new Native.BLENDFUNCTION { Alpha = alpha, Format = 1 };
+        Native.UpdateLayeredWindow(Handle, screen, ref dst, ref size, dc, ref src2, 0, ref blend, 2);
+        Native.ReleaseDC(IntPtr.Zero, screen);
+        if (!Visible)
+        {
+            var place = Location;
+            Show();
+            SetWindowPos(Handle, new IntPtr(-1), place.X, place.Y, w, h, 0x10);        // above every window
+            Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref dst, ref size, dc, ref src2, 0, ref blend, 2);
+        }
+    }
+
+    public void Close(bool hide)
+    {
+        if (hide && Visible) { Hide(); }
+        if (dc != IntPtr.Zero) { Native.SelectObject(dc, old); Native.DeleteDC(dc); dc = IntPtr.Zero; }
+        if (dib != IntPtr.Zero) { Native.DeleteObject(dib); dib = IntPtr.Zero; }
+        c0 = inverse = null;
+        line = null;
     }
 }
 
@@ -6081,13 +13423,16 @@ class SettingsWindow : Form
         new Item { Title = "Users & Accounts", Glyph = "\uE77B", Tile = Gray, Target = "page:users", Group = 3 },
         new Item { Title = "Keyboard", Glyph = "\uE765", Tile = Gray, Target = "page:keyboard", Group = 4 },
         new Item { Title = "Mouse", Glyph = "\uE962", Tile = Gray, Target = "page:mouse", Group = 4 },
+        new Item { Title = "Trackpad", Glyph = "\uEFA5", Tile = Gray, Target = "page:trackpad", Group = 4 },
+        new Item { Title = "Right-Click Menus", Glyph = "\uE8FD", Tile = Black, Target = "page:menus", Group = 4 },
         new Item { Title = "Software Update", Glyph = "\uE895", Tile = Gray, Target = "page:update", Group = 5 },
     };
 
     // pages under General, with their titles
     static readonly string[][] SubPages = {
         new[] { "about", "About" }, new[] { "storage", "Storage" }, new[] { "datetime", "Date & Time" },
-        new[] { "language", "Language & Region" }, new[] { "loginitems", "Login Items" } };
+        new[] { "language", "Language & Region" }, new[] { "loginitems", "Login Items" }, new[] { "winupdate", "Windows Update" },
+        new[] { "apps", "Apps" }, new[] { "elsewhere", "Windows Settings" } };
 
     static readonly string[][] AskPlaces = {
         new[] { "Bing", SearchBox.AskDefault }, new[] { "Google", "https://www.google.com/search?q={q}" },
@@ -6114,6 +13459,7 @@ class SettingsWindow : Form
     bool dragGlass;
     int glass;
     string busy = "";            // a janos command that is running
+    Dictionary<string, int> numbers;   // the red number on each page
     string updateText, updateSub, updateNewer;
     bool checking;
 
@@ -6143,15 +13489,22 @@ class SettingsWindow : Form
         head = new Font("Segoe UI Semibold", S(27), GraphicsUnit.Pixel);
         small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
         big = new Font("Segoe UI", S(15), GraphicsUnit.Pixel);
-        var area = Screen.PrimaryScreen.WorkingArea;
+        var area = Displays.Free(Displays.Here);
         Size = new Size(Math.Min(S(980), area.Width - S(40)), Math.Min(S(700), area.Height - S(40)));
         Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
         if (Program.Hidden) { Location = new Point(-32000, -32000); ShowInTaskbar = false; }
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
         find.Changed += () => { sideScroll = 0; sideGoal = 0; Invalidate(); };
+        // back from Windows' sign-in options: a finger may have been added there
+        Activated += (s, e) => { object v; lock (cache) { cache.TryGetValue("lockreaders", out v); } var had = v as bool[]; if (had != null && !had[1]) { LockWindow.Forget(); Forget("lockreaders"); } };
         glass = Prefs.GetInt("glass", 45, 0, 100);
         Prefs.Changed += OnPrefs;
-        FormClosed += (s, e) => { Prefs.Changed -= OnPrefs; refresh.Stop(); };
+        numbers = Badges.All();
+        Action count = () => Ui(CountNew);
+        NoticeBoard.Changed += count;
+        Badges.Changed += count;
+        Activated += (s, e) => CountNew();
+        FormClosed += (s, e) => { Prefs.Changed -= OnPrefs; NoticeBoard.Changed -= count; Badges.Changed -= count; refresh.Stop(); WinSettings.CloseHeld(); };
         // what changes by itself (networks, devices, battery, volume) is read again every 5 s while the window shows
         refresh.Tick += (s, e) =>
         {
@@ -6167,6 +13520,15 @@ class SettingsWindow : Form
         };
         VisibleChanged += (s, e) => { if (Visible) { refresh.Start(); } else { refresh.Stop(); } };
     }
+
+    // the red numbers. The page in front has none of its own: its notices are being looked at
+    void CountNew()
+    {
+        if (ActiveForm == this) { NoticeBoard.MarkSeen(page); }
+        numbers = Badges.All();
+        Invalidate();
+    }
+    int New(string page) { int n; numbers.TryGetValue(page, out n); return n; }
 
     void OnPrefs() { if (!dragGlass) { glass = Prefs.GetInt("glass", 45, 0, 100); } Invalidate(); }
 
@@ -6368,7 +13730,7 @@ class SettingsWindow : Form
         }
         // close, minimize, zoom
         Color[] dots = { Color.FromArgb(255, 95, 87), Color.FromArgb(254, 188, 46), Color.FromArgb(40, 200, 64) };
-        Action[] acts = { Close, () => WindowState = FormWindowState.Minimized, () => WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized };
+        Action[] acts = { Close, () => Apps.Minimize(Handle), () => WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized };
         string[] marks = { "\u00D7", "\u2212", "+" };
         var lights = new Rectangle(S(28), S(26), S(66), S(16));
         bool near = Rectangle.Inflate(lights, S(6), S(6)).Contains(mouse);
@@ -6434,7 +13796,8 @@ class SettingsWindow : Form
             bool sel = !float.IsNaN(hy) && Math.Abs(row.Y - hy) < row.Height / 2f;
             if (!sel && Over(row)) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0))) { g.FillPath(b, path); } }
             Glyphs.Tile(g, new Rectangle(row.X + S(8), row.Y + S(5), S(26), S(26)), it.Tile, it.Glyph);
-            DrawText(g, it.Title, side, sel ? Color.White : Ink, new Rectangle(row.X + S(44), row.Y, row.Width - S(50), row.Height));
+            int used = (int)Badges.Draw(g, it.Target.StartsWith("page:") ? New(it.Target.Substring(5)) : 0, S(20), w => new PointF(row.Right - S(10) - w, row.Y + S(8)));
+            DrawText(g, it.Title, side, sel ? Color.White : Ink, new Rectangle(row.X + S(44), row.Y, row.Width - S(50) - (used > 0 ? used + S(10) : 0), row.Height));
             var target = it;
             if (row.Bottom > clip.Top && row.Top < clip.Bottom) { Hot(Rectangle.Intersect(row, clip), () => Open(target)); }
         }
@@ -6536,11 +13899,16 @@ class SettingsWindow : Form
             case "users": y = UsersPage(g, area, y); break;
             case "keyboard": y = KeyboardPage(g, area, y); break;
             case "mouse": y = MousePage(g, area, y); break;
+            case "trackpad": y = TrackpadPage(g, area, y); break;
+            case "menus": y = MenusPage(g, area, y); break;
             case "about": y = AboutPage(g, area, y); break;
             case "storage": y = StoragePage(g, area, y); break;
             case "datetime": y = DateTimePage(g, area, y); break;
             case "language": y = LanguagePage(g, area, y); break;
             case "loginitems": y = LoginItemsPage(g, area, y); break;
+            case "winupdate": y = WindowsUpdatePage(g, area, y); break;
+            case "apps": y = AppsPage(g, area, y); break;
+            case "elsewhere": y = ElsewherePage(g, area, y); break;
             default: y = GeneralPage(g, area, y); break;
         }
         pageHeight = y + pageScroll - area.Y + S(16);
@@ -6553,16 +13921,132 @@ class SettingsWindow : Form
         y = Header(g, a, y, Gray, "\uE713", "General", "Manage this PC's setup: JanOS updates, storage, language, date and time, and more.");
         y = Group(g, a, y, new[] {
             Link(Gray, "\uE946", "About", null, () => Go("about")),
-            Link(Gray, "\uE895", "Software Update", null, () => Go("update")),
-            Link(Gray, "\uEDA2", "Storage", null, () => Go("storage")) });
+            Counted(Link(Gray, "\uE895", "Software Update", null, () => Go("update")), New("update")),
+            Counted(Link(Blue, "\uE895", "Windows Update", null, () => Go("winupdate")), New("winupdate")),
+            Counted(Link(Gray, "\uEDA2", "Storage", null, () => Go("storage")), New("storage")) });
         y = Group(g, a, y, new[] {
+            Link(Blue, "\uE71D", "Apps", null, () => Go("apps")),
             Link(Blue, "\uEC92", "Date & Time", null, () => Go("datetime")),
             Link(Blue, "\uE774", "Language & Region", null, () => Go("language")),
             Link(Gray, "\uE7E8", "Login Items", null, () => Go("loginitems")) });
         y = Group(g, a, y, new[] {
             Link(Black, "\uE737", "Restart JanOS Desktop", null, Program.RestartSelf),
             Link(Orange, "\uE7E8", "Quit JanOS Desktop (back to the Windows taskbar)", null, Application.Exit) });
-        return y;
+        y = Group(g, a, y, new[] {
+            Tiled(Toggle("Open JanOS Settings instead of Windows Settings", "Windows+I, Windows Update and the other Windows Settings pages open here",
+                WinSettings.On, on => Prefs.Set("settings_redirect", on ? "1" : "0")), Gray, "\uE713") });
+        return Note(g, a, y, "When an app or Windows opens Windows Settings, JanOS shows the same page here. A Windows page JanOS has no page for yet comes with a button that opens it in Windows Settings.");
+    }
+
+    // ---- Windows Update: read through Windows' own update agent; installing asks for administrator rights
+    bool wuInstalling;
+    int WindowsUpdatePage(Graphics g, Rectangle a, int y)
+    {
+        y = Header(g, a, y, Blue, "\uE895", "Windows Update", "Security and quality updates for Windows itself, from Microsoft. JanOS asks Windows Update; it never skips or fakes them.");
+        var st = Data("wu-state", () => WinUpdate.Read()) as WinUpdate.State;
+        var found = Data("wu-found", () =>
+        {
+            var now = WinUpdate.Find();
+            Badges.Windows = Math.Max(now.Count, WinUpdate.RestartNeeded ? 1 : 0);
+            return now;
+        }) as List<WinUpdate.Entry>;
+        bool searching = !Loaded("wu-found");
+        var card = new Rectangle(a.X, y, a.Width, S(84));
+        Fill(g, card);
+        bool restart = st != null && st.Restart;
+        string t, sub;
+        Color tile;
+        if (wuInstalling) { t = "Installing updates\u2026"; sub = "Windows Update is working. A notice says when it is done."; tile = Blue; }
+        else if (restart) { t = "Restart required"; sub = "Restart the PC to finish installing updates."; tile = Orange; }
+        else if (searching) { t = "Checking for updates\u2026"; sub = "Asking Windows Update. This can take a minute."; tile = Gray; }
+        else if (found == null) { t = "Could not check for updates"; sub = "Windows Update did not answer. Try again later."; tile = Orange; }
+        else if (found.Count == 0) { t = "You're up to date"; sub = st != null && st.LastCheck > DateTime.MinValue ? "Last checked: " + st.LastCheck.ToString("g", CultureInfo.CurrentCulture) : "Windows has every update it offers"; tile = Green; }
+        else { t = found.Count == 1 ? "1 update available" : found.Count + " updates available"; sub = "Download size up to " + ThisPC.Size(found.Sum(u => u.Size)); tile = Blue; }
+        Glyphs.Tile(g, new Rectangle(card.X + S(18), card.Y + S(20), S(44), S(44)), tile, tile == Green ? "\uE73E" : (restart ? "\uE777" : "\uE895"));
+        DrawText(g, t, big, Ink, new Rectangle(card.X + S(76), card.Y + S(18), card.Width - S(300), S(26)));
+        DrawText(g, sub, small, Dim, new Rectangle(card.X + S(76), card.Y + S(44), card.Width - S(300), S(22)));
+        string button = restart ? "Restart Now" : (found != null && found.Count > 0 ? "Install Now" : "Check Again");
+        bool can = !wuInstalling && !searching;
+        var br = Button(g, card.Right - S(18), card.Y + (card.Height - S(34)) / 2, button, can, restart || (found != null && found.Count > 0));
+        if (can)
+        {
+            Hot(br, () =>
+            {
+                if (restart)
+                {
+                    if (Sure("Restart this PC now?", "Save your work first. Windows finishes installing updates while it restarts.", "Restart")) { Apps.Open("shutdown.exe", "/r /t 0"); }
+                }
+                else if (found != null && found.Count > 0)
+                {
+                    if (!Sure("Install " + (found.Count == 1 ? "this update" : "these " + found.Count + " updates") + "?",
+                        "Windows asks for administrator rights. By installing, you accept the updates' Microsoft license terms. You can keep working meanwhile.", "Install")) { return; }
+                    wuInstalling = true;
+                    Invalidate();
+                    Program.RunHidden("windows-update -Notify", (code, output) => Ui(() =>
+                    {
+                        wuInstalling = false;
+                        Forget("wu-state", "wu-found");
+                        ThreadPool.QueueUserWorkItem(_ => Badges.Look(true));
+                        if (code != 0) { Say("Not every update was installed. Windows Update says why in its history below; JanOS's log has the details."); }
+                    }), -1);
+                }
+                else { Forget("wu-state", "wu-found"); }
+            });
+        }
+        y = card.Bottom + S(16);
+        if (found != null && found.Count > 0)
+        {
+            y = Section(g, a, y, "Available");
+            y = Group(g, a, y, found.Take(12).Select(u => Fact(Short(u.Title), u.Size > 0 ? ThisPC.Size(u.Size) : "")).ToArray());
+        }
+        y = Section(g, a, y, "Update History");
+        if (st == null) { y = Wait(g, a, y, Loaded("wu-state") ? "Windows Update's history could not be read" : "Reading\u2026"); }
+        else if (st.History.Count == 0) { y = Wait(g, a, y, "No updates installed yet"); }
+        else
+        {
+            y = Group(g, a, y, st.History.Take(10).Select(h => Fact(Short(h.Title), WinUpdate.ResultText(h.Result) + ", " + h.When.ToString("d", CultureInfo.CurrentCulture))).ToArray());
+        }
+        y = Group(g, a, y, new[] {
+            Link(Gray, "\uE713", "Advanced options, pause and delivery", "Windows", () => Apps.Open("ms-settings:windowsupdate-options")),
+            Link(Gray, "\uE81C", "Full update history and uninstalling updates", "Windows", () => Apps.Open("ms-settings:windowsupdate-history")) });
+        return Note(g, a, y, "Pausing updates, optional driver updates and the Windows Insider Program have no supported way to be changed from another app, so those open in Windows Settings.");
+    }
+
+    // ---- Apps: the installed apps, from Windows' own list; removing one runs the app's own uninstaller
+    int AppsPage(Graphics g, Rectangle a, int y)
+    {
+        y = Header(g, a, y, Blue, "\uE71D", "Apps", "The apps installed on this PC. Removing one runs its own uninstaller, the way Windows does.");
+        y = Group(g, a, y, new[] {
+            Link(Gray, "\uE7E8", "Login Items", null, () => Go("loginitems")),
+            Link(Gray, "\uE8A7", "Default apps", "Windows", () => Apps.Open("ms-settings:defaultapps")),
+            Link(Blue, "\uE719", "App Store", null, () => Apps.Open("ms-windows-store:")) });
+        var apps = Data("apps", () => Installed.List()) as List<Installed.App>;
+        y = Section(g, a, y, apps == null ? "Installed" : "Installed (" + apps.Count + ")");
+        if (apps == null) { return Wait(g, a, y, "Reading the apps\u2026"); }
+        y = Group(g, a, y, apps.Select(p =>
+        {
+            var parts = new List<string>();
+            if (p.Publisher.Length > 0) { parts.Add(p.Publisher); }
+            if (p.Version.Length > 0) { parts.Add(p.Version); }
+            if (p.Bytes > 0) { parts.Add(ThisPC.Size(p.Bytes)); }
+            return Action(Short(p.Name), string.Join(" \u00B7 ", parts), "Uninstall\u2026", () =>
+            {
+                if (!Sure("Uninstall " + p.Name + "?", "Its own uninstaller opens" + (p.Machine ? " and Windows may ask for administrator rights" : "") + ". Follow its steps to remove it.", "Uninstall")) { return; }
+                Work("Uninstalling " + p.Name + "\u2026", () => Installed.Remove(p), "apps");
+            });
+        }).ToArray());
+        return Note(g, a, y, "Store apps and apps that are part of Windows are not listed here: remove those from the Start menu (right-click, Uninstall).");
+    }
+
+    // ---- a Windows Settings page JanOS has no page for (yet): Windows Settings waits, out of sight
+    int ElsewherePage(Graphics g, Rectangle a, int y)
+    {
+        string what = WinSettings.HeldPage ?? "Windows Settings";
+        y = Header(g, a, y, Gray, "\uE713", what, "This Windows setting has no page in JanOS Settings yet.");
+        y = Group(g, a, y, new[] {
+            Action(WinSettings.HeldPage == null ? "Open Windows Settings" : "Open \u201C" + what + "\u201D in Windows Settings", "Windows Settings comes back, at this page", "Open", () => { WinSettings.ShowHeld(); Close(); }),
+            Link(Gray, "\uE713", "Back to General", null, () => { WinSettings.CloseHeld(); Go("general"); }) });
+        return Note(g, a, y, "JanOS changes Windows settings only through the ways Windows offers to other apps. Where Windows offers none, the setting opens in Windows Settings itself.");
     }
 
     int UpdatePage(Graphics g, Rectangle a, int y)
@@ -6588,8 +14072,8 @@ class SettingsWindow : Form
                 {
                     checking = false;
                     var m = Regex.Match(output, @"JanOS (\S+) is available");
-                    if (m.Success) { updateNewer = m.Groups[1].Value; updateText = "JanOS " + updateNewer + " is available"; updateSub = "You have JanOS " + version + ". It keeps your settings."; }
-                    else if (output.Contains("up to date")) { updateNewer = null; updateText = "JanOS is up to date."; updateSub = "JanOS " + version; }
+                    if (m.Success) { updateNewer = m.Groups[1].Value; updateText = "JanOS " + updateNewer + " is available"; updateSub = "You have JanOS " + version + ". It keeps your settings."; Badges.JanOS = updateNewer; }
+                    else if (output.Contains("up to date")) { updateNewer = null; updateText = "JanOS is up to date."; updateSub = "JanOS " + version; Badges.JanOS = null; }
                     else { updateNewer = null; updateText = "Could not check for updates"; updateSub = "No answer from GitHub. Check the internet connection and try again."; }
                     Invalidate();
                 })));
@@ -6599,7 +14083,7 @@ class SettingsWindow : Form
         bool notice = Program.StateHas("UpdateNotice", "true");
         y = Group(g, a, y, new[] {
             Toggle("Update notice", "A notice when a new JanOS release is out (it installs nothing by itself)", notice, on => RunJanOS("update notify " + (on ? "on" : "off"))),
-            Link(Gray, "\uE895", "Windows Update", null, () => Apps.Open("ms-settings:windowsupdate")) });
+            Counted(Link(Gray, "\uE895", "Windows Update", null, () => Go("winupdate")), New("winupdate")) });
         var note = new Rectangle(a.X, y, a.Width, S(84));
         Fill(g, note);
         TextRenderer.DrawText(g, "JanOS updates come from JanOS's own GitHub releases and keep your settings. The Mac desktop is updated only when you ask.", small,
@@ -6696,13 +14180,45 @@ class SettingsWindow : Form
         dock.Add(Toggle("Animate opening applications", "The icon bounces until the app opens", Prefs.Get("dock_bounce", "1") != "0", on => Prefs.Set("dock_bounce", on ? "1" : "0")));
         dock.Add(Toggle("Show indicators for open applications", "A dot under each app that is open", Prefs.Get("dock_dots", "1") != "0", on => Prefs.Set("dock_dots", on ? "1" : "0")));
         dock.Add(Toggle("Show recent applications in Dock", "Up to three apps you closed lately, after the open ones", Prefs.Get("dock_recents", "1") != "0", on => Prefs.Set("dock_recents", on ? "1" : "0")));
+        dock.Insert(0, Choice("Icons", "Rounded tiles of one size, like on a Mac, or Windows' own icons as they are", new[] { "Rounded tiles", "As they are" }, Tiles.On ? 0 : 1, k => Prefs.Set("dock_icons", k == 0 ? "mac" : "windows")));
         y = Section(g, a, y, "Dock");
         y = Group(g, a, y, dock.ToArray());
         y = Note(g, a, y, "Drag an icon along the Dock to move it, or up and away from it to remove it.");
         y = Group(g, a, y, new[] {
             Toggle("Downloads and Trash in the Dock", "After a line at the end of the Dock", Prefs.Get("dock_ends", "1") != "0", on => Prefs.Set("dock_ends", on ? "1" : "0")),
+            Action("Add the usual apps", "Apps, browser, mail, photos, calendar, notes, music, store: the ones on this PC", "Add", () => { if (DockBar.Current != null) { DockBar.Current.FillWithUsual(); } }),
             Link(Gray, "\uE70F", "Apps kept in the Dock", "Edit list", () => Apps.Open("notepad.exe", "\"" + DockList.FilePath + "\"")),
             Link(Black, "\uE790", "Dock glass", glass + " of 100", () => Go("appearance")) });
+        y = Section(g, a, y, "Window Buttons");
+        var buttons = new List<Row> { Toggle("Red, yellow and green buttons", "On the windows of every app that tells where its own buttons are", WindowButtons.On, on => Prefs.Set("buttons", on ? "1" : "0")) };
+        if (WindowButtons.On)
+        {
+            string[] sides = { "auto", "left", "right" }, sizes = { "small", "medium", "large" };
+            buttons.Add(Choice("Side", "Automatic: left where the app has room, else right", new[] { "Automatic", "Left", "Right" }, Math.Max(0, Array.IndexOf(sides, Prefs.Get("buttons_side", "auto").ToLowerInvariant())),
+                k => { Prefs.Set("buttons_apps", ""); Prefs.Set("buttons_side", sides[k]); }));
+            buttons.Add(Choice("Size", null, new[] { "Small", "Medium", "Large" }, Math.Max(0, Array.IndexOf(sizes, Prefs.Get("buttons_size", "medium").ToLowerInvariant())), k => Prefs.Set("buttons_size", sizes[k])));
+            buttons.Add(Choice("Color", null, new[] { "Red, yellow, green", "Graphite" }, Prefs.Get("buttons_color", "") == "graphite" ? 1 : 0, k => Prefs.Set("buttons_color", k == 1 ? "graphite" : "")));
+            buttons.Add(Toggle("Red at the edge on the right side", "Off: red comes first there too, as on a Mac", Prefs.Get("buttons_order", "") != "mac", on => Prefs.Set("buttons_order", on ? "" : "mac")));
+            int own = Prefs.Get("buttons_apps", "").Split(',').Count(x => x.IndexOf(':') > 0);
+            buttons.Add(own == 0 ? Fact("Swipe them", "Drag the buttons to the other side of a window")
+                : Action("Swiped buttons", own == 1 ? "1 app keeps the side you swiped to" : own + " apps keep the side you swiped to", "Reset", () => Prefs.Set("buttons_apps", "")));
+        }
+        y = Group(g, a, y, buttons.ToArray());
+        y = Section(g, a, y, "Minimizing");
+        y = Group(g, a, y, new[] { Choice("Minimize windows using", "Hold Shift for slow motion", new[] { "Genie effect", "Scale effect" }, Prefs.Get("minimize", "genie") == "scale" ? 1 : 0, k => Prefs.Set("minimize", k == 1 ? "scale" : "genie")) });
+        y = Section(g, a, y, "Apps, Files and Overview");
+        y = Group(g, a, y, new[] {
+            Toggle("Windows key opens Apps", "All apps on the whole screen; off: Windows' own Start", !Prefs.Get("win_key", "apps").Equals("start", StringComparison.OrdinalIgnoreCase), on => Prefs.Set("win_key", on ? "apps" : "start")),
+            Toggle("Windows+Tab opens Overview", "Every open window side by side; off: Windows' Task View", Prefs.Get("overview_key", "1") != "0", on => Prefs.Set("overview_key", on ? "1" : "0")),
+            Toggle("Files instead of File Explorer", "In the Dock, on Windows+E, for Downloads and the Trash", FilesWindow.On, on => Prefs.Set("files", on ? "1" : "0")) });
+        y = Section(g, a, y, "Hot Corners");
+        var corners = new List<Row>();
+        for (int i = 0; i < 4; i++)
+        {
+            string key = HotCorner.Keys[i];
+            corners.Add(Choice(HotCorner.Names[i], null, HotCorner.ActNames, Math.Max(0, Array.IndexOf(HotCorner.Acts, Prefs.Get(key, "").ToLowerInvariant())), k => Prefs.Set(key, HotCorner.Acts[k])));
+        }
+        y = Group(g, a, y, corners.ToArray());
         y = Group(g, a, y, new[] {
             Info("Desktop", "JanOS Desktop: JanOS's own menu bar and Dock, updated with JanOS"),
             Action("Use the Mac desktop instead", "It stays installed; janos desktop janos comes back", "Switch\u2026", () =>
@@ -6722,6 +14238,12 @@ class SettingsWindow : Form
             Toggle("See-through menu bar", "The wallpaper shows through; the text turns dark or light to match it", !Prefs.Get("menubar", "clear").Equals("solid", StringComparison.OrdinalIgnoreCase), on => Prefs.Set("menubar", on ? "clear" : "solid")),
             Toggle("App menus", "File, Edit, View, Window and Help, for the app in front", Prefs.Get("appmenus", "1") != "0", on => Prefs.Set("appmenus", on ? "1" : "0")),
             Toggle("Now Playing", "The song or video playing, with Play/Pause, Next and Previous", Prefs.Get("nowplaying", "1") != "0", on => Prefs.Set("nowplaying", on ? "1" : "0")) });
+        y = Section(g, a, y, "Icons");
+        y = Group(g, a, y, new[] {
+            Toggle("Wi-Fi", null, Prefs.Get("menubar_wifi", "1") != "0", on => Prefs.Set("menubar_wifi", on ? "1" : "0")),
+            Toggle("Battery", null, Prefs.Get("menubar_battery", "1") != "0", on => Prefs.Set("menubar_battery", on ? "1" : "0")),
+            Toggle("Sound", "Opens the volume and the outputs", Prefs.Get("menubar_sound", "0") == "1", on => Prefs.Set("menubar_sound", on ? "1" : "0")),
+            Toggle("Search", "Alt+Space works without it", Prefs.Get("menubar_search", "1") != "0", on => Prefs.Set("menubar_search", on ? "1" : "0")) });
         // the logo at the left of the bar: JanOS's J, or a picture chosen on this PC (it stays on this PC)
         string logo = Prefs.Get("logo", "");
         bool mine = logo.Length > 0 && File.Exists(logo);
@@ -6787,12 +14309,57 @@ class SettingsWindow : Form
     int ProtectPage(Graphics g, Rectangle a, int y)
     {
         y = Header(g, a, y, Green, "\uEA18", "JanOS Protect", "A light malware shield that works with Microsoft Defender.");
+        Shield.Read();
+        bool on = Program.StateHas("Protect", "true");
         y = Group(g, a, y, new[] {
-            Link(Green, "\uE721", "Scan Now", null, () => Program.RunJanOS("protect scan")),
-            Link(Blue, "\uE896", "Update Signatures", null, () => Program.RunJanOS("protect update")),
-            Link(Gray, "\uE946", "Status", null, () => Program.RunJanOS("protect status")),
-            Link(Blue, "\uEA18", "Windows Security", null, () => Apps.Open("windowsdefender:")) });
+            Toggle("JanOS Protect", on && !Shield.Running ? "On, but not running now" : Shield.CanCheck ? "Downloads, Desktop, sign-in programs, web addresses, USB drives" : "Watches Downloads, the Desktop and sign-in programs", on, v => Program.RunHidden("protect " + (v ? "on" : "off"), (code, text) => { Shield.Forget(); Ui(Invalidate); })),
+            Fact("Last scan", Program.StateValue("ProtectLastScan") ?? "Not yet"),
+            Fact("Blocked files", Shield.Blocked.ToString(CultureInfo.CurrentCulture)) });
+        y = Section(g, a, y, "Check");
+        y = Group(g, a, y, new[] {
+            Link(Green, "\uE721", "Scan Now", Doing("scan"), () => ProtectSheet.Run(this, scale, "scan")),
+            Link(Blue, "\uEA18", "Windows Security Scan", Doing("defender"), () => ProtectSheet.Run(this, scale, "defender")),
+            Link(Blue, "\uE896", "Update Signatures", Doing("update"), () => ProtectSheet.Run(this, scale, "update")),
+            Link(Green, "\uE73E", "Test the Shield", Doing("test"), () => ProtectSheet.Run(this, scale, "test")),
+            Link(Gray, "\uE946", "Status", Doing("status"), () => ProtectSheet.Run(this, scale, "status")) });
+        y = Section(g, a, y, "Monthly Security Update");
+        string month = DateTime.Now.ToString("MMMM yyyy", CultureInfo.CurrentCulture), done = Program.StateValue("ProtectMonthlyLast");
+        y = Group(g, a, y, new[] {
+            Toggle("Update every month by itself", "On the 15th, after Microsoft's monthly security updates; later if the PC was off", on && !Program.StateHas("ProtectMonthlyOff", "true"), v => Program.RunHidden("protect schedule " + (v ? "on" : "off"), (code, text) => Ui(Invalidate))),
+            Action(month + " Security Update", done == null ? "JanOS's list, Microsoft Defender, and a look at Windows' updates" : "Last done " + done, "Update Now", () => ProtectSheet.Run(this, scale, "monthly")) });
+        var kept = Quarantine.List();
+        if (kept.Count > 0)
+        {
+            y = Section(g, a, y, "Quarantine");
+            y = Group(g, a, y, kept.Take(20).Select(q => Action(Short(q.Name), q.Reason, "Choose\u2026", () => Decide(q))).ToArray());
+            y = Note(g, a, y, "These files cannot run. Put one back only when you are sure about it; JanOS Protect then leaves it alone.");
+        }
+        if (Shield.Last.Count > 0)
+        {
+            y = Section(g, a, y, "Found Lately");
+            y = Group(g, a, y, Shield.Last.Select(x => Entry(x[0] == "B" ? Red : Orange, x[0] == "B" ? "\uEA39" : "\uE7BA", x[2], x[3], x[1], () => Apps.Open("notepad.exe", "\"" + Shield.LogFile + "\""))).ToArray());
+        }
+        y = Group(g, a, y, new[] { Link(Gray, "\uE8A7", "Open Windows Security", "Windows", () => Apps.Open("windowsdefender:")) });
         return y;
+    }
+
+    static string Doing(string job) { var j = ProtectJob.Now; return j != null && j.Running && j.Name == job ? "Working\u2026" : null; }
+
+    // a file in the quarantine: back, or gone for good (that is asked twice)
+    void Decide(Quarantine.Kept q)
+    {
+        var m = new ContextMenuStrip();
+        m.Items.Add("Put Back\u2026", null, (s, e) =>
+        {
+            if (!Sure("Put \u201C" + Short(q.Name) + "\u201D back?", "JanOS Protect found: " + q.Reason + ". Put it back only if you are sure it is safe. It goes to " + Path.GetDirectoryName(q.From) + " and is allowed from now on.", "Put Back")) { return; }
+            Program.RunHidden("protect quarantine restore " + q.Id, (code, text) => Ui(() => { if (code != 0) { Say("It was not put back. " + text.Trim()); } Invalidate(); }));
+        });
+        m.Items.Add("Delete for Good\u2026", null, (s, e) =>
+        {
+            if (!Sure("Delete \u201C" + Short(q.Name) + "\u201D for good?", "This cannot be undone.", "Delete")) { return; }
+            Program.RunHidden("protect quarantine delete " + q.Id, (code, text) => Ui(() => { if (code != 0) { Say("It was not deleted. " + text.Trim()); } Invalidate(); }));
+        });
+        m.Show(Cursor.Position);
     }
 
     // ---- rows: (kind, draw) are built here and drawn by Group
@@ -6805,7 +14372,7 @@ class SettingsWindow : Form
         public Action Act;
         public Action<bool> Set;
         public string[] Options;
-        public int Selected, Num, Min, Max;
+        public int Selected, Num, Min, Max, Count;   // Count: a red number
         public Action<int> Pick, Live, Done;
     }
 
@@ -6824,6 +14391,7 @@ class SettingsWindow : Form
         return new Row { Kind = 6, Key = key, Title = t, Num = value, Min = min, Max = max, Live = live, Done = done, Low = low, High = high };
     }
     Row Entry(Color tile, string glyph, string t, string sub, string value, Action act) { return new Row { Kind = 7, Tile = tile, Glyph = glyph, Title = t, Sub = sub, Value = value, Act = act }; }
+    static Row Counted(Row r, int count) { r.Count = count; return r; }
     static Row Tiled(Row r, Color tile, string glyph) { r.Tile = tile; r.Glyph = glyph; return r; }
 
     // sliders: where each is this time, and the one being dragged
@@ -6885,6 +14453,8 @@ class SettingsWindow : Form
                     DrawText(g, row.Value, font, Dim, new Rectangle(right - vw, r.Y, vw, rh));
                     right -= vw + S(10);
                 }
+                int used = (int)Badges.Draw(g, row.Count, S(22), w => new PointF(right - w, r.Y + (rh - S(22)) / 2));
+                if (used > 0) { right -= used + S(10); }
                 Hot(r, row.Act);
             }
             else if (row.Kind == 1)
@@ -7015,7 +14585,7 @@ class SettingsWindow : Form
         pageDir = dir;
         Motions["page"].Set(0);
         if (Motions.To("page", 1, 210) < 1 && !Motions["page"].Moving) { Motions["page"].Set(1); }
-        Invalidate();
+        CountNew();
     }
 
     // settings found by Search that live inside a page: words people look for, and the page
@@ -7027,7 +14597,7 @@ class SettingsWindow : Form
         new[] { "Zoom", "accessibility" }, new[] { "Screen reader (Narrator)", "accessibility" }, new[] { "Increase contrast", "accessibility" },
         new[] { "Reduce motion", "accessibility" }, new[] { "Sticky Keys", "accessibility" }, new[] { "On-screen keyboard", "accessibility" },
         new[] { "Show pointer location with Ctrl", "accessibility" }, new[] { "Key repeat rate", "keyboard" }, new[] { "Delay until repeat", "keyboard" },
-        new[] { "Keyboard Shortcuts", "keyboard" }, new[] { "Tracking speed", "mouse" }, new[] { "Double-click speed", "mouse" }, new[] { "Scrolling speed", "mouse" },
+        new[] { "Keyboard Shortcuts", "keyboard" }, new[] { "Tracking speed", "mouse" }, new[] { "Tap to click", "trackpad" }, new[] { "Secondary click", "trackpad" }, new[] { "Natural scrolling", "trackpad" }, new[] { "Right-click on the desktop", "menus" }, new[] { "Control-click", "menus" }, new[] { "Quick Actions", "menus" }, new[] { "Convert Image", "menus" }, new[] { "Double-click speed", "mouse" }, new[] { "Scrolling speed", "mouse" },
         new[] { "Use the right button as the main button", "mouse" }, new[] { "Location Services", "privacy" }, new[] { "Camera", "privacy" },
         new[] { "Microphone", "privacy" }, new[] { "Firewall", "privacy" }, new[] { "Microsoft Defender", "privacy" }, new[] { "Start Screen Saver when inactive", "lockscreen" },
         new[] { "Require password", "lockscreen" }, new[] { "Lock Screen", "lockscreen" }, new[] { "Trash", "storage" }, new[] { "Temporary files", "storage" },
@@ -7036,7 +14606,11 @@ class SettingsWindow : Form
         new[] { "Do Not Disturb", "focus" }, new[] { "Allow notifications", "notifications" }, new[] { "Show on the lock screen", "notifications" },
         new[] { "Fill Screen", "wallpaper" }, new[] { "Colors", "wallpaper" }, new[] { "Pictures", "wallpaper" }, new[] { "Proxy", "network" },
         new[] { "Processor", "about" }, new[] { "Memory", "about" }, new[] { "Serial number", "about" }, new[] { "Animations", "appearance" },
-        new[] { "Logo", "menubar" }, new[] { "Other Users on This PC", "users" } };
+        new[] { "Logo", "menubar" }, new[] { "Other Users on This PC", "users" }, new[] { "Widgets", "notifications" }, new[] { "Weather", "notifications" },
+        new[] { "Windows Update", "winupdate" }, new[] { "Update history", "winupdate" }, new[] { "Restart Now", "winupdate" }, new[] { "Uninstall", "apps" },
+        new[] { "Red, yellow and green buttons", "dock" }, new[] { "Window Buttons", "dock" }, new[] { "Minimize windows using", "dock" }, new[] { "Genie effect", "dock" }, new[] { "Windows key opens Apps", "dock" }, new[] { "Hot Corners", "dock" }, new[] { "Files instead of File Explorer", "dock" },
+        new[] { "Overview", "dock" }, new[] { "Icons", "dock" }, new[] { "Add the usual apps", "dock" }, new[] { "Magnification", "dock" },
+        new[] { "Installed apps", "apps" }, new[] { "Default apps", "apps" }, new[] { "Open JanOS Settings instead of Windows Settings", "general" } };
 
     IEnumerable<string[]> Found()
     {
@@ -7126,12 +14700,13 @@ class SettingsWindow : Form
     {
         var card = new Rectangle(a.X, y, a.Width, S(56));
         Fill(g, card);
-        // placeholder lines under the text, with a light passing over them
-        using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(12, 0, 0, 0)))
+        // while it loads: a placeholder line, with a light passing over it ("No other accounts" is an answer, not a wait)
+        if (text.EndsWith("\u2026"))
         {
+            using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(12, 0, 0, 0)))
             using (var path = Theme.Round(new Rectangle(card.Right - S(160), card.Y + S(22), S(130), S(12)), S(6))) { g.FillPath(b, path); }
+            Shimmer(g, card);
         }
-        Shimmer(g, card);
         DrawText(g, text, font, Dim, new Rectangle(card.X + S(18), card.Y, card.Width - S(36), card.Height));
         return card.Bottom + S(16);
     }
@@ -7325,9 +14900,9 @@ class SettingsWindow : Form
         {
             if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) { continue; }
             string d = (ni.Description + " " + ni.Name).ToLowerInvariant();
-            if (d.Contains("hyper-v") || d.Contains("vethernet") || d.Contains("wsl") || d.Contains("pseudo") || d.Contains("kernel debug")) { continue; }
+            if (d.Contains("hyper-v") || d.Contains("vethernet") || d.Contains("wsl") || d.Contains("pseudo") || d.Contains("kernel debug") || d.Contains("wi-fi direct")) { continue; }
             var ad = new Adapter { Name = ni.Name, Up = ni.OperationalStatus == OperationalStatus.Up, Speed = ni.Speed, Wifi = ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 };
-            ad.Kind = ad.Wifi ? "Wi-Fi" : d.Contains("bluetooth") ? "Bluetooth" : (d.Contains("vpn") || d.Contains("tap-") || d.Contains("wireguard") || d.Contains("tailscale") || d.Contains("zerotier")) ? "VPN" : "Ethernet";
+            ad.Kind = ad.Wifi ? "Wi-Fi" : d.Contains("bluetooth") ? "Bluetooth" : (d.Contains("vpn") || d.Contains("tap-") || d.Contains("wireguard") || d.Contains("tailscale") || d.Contains("zerotier")) ? "VPN" : d.Contains("virtualbox") ? "VirtualBox" : d.Contains("vmware") ? "VMware" : "Ethernet";
             ad.Status = ad.Up ? "Connected" : "Not Connected";
             try
             {
@@ -7405,6 +14980,13 @@ class SettingsWindow : Form
             }));
         }
         y = Group(g, a, y, rows.ToArray());
+        y = Section(g, a, y, "Speed and Memory");
+        bool tuned = Program.StateHas("Optimize", "true");
+        string then = Program.StateValue("OptimizeStart");
+        y = Group(g, a, y, new[] {
+            Toggle("Optimize this PC", then != null && tuned ? "Before: " + then : "Quicker menus and sign-in, fewer things in the background; off puts everything back", tuned, on => Program.RunHidden("optimize " + (on ? "on" : "off"), (code, text) => Ui(Invalidate))),
+            Toggle("App Nap", AppNap.Count > 0 ? "Apps napping now: " + AppNap.Count : "Minimized apps that play no sound use less processor and memory", AppNap.On, on => { Prefs.Set("app_nap", on ? "1" : "0"); AppNap.Follow(); }),
+            Link(Gray, "\uE7E8", "Apps that open at sign-in", null, () => Go("loginitems")) });
         y = Section(g, a, y, "When Inactive");
         var t = new List<Row>();
         if (Power.HasBattery)
@@ -7450,6 +15032,7 @@ class SettingsWindow : Form
     }
 
     // ---- Displays
+    int displayShown;
     int DisplaysPage(Graphics g, Rectangle a, int y)
     {
         var screens = Screen.AllScreens.OrderByDescending(s => s.Primary).ToArray();
@@ -7476,11 +15059,22 @@ class SettingsWindow : Form
         {
             y = Group(g, a, y, new[] { Slider("bright", "Brightness", bright, 0, 100, v => Screens.SetBrightnessSoon(v), v => { lock (cache) { cache["bright"] = v; } }, "\uE706", "\uE706") });
         }
-        // resolution and refresh rate of the main display
-        var main = screens[0];
+        if (screens.Length > 1 || Displays.Pretending)
+        {
+            y = Group(g, a, y, new[] {
+                Tiled(Choice("Use the displays to", "Mirror shows the same on all of them", new[] { "Extend the desktop", "Mirror" }, Displays.Arrangement() == 2 ? 1 : 0, k => { if (!Displays.Arrange(k == 1)) { Say("Windows did not change the displays."); } }), Blue, "\uE7F4"),
+                Toggle("Menu bar on every display", null, Prefs.Get("menubar_all", "1") != "0", v => Prefs.Set("menubar_all", v ? "1" : "0")),
+                Toggle("Dock moves to the display you use", "Hold the pointer at the edge of a display for a moment", Prefs.Get("dock_follow", "1") != "0", v => Prefs.Set("dock_follow", v ? "1" : "0")),
+                Link(Gray, "\uE8CB", "Order and main display", "Windows", () => Apps.Open("ms-settings:display")) });
+        }
+        else if (Displays.Arrangement() == 2) { y = Group(g, a, y, new[] { Tiled(Action("The displays show the same", null, "Extend the desktop", () => { if (!Displays.Arrange(false)) { Say("Windows did not change the displays."); } }), Blue, "\uE7F4") }); }
+        // resolution and refresh rate of the display chosen here (the main one at first)
+        displayShown = Math.Min(displayShown, screens.Length - 1);
+        var main = screens[displayShown];
         var cur = Screens.Current(main.DeviceName);
         var modes = Data("modes", () => Screens.Modes(main.DeviceName)) as List<Screens.DEVMODE>;
         var rows = new List<Row>();
+        if (screens.Length > 1) { rows.Add(Choice("Display", null, screens.Select((s, k) => s.Primary ? "Main display" : "Display " + (k + 1)).ToArray(), displayShown, k => { displayShown = k; Forget("modes"); })); }
         if (modes != null && modes.Count > 0)
         {
             var sizes = modes.Select(m => new Size(m.dmPelsWidth, m.dmPelsHeight)).Distinct().OrderByDescending(s => s.Width * s.Height).ToList();
@@ -7615,6 +15209,7 @@ class SettingsWindow : Form
                 if (Notify.FocusOn) { Notify.EndFocus(); }
                 Notify.Allow(on);
             }), Red, "\uEA8F"),
+            Toggle("JanOS banners like on a Mac", "JanOS's own notices slide in at the top right; off: Windows shows them", Banner.On, on => Prefs.Set("banners", on ? "1" : "0")),
             Toggle("Show on the lock screen", null, Notify.Global("NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK"), on => Notify.SetGlobal("NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK", on)),
             Toggle("Play sound for notifications", null, Notify.Global("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND"), on => Notify.SetGlobal("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", on)) });
         y = Section(g, a, y, "Application Notifications");
@@ -7623,9 +15218,42 @@ class SettingsWindow : Form
             if (AppIndex.Apps.Count == 0) { var done = new ManualResetEvent(false); Action ok = () => done.Set(); AppIndex.Loaded += ok; AppIndex.Refresh(); done.WaitOne(15000); AppIndex.Loaded -= ok; }
             return Notify.List();
         }) as List<Notify.App>;
-        if (apps == null) { return Wait(g, a, y, "Reading the apps\u2026"); }
-        if (apps.Count == 0) { return Wait(g, a, y, "No app has shown a notification yet"); }
-        return Group(g, a, y, apps.Select(p => Toggle(p.Name, null, p.On, on => { Notify.SetApp(p.Id, on); Forget("notify-apps"); })).ToArray());
+        if (apps == null) { y = Wait(g, a, y, "Reading the apps\u2026"); }
+        else if (apps.Count == 0) { y = Wait(g, a, y, "No app has shown a notification yet"); }
+        else { y = Group(g, a, y, apps.Select(p => Toggle(p.Name, null, p.On, on => { Notify.SetApp(p.Id, on); Forget("notify-apps"); })).ToArray()); }
+
+        // Notification Center's widgets
+        y = Section(g, a, y, "Widgets");
+        var shown = NotificationCenter.Widgets();
+        var rows = new List<Row>();
+        for (int i = 0; i < NotificationCenter.WidgetKeys.Length; i++)
+        {
+            string key = NotificationCenter.WidgetKeys[i];
+            rows.Add(Toggle(NotificationCenter.WidgetNames[i], null, shown.Contains(key), on =>
+            {
+                var now = NotificationCenter.Widgets();
+                now.Remove(key);
+                if (on) { now.Add(key); }
+                Prefs.Set("widgets", now.Count == 0 ? "none" : string.Join(",", now));
+            }));
+        }
+        y = Group(g, a, y, rows.ToArray());
+        string place = Weather.Place;
+        y = Group(g, a, y, new[] {
+            Entry(Blue, "\uE706", "Weather city", "For the Weather widget", place ?? "None", () =>
+            {
+                string city = AskBox.Run(this, scale, Blue, "\uE706", "Weather city", "Type a city. JanOS sends its name once to Open-Meteo to find it, then only its coordinates.", "Find", "Cancel", 1);
+                if (city == null) { return; }
+                if (city.Trim().Length == 0) { Prefs.Set("weather_place", ""); return; }
+                Work("Finding " + city.Trim() + "\u2026", () =>
+                {
+                    string found = Weather.Find(city);
+                    if (found == null) { return "Open-Meteo knows no city called \u201C" + city.Trim() + "\u201D."; }
+                    Ui(() => Prefs.Set("weather_place", found));
+                    return null;
+                });
+            }) });
+        return Note(g, a, y, "Notification Center opens from the clock in the menu bar. It keeps JanOS's own notices (timers, JanOS Protect, updates). Windows lets only Store apps read other apps' notifications, so those stay in Windows' list (Windows+N). Weather comes from Open-Meteo, only when a city is set.");
     }
 
     static readonly string[] FocusModes = { "Do Not Disturb", "Sleep", "Work", "Personal", "Gaming" };
@@ -7710,9 +15338,83 @@ class SettingsWindow : Form
     }
 
     // ---- Lock Screen
+    bool KnowsPin()
+    {
+        if (!LockData.HasPin) { return true; }
+        string p = AskBox.Run(this, scale, Blue, "\uE785", "Enter your PIN", "The PIN of JanOS's lock screen.", "Continue", "Cancel", 2);
+        if (p == null) { return false; }
+        if (LockData.Check(p.Trim())) { return true; }
+        Say("That is not the PIN.");
+        return false;
+    }
+
+    bool NewPin()
+    {
+        string p = AskBox.Run(this, scale, Blue, "\uE785", "Choose a PIN", "4 to 12 digits, for JanOS's lock screen. Do not use your bank card's or Windows PIN.", "Continue", "Cancel", 2);
+        if (p == null) { return false; }
+        string weak = LockData.Weak(p.Trim());
+        if (weak != null) { Say(weak); return false; }
+        string again = AskBox.Run(this, scale, Blue, "\uE785", "Enter it again", "To be sure it is the one you meant.", "Save PIN", "Cancel", 2);
+        if (again == null) { return false; }
+        if (again.Trim() != p.Trim()) { Say("The two PINs are not the same."); return false; }
+        if (!LockData.SetPin(p.Trim())) { Say("The PIN could not be saved."); return false; }
+        Locker.Choices();
+        Invalidate();
+        return true;
+    }
+
+    void SetUpFace()
+    {
+        if (!KnowsPin()) { return; }
+        if (FaceModel.Has) { if (FaceSheet.Run(this, scale)) { Prefs.Set("lock_face", "1"); } Invalidate(); return; }
+        if (AskBox.Run(this, scale, Blue, "\uE722", "Download what recognizes faces?", "Two files of the OpenCV project from GitHub, " + FaceModel.SizeText + ", once. They run on this PC only; your pictures are not sent anywhere or kept.", "Download", "Cancel", 0) == null) { return; }
+        string err = null;
+        Work("Downloading\u2026", () => { err = FaceModel.Download(n => { working = "Downloading\u2026 " + n + "%"; Ui(Invalidate); }); if (err == null) { Ui(() => { if (FaceSheet.Run(this, scale)) { Prefs.Set("lock_face", "1"); } Invalidate(); }); } return err; });
+    }
+
     int LockPage(Graphics g, Rectangle a, int y)
     {
-        y = Group(g, a, y, new[] { Tiled(Action("Lock Screen", "Windows+L does it too", "Lock Now", () => Native.LockWorkStation()), Gray, "\uE72E") });
+        y = Group(g, a, y, new[] { Tiled(Action("Lock Screen", Locker.Ready ? "JanOS's lock screen; Windows+L is Windows' own" : "Windows+L does it too", "Lock Now", Locker.Now), Gray, "\uE72E") });
+        // JanOS's own lock screen
+        y = Section(g, a, y, "JanOS Lock Screen");
+        LockData.Load();
+        var own = new List<Row> { Tiled(Toggle("Lock with a PIN, fingerprint or your face", "The Lock buttons, menu and hot corners then show JanOS's lock screen", Locker.Ready, v =>
+        {
+            if (v && !LockData.HasPin && !NewPin()) { return; }
+            if (!v && !KnowsPin()) { return; }
+            Prefs.Set("lock_janos", v ? "1" : "0");
+        }), Blue, "\uE785") };
+        if (LockData.HasPin)
+        {
+            own.Add(Action("PIN", LockData.Digits + " digits. Forgotten? Sign in to Windows and it is removed", "Change\u2026", () => { if (KnowsPin()) { NewPin(); } }));
+            own.Add(Action("Forgot the PIN", "Locks Windows; after you sign in, the PIN and face are removed", "Reset\u2026", () =>
+            {
+                if (AskBox.Run(this, scale, Blue, "\uE785", "Remove the PIN and face?", "Windows locks now. When you sign in, JanOS's PIN and face are removed and its lock screen is off.", "Lock and Reset", "Cancel", 0) != null) { Locker.Forget(); }
+            }));
+            var hello = Data("lockreaders", () => new[] { Finger.Reader(), Finger.Added(), FaceEngine.Built && FaceCamera.There() }) as bool[];
+            if (hello == null) { own.Add(Fact("Fingerprint and camera", "Looking\u2026")); }
+            else
+            {
+                if (!hello[0]) { own.Add(Fact("Fingerprint", "No reader")); }
+                else if (hello[1]) { own.Add(Toggle("Fingerprint", "The fingers added in Windows' sign-in options", Locker.UseFinger, v => Prefs.Set("lock_finger", v ? "1" : "0"))); }
+                else { own.Add(Action("Fingerprint", "Add a finger in Windows first; JanOS uses the same ones", "Add\u2026", () => { Apps.Open("ms-settings:signinoptions"); LockWindow.Forget(); Forget("lockreaders"); })); }
+                if (!hello[2]) { own.Add(Fact("Face", "No camera")); }
+                else if (!LockData.HasFace || !FaceModel.Has) { own.Add(Action("Face", "The camera learns your face; no picture is kept", "Set Up\u2026", SetUpFace)); }
+                else
+                {
+                    own.Add(Toggle("Face", null, Locker.UseFace, v => Prefs.Set("lock_face", v ? "1" : "0")));
+                    own.Add(Toggle("Turn your head to unlock", "Keeps a photo of you from opening it", Locker.TurnHead, v => { if (v || KnowsPin()) { Prefs.Set("lock_turn", v ? "1" : "0"); } }));
+                    own.Add(Action("Your face", null, "Remove", () => { LockData.SetFaces(new List<float[]>(), 0.5f, 1); FaceModel.Remove(); Invalidate(); }));
+                }
+            }
+            if (Locker.Ready)
+            {
+                int[] waits = { 0, 1, 2, 3, 5, 10, 15, 30, 60 };
+                own.Add(Choice("Lock when inactive", "Not while a video or call is on", waits.Select(m => m == 0 ? "Never" : m == 60 ? "1 hour" : m + (m == 1 ? " minute" : " minutes")).ToArray(), Math.Max(0, Array.IndexOf(waits, Locker.Minutes)), k => { Prefs.Set("lock_idle", waits[k].ToString(CultureInfo.InvariantCulture)); Locker.Choices(); }));
+            }
+        }
+        y = Group(g, a, y, own.ToArray());
+        y = Note(g, a, y, "This keeps others off your desktop while you are away for a moment. It is not as strong as Windows' lock: use Windows+L where strangers can reach the PC. After five wrong PINs, or if anything interferes, Windows' own lock takes over, so your Windows account needs a password or PIN of its own. A normal camera is easier to fool than an infrared one.");
         int[] saver = { 0, 60, 120, 300, 600, 1200, 1800, 3600 };
         bool active = Access.ScreenSaverOn;
         int secs = active ? Access.ScreenSaverWait : 0;
@@ -7733,7 +15435,7 @@ class SettingsWindow : Form
         y = Group(g, a, y, rows.ToArray());
         y = Section(g, a, y, "Password");
         y = Group(g, a, y, new[] { Link(Gray, "\uE8D7", "Password, PIN, face and fingerprint", "Windows", () => Apps.Open("ms-settings:signinoptions")) });
-        return Note(g, a, y, "Passwords, PINs and Windows Hello stay in Windows' own secure screens. JanOS never sees or keeps them.");
+        return Note(g, a, y, "Windows' own password, PIN and Windows Hello stay in Windows' secure screens. JanOS never sees or keeps them.");
     }
 
     // ---- Users & Accounts
@@ -7802,7 +15504,7 @@ class SettingsWindow : Form
             Fact("Name", Environment.MachineName),
             Fact("Processor", ThisPC.Processor()),
             Fact("Graphics", gpu ?? "\u2026"),
-            Fact("Memory", ThisPC.Size(ThisPC.Memory()) + ", " + ThisPC.MemoryLoad() + "% in use"),
+            Fact("Memory", ThisPC.Installed() + ", " + ThisPC.MemoryLoad() + "% in use"),
             Fact("Serial number", serial ?? "\u2026"),
             Fact("Windows", ThisPC.Version()),
             Fact("Up since", (DateTime.Now - ThisPC.Uptime()).ToString("g", CultureInfo.CurrentCulture)) });
@@ -7982,7 +15684,10 @@ class SettingsWindow : Form
                 Thread.Sleep(500);
             }), Blue, "\uE765"),
             Tiled(Toggle("Show pointer location with Ctrl", "Press Ctrl to see where the pointer is", Access.PointerFinder, v => Access.SetPointerFinder(v)), Blue, "\uE7C9") });
-        return Group(g, a, y, new[] { Link(Gray, "\uE765", "Keyboard", null, () => Go("keyboard")), Link(Gray, "\uE962", "Mouse", null, () => Go("mouse")) });
+        y = Section(g, a, y, "Pointer Control");
+        return Group(g, a, y, new[] {
+            Toggle("Control-click opens the right-click menu", "In every app, as on a Mac", Desk.CtrlClick, v => Prefs.Set("ctrl_click", v ? "1" : "0")),
+            Link(Gray, "\uEFA5", "Trackpad", null, () => Go("trackpad")), Link(Gray, "\uE962", "Mouse", null, () => Go("mouse")), Link(Gray, "\uE765", "Keyboard", null, () => Go("keyboard")) });
     }
 
     int KeyboardPage(Graphics g, Rectangle a, int y)
@@ -7993,8 +15698,9 @@ class SettingsWindow : Form
             Toggle("Sticky Keys", null, Access.StickyKeys, v => Access.SetStickyKeys(v)) });
         y = Section(g, a, y, "Keyboard Shortcuts");
         y = Group(g, a, y, new[] {
+            Fact("Apps", "Windows"), Fact("Overview", "Windows+Tab"), Fact("Files", "Windows+E"),
             Fact("Search or Ask", "Alt+Space"), Fact("Lock screen", "Windows+L"), Fact("Screenshot", "Windows+Shift+S"),
-            Fact("Show the desktop", "Windows+D"), Fact("All windows", "Windows+Tab"), Fact("Switch apps", "Alt+Tab"), Fact("Close a window", "Alt+F4") });
+            Fact("Show the desktop", "Windows+D"), Fact("Switch apps", "Alt+Tab"), Fact("Close a window", "Alt+F4") });
         return Group(g, a, y, new[] { Link(Blue, "\uE774", "Input sources", null, () => Go("language")) });
     }
 
@@ -8008,6 +15714,61 @@ class SettingsWindow : Form
             Choice("Scrolling speed", "Lines moved by each notch of the wheel", lines.Select(n => n + (n == 1 ? " line" : " lines")).ToArray(), li < 0 ? 2 : li, k => Access.SetScrollLines(lines[k])),
             Toggle("Use the right button as the main button", null, Access.SwapButtons, v => Access.SetSwapButtons(v)),
             Toggle("Show pointer location with Ctrl", null, Access.PointerFinder, v => Access.SetPointerFinder(v)) });
+    }
+
+    int TrackpadPage(Graphics g, Rectangle a, int y)
+    {
+        if (!Touchpad.There)
+        {
+            y = Group(g, a, y, new[] { Link(Gray, "\uEFA5", "Touchpad in Windows Settings", null, () => Apps.Open("ms-settings:devices-touchpad")) });
+            return Note(g, a, y, "Windows did not tell JanOS about a precision touchpad here. It does on Windows 11 24H2 and newer.");
+        }
+        bool two = Touchpad.Get(Touchpad.TwoFingerTap), corner = Touchpad.Get(Touchpad.Corner);
+        y = Section(g, a, y, "Point & Click");
+        y = Group(g, a, y, new[] {
+            Slider("tpspeed", "Tracking speed", Touchpad.Speed, 1, 20, null, v => Touchpad.Speed = v, "\uE962", "\uE962"),
+            Choice("Touch", "How light a touch counts", new[] { "Lightest", "Light", "Medium", "Firm" }, Touchpad.Touch, k => Touchpad.Touch = k),
+            Choice("Secondary click", "Opens the right-click menu", new[] { "Off", "Tap with Two Fingers", "Click in Bottom Right Corner", "Both" }, (two ? 1 : 0) + (corner ? 2 : 0),
+                k => { Touchpad.Set(Touchpad.TwoFingerTap, (k & 1) != 0); Touchpad.Set(Touchpad.Corner, (k & 2) != 0); }),
+            Toggle("Tap to click", "Tap with one finger", Touchpad.Get(Touchpad.Taps), v => Touchpad.Set(Touchpad.Taps, v)),
+            Toggle("Tap twice and drag", "To select or move things", Touchpad.Get(Touchpad.TapDrag), v => Touchpad.Set(Touchpad.TapDrag, v)) });
+        y = Section(g, a, y, "Scroll & Zoom");
+        y = Group(g, a, y, new[] {
+            Toggle("Scroll with two fingers", null, Touchpad.Get(Touchpad.Scroll), v => Touchpad.Set(Touchpad.Scroll, v)),
+            Toggle("Natural scrolling", "What is on the screen follows your fingers", !Touchpad.Get(Touchpad.Reversed), v => Touchpad.Set(Touchpad.Reversed, !v)),
+            Toggle("Zoom in or out", "Pinch with two fingers", Touchpad.Get(Touchpad.Zoom), v => Touchpad.Set(Touchpad.Zoom, v)) });
+        y = Section(g, a, y, "Pointer Control");
+        return Group(g, a, y, new[] {
+            Toggle("Keep the trackpad on with a mouse", null, Touchpad.Get(Touchpad.WithMouse), v => Touchpad.Set(Touchpad.WithMouse, v)),
+            Link(Gray, "\uEFA5", "More Gestures", "Windows Settings", () => Apps.Open("ms-settings:devices-touchpad")),
+            Link(Black, "\uE8FD", "Right-Click Menus", null, () => Go("menus")) });
+    }
+
+    int MenusPage(Graphics g, Rectangle a, int y)
+    {
+        y = Section(g, a, y, "Opening Them");
+        y = Group(g, a, y, new[] {
+            Toggle("JanOS menu on the desktop", "Shift with a right click shows Windows' own menu", Desk.On, v => Prefs.Set("desk_menu", v ? "1" : "0")),
+            Toggle("Control-click opens the menu", "In every app. Control-click then no longer chooses several files", Desk.CtrlClick, v => Prefs.Set("ctrl_click", v ? "1" : "0")),
+            Fact("With the keyboard", "Shift+F10, or the Menu key"),
+            Link(Gray, "\uEFA5", "Secondary click on the trackpad", null, () => Go("trackpad")) });
+        Func<string, string, string, Row> T = (t, sub, part) => Toggle(t, sub, FileMenu.Shows(part), v => FileMenu.Show(part, v));
+        y = Section(g, a, y, "Show in the Menu");
+        y = Group(g, a, y, new[] {
+#if !NOMEDIA
+            T("Share", "Windows' share sheet: mail, nearby PCs, apps", "share"),
+#endif
+            T("Tags", "Seven colors, also in the sidebar of Files", "tags"),
+            T("Copy To and Move To", null, "copyto"),
+            T("Common", "Copy Path, Cut, Hide, Delete Immediately", "common"),
+            T("Launch With", "Terminal, Notepad, code editors", "launch"),
+            T("Screen Capture", "On the desktop", "capture") });
+        y = Section(g, a, y, "Quick Actions");
+        return Group(g, a, y, new[] {
+            T("Rotate Left and Right", "Pictures; the file itself is turned", "rotate"),
+            T("Markup", "Opens the picture in Paint", "markup"),
+            T("Create PDF", "From one picture or several", "pdf"),
+            T("Convert Image", "To JPEG, PNG or TIFF", "convert") });
     }
 
     int Header(Graphics g, Rectangle a, int y, Color tile, string glyph, string t, string text)
@@ -8226,8 +15987,9 @@ class AskBox : Form
         bold = new Font("Segoe UI Semibold", S(16), GraphicsUnit.Pixel);
         small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
         int w = S(420);
-        textHeight = TextRenderer.MeasureText(text ?? "", font, new Size(w - S(56), 1000), TextFormatFlags.WordBreak).Height;
-        int h = S(150) + textHeight + (input > 0 ? S(54) : 0) + (input == 2 ? S(30) : 0) + (seconds > 0 ? S(22) : 0);
+        textHeight = TextRenderer.MeasureText(text ?? "", font, new Size(w - S(56), 1000), TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+        // the text begins at 110; under it 16 free, the buttons (34) and 20 to the edge
+        int h = S(180) + textHeight + (input > 0 ? S(54) : 0) + (input == 2 ? S(30) : 0) + (seconds > 0 ? S(22) : 0);
         ClientSize = new Size(w, h);
         if (input > 0)
         {
@@ -8352,14 +16114,889 @@ class AskBox : Form
     }
 }
 
+// ---------------------------------------------------------------- App Nap
+// An app whose windows have all been minimized for a minute, and that plays or records no sound, naps: Windows runs it
+// on the processor's low-power settings and takes memory from it first when memory runs short. It wakes at once when one
+// of its windows comes back. Nothing is closed and no priority is lowered, so downloads and messages go on.
+// Left alone: terminals, code and build tools, virtual machines, AI assistants, File Explorer, recorders - work goes on
+// there while they are minimized - and apps that manage this themselves. app_nap=0 turns it off.
+static class AppNap
+{
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessInformation(IntPtr h, int kind, int[] value, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessInformation(IntPtr h, int kind, int[] value, int size);
+    const int MemoryPriority = 0, PowerThrottling = 4;
+
+    static readonly HashSet<string> Never = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "explorer", "WindowsTerminal", "OpenConsole", "conhost", "cmd", "powershell", "pwsh", "wsl", "mintty", "alacritty", "putty", "WinSCP", "FileZilla",
+        "Code", "Cursor", "devenv", "MSBuild", "rider64", "idea64", "pycharm64", "studio64", "eclipse", "Unity", "UnrealEditor", "blender",
+        "VirtualBox", "VirtualBoxVM", "vmware", "vmware-vmx", "vmconnect", "mstsc", "Docker Desktop", "claude", "ChatGPT", "ollama app",
+        "obs64", "HandBrake", "CapCut", "Resolve", "Adobe Premiere Pro", "AfterFX", "Zoom", "ms-teams", "Discord", "Taskmgr" };
+
+    class Nap { public string Exe; public Dictionary<uint, int> Was = new Dictionary<uint, int>(); }      // process -> its memory priority from before
+    static readonly Dictionary<string, Nap> naps = new Dictionary<string, Nap>(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<IntPtr, DateTime> down = new Dictionary<IntPtr, DateTime>();              // minimized windows, and since when
+    static readonly Native.WinEventProc proc = OnEvent;
+    static readonly List<IntPtr> hooks = new List<IntPtr>();
+    static System.Windows.Forms.Timer clock;
+    static int wait = 60;
+    static string only;                                  // a test touches just this program
+
+    public static bool On { get { return Prefs.Get("app_nap", "1") != "0"; } }
+    public static int Count { get { return naps.Count; } }
+
+    // on JanOS Desktop's thread; again when the settings changed
+    public static void Follow()
+    {
+        if (!On) { Stop(); return; }
+        if (hooks.Count > 0) { return; }
+        clock = new System.Windows.Forms.Timer { Interval = 15000 };
+        clock.Tick += (s, e) => { try { Look(); } catch (Exception ex) { Log.Write("app nap: " + ex.Message); } };
+        hooks.Add(Native.SetWinEventHook(0x16, 0x17, IntPtr.Zero, proc, 0, 0, 2));
+        hooks.Add(Native.SetWinEventHook(3, 3, IntPtr.Zero, proc, 0, 0, 2));
+        Native.EnumWindows((h, l) => { if (Native.IsIconic(h) && Native.IsWindowVisible(h)) { down[h] = DateTime.UtcNow; } return true; }, IntPtr.Zero);
+        if (down.Count > 0) { clock.Start(); }
+    }
+
+    public static void Stop()
+    {
+        foreach (var h in hooks) { Native.UnhookWinEvent(h); }
+        hooks.Clear();
+        if (clock != null) { clock.Dispose(); clock = null; }
+        foreach (string exe in naps.Keys.ToList()) { Wake(exe); }
+        down.Clear();
+    }
+
+    static void OnEvent(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time)
+    {
+        if (h == IntPtr.Zero || clock == null) { return; }
+        if (ev == 0x16) { down[h] = DateTime.UtcNow; clock.Start(); return; }
+        down.Remove(h);
+        if (naps.Count == 0) { return; }
+        uint pid;
+        Native.GetWindowThreadProcessId(h, out pid);
+        string exe = Apps.ExeOfPid(pid);
+        if (exe != null) { Wake(exe); }
+    }
+
+    static void Look()
+    {
+        foreach (var h in down.Keys.Where(x => !Native.IsIconic(x)).ToList()) { down.Remove(h); }
+        if (down.Count == 0 && naps.Count == 0) { clock.Stop(); return; }
+        var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in down)
+        {
+            if ((DateTime.UtcNow - d.Value).TotalSeconds < wait) { continue; }
+            uint pid;
+            Native.GetWindowThreadProcessId(d.Key, out pid);
+            string exe = pid == 0 || pid == Apps.Self ? null : Apps.ExeOfPid(pid);
+            if (exe != null && !naps.ContainsKey(exe) && Fits(exe)) { due.Add(exe); }
+        }
+        if (due.Count == 0 && naps.Count == 0) { return; }
+        // an app with another window open is in use
+        Native.EnumWindows((h, l) =>
+        {
+            if (due.Count == 0 || Native.IsIconic(h) || !Apps.IsAppWindow(h)) { return true; }
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            string exe = Apps.ExeOfPid(pid);
+            if (exe != null) { due.Remove(exe); }
+            return true;
+        }, IntPtr.Zero);
+        var loud = Sound.Users();
+        if (loud == null) { return; }                    // Windows does not say who plays: nobody naps now
+        var names = new HashSet<string>(loud.Select(p => Apps.ExeOfPid(p)).Where(x => x != null), StringComparer.OrdinalIgnoreCase);
+        foreach (string exe in naps.Keys.Where(names.Contains).ToList()) { Wake(exe); }
+        foreach (string exe in due) { if (!names.Contains(exe)) { Sleep(exe); } }
+    }
+
+    static bool Fits(string exe)
+    {
+        // Windows' own parts, and Store apps (Windows puts those to sleep itself)
+        if (only != null) { return string.Equals(Path.GetFileNameWithoutExtension(exe), only, StringComparison.OrdinalIgnoreCase); }
+        return !Never.Contains(Path.GetFileNameWithoutExtension(exe)) && !exe.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase)
+            && exe.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) < 0;
+    }
+
+    static void Sleep(string exe)
+    {
+        var n = new Nap { Exe = exe };
+        foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exe)))
+        {
+            using (p)
+            {
+                uint pid = (uint)p.Id;
+                if (!string.Equals(Apps.ExeOfPid(pid), exe, StringComparison.OrdinalIgnoreCase)) { continue; }
+                IntPtr h = OpenProcess(0x1200, false, pid);                // set and limited query information
+                if (h == IntPtr.Zero) { continue; }
+                try
+                {
+                    var power = new[] { 1, 0, 0 };
+                    var memory = new[] { 5 };
+                    // one that sets its own (browsers do, for their background pages) is left as it is
+                    if (GetProcessInformation(h, PowerThrottling, power, 12) && power[1] != 0) { continue; }
+                    if (!GetProcessInformation(h, MemoryPriority, memory, 4)) { memory[0] = 5; }
+                    if (!SetProcessInformation(h, PowerThrottling, new[] { 1, 1, 1 }, 12)) { continue; }
+                    SetProcessInformation(h, MemoryPriority, new[] { Math.Min(memory[0], 2) }, 4);
+                    n.Was[pid] = memory[0];
+                }
+                finally { CloseHandle(h); }
+            }
+        }
+        naps[exe] = n;                                   // also when it had nothing to set, so it is not asked again and again
+        if (n.Was.Count > 0) { Log.Write("app nap: " + Path.GetFileName(exe) + " (" + n.Was.Count + ")"); }
+    }
+
+    static void Wake(string exe)
+    {
+        Nap n;
+        if (!naps.TryGetValue(exe, out n)) { return; }
+        naps.Remove(exe);
+        foreach (var w in n.Was)
+        {
+            if (!string.Equals(Apps.ExeOfPid(w.Key), exe, StringComparison.OrdinalIgnoreCase)) { continue; }     // gone, and its number belongs to another
+            IntPtr h = OpenProcess(0x1200, false, w.Key);
+            if (h == IntPtr.Zero) { continue; }
+            SetProcessInformation(h, PowerThrottling, new[] { 1, 0, 0 }, 12);
+            SetProcessInformation(h, MemoryPriority, new[] { w.Value }, 4);
+            CloseHandle(h);
+        }
+        if (n.Was.Count > 0) { Log.Write("app nap: " + Path.GetFileName(exe) + " is awake"); }
+    }
+
+    // a preview with -nap <program>, for tests
+    public static void Test(string program) { only = program; wait = 2; Follow(); if (clock != null) { clock.Interval = 1000; } }
+}
+
+// ---------------------------------------------------------------- JanOS Protect at work
+// A job of JanOS Protect (scan, defender, update, monthly, test, status), run by "janos protect <job> -Progress" with no
+// window. It writes lines that begin with @ (protect.ps1, Write-ProtectLine); ProtectJob keeps what they say, and
+// ProtectSheet draws it. The job goes on when its window is hidden; a notice says how it ended.
+class ProtectJob
+{
+    public class Item { public string Kind, Title, Text; }
+    public static ProtectJob Now;
+    public readonly string Name;
+    public string Phase = "", Title, Detail = "", Kind = "", Text = "";
+    public int Percent = -1, Checked, Bad, Odd;
+    public bool Running = true, Stopped;
+    public readonly DateTime Began = DateTime.Now;
+    readonly List<Item> items = new List<Item>();
+    Process process;
+    public event Action Changed;            // on a pool thread
+
+    public ProtectJob(string name) { Name = name; Title = Starting(name); }
+
+    static string Starting(string job)
+    {
+        switch (job)
+        {
+            case "scan": return "Checking your files";
+            case "defender": return "Windows Security quick scan";
+            case "update": return "Updating signatures";
+            case "monthly": return "Monthly security update";
+            case "test": return "Testing the shield";
+            default: return "Checking every part";
+        }
+    }
+
+    public List<Item> Items { get { lock (items) { return items.ToList(); } } }
+
+    public static ProtectJob Start(string name)
+    {
+        if (Now != null && Now.Running) { return Now; }
+        var j = Now = new ProtectJob(name);
+        ThreadPool.QueueUserWorkItem(_ => j.Run());
+        return j;
+    }
+
+    void Run()
+    {
+        string last = "";
+        try
+        {
+            using (var p = new Process { StartInfo = Program.JanOSCommand("protect " + Name + " -Progress") })
+            {
+                p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) { last = e.Data; } };
+                p.Start();
+                process = p;
+                p.BeginErrorReadLine();
+                string line;
+                while (!Stopped && (line = p.StandardOutput.ReadLine()) != null) { if (line.StartsWith("@")) { Read(line.Substring(1).Split('\t')); } else if (line.StartsWith("janos:")) { last = line.Substring(6).Trim(); } }
+                if (!Stopped) { p.WaitForExit(); }
+                process = null;
+            }
+        }
+        catch (Exception ex) { last = ex.Message; Log.Write("protect " + Name + ": " + ex.Message); }
+        if (Stopped) { return; }                    // Stop() said so already
+        Running = false;
+        if (Kind.Length == 0) { Kind = "warn"; Title = "It did not finish"; Text = last.Length > 0 ? last : "Try again, or see protect.log"; }
+        Shield.Forget();
+        Tell();
+        if (!ProtectSheet.Showing) { NoticeBoard.Add("JanOS Protect", Title, Text.Length > 0 ? Text : "Done", "settings:protect"); }
+    }
+
+    public void Read(string[] a)
+    {
+        int n;
+        Func<int, string> at = i => i < a.Length ? a[i] : "";
+        switch (a[0])
+        {
+            case "phase": Phase = at(1); Title = at(2); Detail = ""; Percent = -1; break;
+            case "p": if (int.TryParse(at(1), out n)) { Percent = Math.Min(100, n); } Detail = at(2); break;
+            case "n": if (int.TryParse(at(1), out n)) { Checked = n; } if (int.TryParse(at(2), out n)) { Bad = n; } if (int.TryParse(at(3), out n)) { Odd = n; } break;
+            case "item": lock (items) { if (items.Count < 200) { items.Add(new Item { Kind = at(1), Title = at(2), Text = at(3) }); } } break;
+            case "done": Kind = at(1); Title = at(2); Text = at(3); Percent = 100; break;
+            default: return;
+        }
+        Tell();
+    }
+
+    public void Tell() { var c = Changed; if (c != null) { try { c(); } catch (Exception) { } } }
+
+    public void Stop()
+    {
+        if (!Running) { return; }
+        Stopped = true;
+        bool defender = Phase == "defender" && (Name == "scan" || Name == "defender");
+        // what it started goes with it (Defender's scanner command keeps the output open, so nobody waits for that)
+        try
+        {
+            var p = process;
+            if (p != null)
+            {
+                int id = p.Id;
+                DateTime since = p.StartTime;
+                p.Kill();
+                foreach (var c in Process.GetProcessesByName("MpCmdRun")) { using (c) { try { if (ParentOf(c.Handle) == id && c.StartTime >= since) { c.Kill(); } } catch (Exception) { } } }
+            }
+        }
+        catch (Exception ex) { Log.Write("protect stop: " + ex.Message); }
+        // Defender scans in its own service: it is asked to stop too
+        if (defender)
+        {
+            try
+            {
+                var i = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Windows Defender\MpCmdRun.exe"), "-Scan -Cancel") { UseShellExecute = false, CreateNoWindow = true };
+                using (Process.Start(i)) { }
+            }
+            catch (Exception ex) { Log.Write("protect stop: " + ex.Message); }
+        }
+        Running = false;
+        Kind = "info"; Title = "Stopped"; Text = "What was done before that stays as it is";
+        Tell();
+    }
+
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int kind, IntPtr[] info, int size, out int used);
+
+    static int ParentOf(IntPtr process)
+    {
+        var info = new IntPtr[6];
+        int used;
+        return NtQueryInformationProcess(process, 0, info, IntPtr.Size * 6, out used) == 0 ? info[5].ToInt32() : 0;
+    }
+
+    // for pictures of a preview: every state without running anything
+    public static void Sample(string name)
+    {
+        var j = Now = new ProtectJob(name.Split('-')[0]);
+        if (name.EndsWith("-done") || name.EndsWith("-bad"))
+        {
+            bool bad = name.EndsWith("-bad");
+            if (j.Name == "status") { foreach (string s in new[] { "Shield", "Signatures", "Signed updates", "Monthly update", "Last scan", "Microsoft Defender", "Behavior monitor", "Defender updates", "Firewall", "Quarantine", "Allowed by you", "Audit log" }) { j.Read(new[] { "item", s == "Signed updates" ? "info" : "ok", s, "On, and a longer text to see where it ends" }); } }
+            else { j.Read(new[] { "item", bad ? "bad" : "ok", bad ? "invoice.pdf.exe" : "Your files", bad ? "Sample, moved to the quarantine" : "Checked 2253 programs in your folders: 0 known malware, 0 suspicious, 32 from the internet without a signature" }); j.Read(new[] { "item", "ok", "Microsoft Defender", "No threats" }); }
+            j.Read(new[] { "done", bad ? "bad" : "ok", bad ? "Threats were found" : "No threats found", bad ? "1 moved to the quarantine" : "2253 programs checked" });
+            j.Running = false;
+        }
+        else { j.Read(new[] { "phase", "files", j.Title }); j.Read(new[] { "p", "42", "a-program-with-a-rather-long-name-that-does-not-fit-here-1.2.3-setup.exe" }); j.Read(new[] { "n", "946", "0", "1" }); }
+    }
+}
+
+// The window of the job: a shield in a ring that fills, what is being looked at, and what was found.
+class ProtectSheet : Form
+{
+    static ProtectSheet open;
+    static readonly Color Green = Color.FromArgb(52, 199, 89), Red = Color.FromArgb(255, 59, 48), Orange = Color.FromArgb(255, 149, 0), Gray = Color.FromArgb(142, 142, 147);
+    readonly float scale;
+    readonly ProtectJob job;
+    readonly Font font, bold, small;
+    readonly Anim ring = new Anim(0), tall = new Anim(), pop = new Anim(0);
+    readonly Func<bool> step;
+    readonly int began = Environment.TickCount;
+    Rectangle first, second, listArea;
+    int listHeight, scroll;
+    bool ended;
+    Point mouse = new Point(-1, -1);
+
+    public static bool Showing { get { var o = open; return o != null && !o.IsDisposed && o.Visible; } }
+
+    public static void Run(Form owner, float scale, string name)
+    {
+        var j = ProtectJob.Now;
+        if (Showing) { if (open.job.Running) { open.Activate(); return; } open.Close(); }
+        if (j == null || !j.Running) { j = ProtectJob.Start(name); }        // one that is still at work comes back instead
+        open = new ProtectSheet(j, scale);
+        open.Show(owner);
+    }
+
+    public static bool Picture(string file, string sample, float scale)
+    {
+        ProtectJob.Sample(sample);
+        using (var f = new ProtectSheet(ProtectJob.Now, scale))
+        {
+            f.ring.Set(ProtectJob.Now.Percent); f.pop.Set(ProtectJob.Now.Running ? 0 : 1);
+            f.Measure(true);
+            using (var img = new Bitmap(f.ClientSize.Width, f.ClientSize.Height)) using (var g = Graphics.FromImage(img)) { f.Draw(g); img.Save(file, ImageFormat.Png); }
+        }
+        return true;
+    }
+
+    ProtectSheet(ProtectJob job, float scale)
+    {
+        this.job = job; this.scale = scale;
+        Text = "JanOS Protect";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.CenterParent;
+        ShowInTaskbar = false;
+        KeyPreview = true;
+        DoubleBuffered = true;
+        BackColor = Back;
+        font = new Font("Segoe UI", S(14), GraphicsUnit.Pixel);
+        bold = new Font("Segoe UI Semibold", S(19), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI", S(12.5f), GraphicsUnit.Pixel);
+        ended = !job.Running;
+        Measure(true);
+        job.Changed += OnJob;
+        step = () =>
+        {
+            if (IsDisposed || !Visible) { return false; }
+            if (tall.Moving || ClientSize.Height != (int)tall.Value) { Resize2((int)tall.Value); }
+            Invalidate();
+            return job.Running && !Motion.Reduced || ring.Moving || tall.Moving || pop.Moving;
+        };
+    }
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+    static Color Back { get { return Theme.Dark ? Color.FromArgb(40, 40, 44) : Color.FromArgb(246, 246, 248); } }
+    static Color Ink { get { return Theme.Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30); } }
+    static Color Dim { get { return Theme.Dark ? Color.FromArgb(160, 160, 166) : Color.FromArgb(110, 110, 116); } }
+    static Color Soft { get { return Theme.Dark ? Color.FromArgb(58, 58, 63) : Color.FromArgb(226, 226, 231); } }
+
+    static Color Of(string kind) { return kind == "ok" ? Green : kind == "bad" ? Red : kind == "warn" ? Orange : Gray; }
+    static string Sign(string kind) { return kind == "ok" ? "\uE73E" : kind == "bad" ? "\uE711" : kind == "warn" ? "\uE7BA" : "\uE946"; }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; return cp; } }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int round = 2, dark = Theme.Dark ? 1 : 0;
+        Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);
+        Native.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
+    }
+
+    protected override void OnShown(EventArgs e) { base.OnShown(e); OnJob(); Motion.Run(step); }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        job.Changed -= OnJob;
+        if (open == this) { open = null; }
+        base.OnFormClosed(e);
+        foreach (var f in new[] { font, bold, small }) { f.Dispose(); }
+        if (Owner != null && !Owner.IsDisposed) { Owner.Invalidate(); Owner.Activate(); }
+    }
+
+    void OnJob()
+    {
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed) { return; }
+                ring.Go(Math.Max(0, job.Percent), 350);
+                if (!job.Running && !ended) { ended = true; pop.Set(0); pop.Go(1, 520, true); }
+                Measure(false);
+                Motion.Run(step);
+            }));
+        }
+        catch (Exception) { }                // the window is not there yet, or gone
+    }
+
+    // ---- sizes
+    int ItemHeight(ProtectJob.Item it, int w)
+    {
+        if (job.Name == "status") { return S(32); }
+        int t = it.Text.Length == 0 ? 0 : TextRenderer.MeasureText(it.Text, small, new Size(w - S(58), 1000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+        return S(32) + t;
+    }
+
+    void Measure(bool now)
+    {
+        int w = S(460);
+        listHeight = 0;
+        foreach (var it in job.Items) { listHeight += ItemHeight(it, w - S(48)); }
+        int room = Math.Max(S(120), (int)(Displays.Free(Displays.Here).Height * 0.86) - S(330));
+        int list = Math.Min(listHeight, room);
+        int h = S(236) + (list > 0 ? list + S(28) : 0) + S(64);
+        if (now || Motion.Reduced) { tall.Set(h); Resize2(h); ClientSize = new Size(w, h); } else { tall.Go(h, 260); }
+    }
+
+    // it grows from its middle, and stays on the screen
+    void Resize2(int h)
+    {
+        int d = h - ClientSize.Height;
+        if (d == 0) { return; }
+        var area = Screen.FromPoint(Location).WorkingArea;
+        int y = Visible ? Math.Max(area.Top + S(8), Math.Min(area.Bottom - h - S(8), Top - d / 2)) : Top;
+        SetBounds(Left, y, Width, h);
+    }
+
+    // ---- the keyboard and the pointer
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape || keyData == Keys.Enter) { Close(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); mouse = e.Location; Cursor = first.Contains(mouse) || second.Contains(mouse) ? Cursors.Hand : Cursors.Default; Invalidate(); }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        scroll = Math.Max(0, Math.Min(Math.Max(0, listHeight - listArea.Height), scroll - e.Delta / 2));
+        Invalidate();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) { return; }
+        if (first.Contains(e.Location)) { Close(); }
+        else if (second.Contains(e.Location)) { if (job.Running) { job.Stop(); } else { Close(); Apps.Open("windowsdefender:"); } }
+        else if (e.Y < S(200)) { Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero); }
+    }
+
+    // ---- drawing
+    protected override void OnPaint(PaintEventArgs e) { Draw(e.Graphics); }
+
+    void Draw(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        int w = ClientSize.Width, h = ClientSize.Height;
+        g.Clear(Back);
+        DrawShield(g, new RectangleF((w - S(112)) / 2f, S(26), S(112), S(112)));
+        var mid = TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+        TextRenderer.DrawText(g, job.Running ? job.Title + "\u2026" : job.Title, bold, new Rectangle(S(24), S(150), w - S(48), S(28)), Ink, mid);
+        string detail = job.Running ? job.Detail : job.Text;
+        TextRenderer.DrawText(g, detail, small, new Rectangle(S(30), S(180), w - S(60), S(20)), Dim, mid | (job.Running ? TextFormatFlags.PathEllipsis : 0));
+        if (job.Running)
+        {
+            int secs = (int)(DateTime.Now - job.Began).TotalSeconds;
+            string time = secs / 60 + ":" + (secs % 60).ToString("00", CultureInfo.InvariantCulture);
+            string line = job.Checked > 0 && job.Phase == "files" ? job.Checked.ToString("N0", CultureInfo.CurrentCulture) + " checked  \u00B7  " + job.Bad + " bad  \u00B7  " + job.Odd + " unusual  \u00B7  " + time : time;
+            TextRenderer.DrawText(g, line, small, new Rectangle(S(30), S(204), w - S(60), S(20)), Dim, mid);
+        }
+        int bottom = h - S(64);
+        listArea = new Rectangle(S(24), S(236), w - S(48), Math.Max(0, bottom - S(236) - S(12)));
+        if (listHeight > 0 && listArea.Height > S(20)) { DrawList(g); }
+        int bh = S(34), gap = S(12);
+        bool two = job.Running || job.Name == "defender" || job.Name == "status" || job.Kind == "bad";
+        int bw = two ? (w - S(48) - gap) / 2 : S(200);
+        second = two ? new Rectangle(S(24), h - bh - S(18), bw, bh) : Rectangle.Empty;
+        first = new Rectangle(two ? second.Right + gap : (w - bw) / 2, h - bh - S(18), bw, bh);
+        if (two) { Btn(g, second, job.Running ? "Stop" : "Open Windows Security", false); }
+        Btn(g, first, job.Running ? "Hide" : "Done", !job.Running);
+        using (var p = new Pen(Theme.Dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0))) { g.DrawRectangle(p, 0, 0, w - 1, h - 1); }
+    }
+
+    void DrawList(Graphics g)
+    {
+        var card = new Rectangle(listArea.X, listArea.Y, listArea.Width, Math.Min(listArea.Height, listHeight + S(8)));
+        using (var path = Theme.Round(card, S(12))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(52, 52, 57) : Color.White)) { g.FillPath(b, path); }
+        var old = g.Clip;
+        g.SetClip(new Rectangle(card.X, card.Y + S(3), card.Width, card.Height - S(6)));
+        scroll = Math.Max(0, Math.Min(scroll, Math.Max(0, listHeight + S(8) - card.Height)));
+        int y = card.Y + S(4) - scroll;
+        bool rows = job.Name == "status";
+        foreach (var it in job.Items)
+        {
+            int ih = ItemHeight(it, listArea.Width);
+            if (y + ih > card.Y && y < card.Bottom)
+            {
+                var dot = new RectangleF(card.X + S(14), y + S(7), S(18), S(18));
+                using (var b = new SolidBrush(Of(it.Kind))) { g.FillEllipse(b, dot); }
+                Mark(g, Sign(it.Kind), S(10), Color.White, dot);
+                var clip = TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.NoPrefix;
+                int tx = card.X + S(42);
+                if (rows)
+                {
+                    TextRenderer.DrawText(g, it.Title, font, new Rectangle(tx, y, S(140), ih), Ink, clip | TextFormatFlags.VerticalCenter);
+                    TextRenderer.DrawText(g, it.Text, small, new Rectangle(tx + S(140), y, card.Right - S(12) - tx - S(140), ih), Dim, clip | TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.EndEllipsis);
+                }
+                else
+                {
+                    TextRenderer.DrawText(g, it.Title, font, new Rectangle(tx, y + S(5), card.Right - S(12) - tx, S(22)), Ink, clip | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, it.Text, small, new Rectangle(tx, y + S(25), listArea.Width - S(58), ih - S(26)), Dim, clip | TextFormatFlags.WordBreak);
+                }
+            }
+            y += ih;
+        }
+        g.Clip = old;
+    }
+
+    static void Mark(Graphics g, string sign, float size, Color c, RectangleF r)
+    {
+        var hint = g.TextRenderingHint;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        using (var f = new Font(Glyphs.IconFont, size, GraphicsUnit.Pixel)) using (var b = new SolidBrush(c))
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(sign, f, b, new RectangleF(r.X, r.Y + size * 0.04f, r.Width, r.Height), fmt); }
+        g.TextRenderingHint = hint;
+    }
+
+    // the ring: filled as far as the job is, or a part that goes round when nobody knows how long it takes
+    void DrawShield(Graphics g, RectangleF r)
+    {
+        double t = (Environment.TickCount - began) / 1000.0;
+        bool still = Motion.Reduced;
+        Color c = job.Running ? Theme.Accent : Of(job.Kind);
+        float thick = S(6);
+        var ro = RectangleF.Inflate(r, -thick / 2, -thick / 2);
+        using (var p = new Pen(Soft, thick)) { g.DrawEllipse(p, ro); }
+        using (var p = new Pen(c, thick) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            if (!job.Running) { g.DrawEllipse(p, ro); }
+            else if (job.Percent >= 0) { g.DrawArc(p, ro, -90, Math.Max(2, 3.6f * ring.Value)); }
+            else { g.DrawArc(p, ro, still ? -90 : (float)(t * 250 % 360), still ? 90 : (float)(70 + 45 * Math.Sin(t * 2.4))); }
+        }
+        // the shield, softly breathing while it works
+        float k = job.Running && !still ? 1 + 0.025f * (float)Math.Sin(t * 3) : 1;
+        if (!job.Running) { k = 0.8f + 0.2f * pop.Value; }
+        float sw = r.Width * 0.46f * k, sh = r.Height * 0.54f * k;
+        var s = new RectangleF(r.X + (r.Width - sw) / 2, r.Y + (r.Height - sh) / 2 + S(1), sw, sh);
+        using (var path = ShieldPath(s))
+        {
+            using (var b = new LinearGradientBrush(RectangleF.Inflate(s, 1, 1), Glyphs.Lighter(c, 0.28f), c, LinearGradientMode.Vertical)) { g.FillPath(b, path); }
+            if (job.Running && !still)
+            {
+                var old = g.Clip;
+                g.SetClip(path, CombineMode.Intersect);
+                bool down = job.Name == "update" || job.Name == "monthly";
+                if (down)
+                {
+                    // an arrow that comes down again and again
+                    float a = (float)(t * 0.9 % 1), y = s.Y - s.Height * 0.55f + a * s.Height * 1.35f;
+                    Mark(g, "\uE74B", s.Width * 0.6f, Color.White, new RectangleF(s.X, y, s.Width, s.Height * 0.8f));
+                }
+                else
+                {
+                    // a light that goes over it, up and down
+                    float a = (float)(0.5 - 0.5 * Math.Cos(t * 2.6)), y = s.Y + a * s.Height, band = s.Height * 0.30f;
+                    var lr = new RectangleF(s.X - 1, y - band, s.Width + 2, band * 2);
+                    using (var b = new LinearGradientBrush(lr, Color.Transparent, Color.Transparent, LinearGradientMode.Vertical))
+                    {
+                        b.InterpolationColors = new ColorBlend { Colors = new[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(150, 255, 255, 255), Color.FromArgb(0, 255, 255, 255) }, Positions = new[] { 0f, 0.5f, 1f } };
+                        g.FillRectangle(b, RectangleF.Inflate(lr, 0, -1));
+                    }
+                    using (var p = new Pen(Color.FromArgb(230, 255, 255, 255), Math.Max(1.5f, S(2)))) { g.DrawLine(p, s.X, y, s.Right, y); }
+                }
+                g.Clip = old;
+            }
+            else { Mark(g, job.Running ? "\uE721" : Sign(job.Kind), s.Width * 0.5f, Color.White, new RectangleF(s.X, s.Y - s.Height * 0.04f, s.Width, s.Height)); }
+        }
+    }
+
+    static GraphicsPath ShieldPath(RectangleF r)
+    {
+        var p = new GraphicsPath();
+        float x = r.X, y = r.Y, w = r.Width, h = r.Height;
+        p.AddBezier(x + w * 0.5f, y, x + w * 0.66f, y + h * 0.10f, x + w * 0.82f, y + h * 0.14f, x + w, y + h * 0.15f);
+        p.AddBezier(x + w, y + h * 0.15f, x + w * 1.02f, y + h * 0.62f, x + w * 0.86f, y + h * 0.86f, x + w * 0.5f, y + h);
+        p.AddBezier(x + w * 0.5f, y + h, x + w * 0.14f, y + h * 0.86f, x - w * 0.02f, y + h * 0.62f, x, y + h * 0.15f);
+        p.AddBezier(x, y + h * 0.15f, x + w * 0.18f, y + h * 0.14f, x + w * 0.34f, y + h * 0.10f, x + w * 0.5f, y);
+        p.CloseFigure();
+        return p;
+    }
+
+    void Btn(Graphics g, Rectangle r, string t, bool primary)
+    {
+        Color c = primary ? Theme.Accent : (Theme.Dark ? Color.FromArgb(70, 70, 76) : Color.FromArgb(226, 226, 230));
+        if (r.Contains(mouse)) { c = Glyphs.Lighter(c, 0.1f); }
+        using (var path = Theme.Round(r, S(9))) using (var b = new SolidBrush(c)) { g.FillPath(b, path); }
+        TextRenderer.DrawText(g, t, font, r, primary ? Color.White : Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+    }
+}
+
+// ---------------------------------------------------------------- banners
+// JanOS's own notices slide in at the top right, like on a Mac: a click opens what it is about, a swipe to the right (or
+// the cross) puts it away, and it leaves by itself. Every notice also stays in Notification Center. Not shown in a Focus,
+// with notifications off, or over a full-screen app or presentation (banners=0: Windows' own banners instead).
+class Banner : Form
+{
+    static readonly List<Banner> shown = new List<Banner>();
+    static readonly Queue<NoticeBoard.Item> waiting = new Queue<NoticeBoard.Item>();
+    static Control home;
+    static float scale;
+    static Action<string> settings;
+    static DateTime latest = DateTime.Now;
+    const int Stay = 6000;
+
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern bool PlaySound(string name, IntPtr module, uint flags);
+
+    public static bool On { get { return Prefs.Get("banners", "1") != "0"; } }
+
+    public static void Start(Control main, float factor, Action<string> openSettings)
+    {
+        home = main; scale = factor; settings = openSettings;
+        NoticeBoard.Changed += () => { try { home.BeginInvoke(new Action(Look)); } catch (Exception) { } };
+    }
+
+    static bool Quiet()
+    {
+        int state;
+        // 2: a full-screen app, 3: a full-screen game, 4: presenting
+        return !On || Notify.FocusOn || !Notify.Allowed || (SHQueryUserNotificationState(out state) == 0 && state >= 2 && state <= 4);
+    }
+
+    static void Look()
+    {
+        var news = NoticeBoard.All().Where(i => i.When > latest).OrderBy(i => i.When).ToList();
+        if (news.Count == 0) { return; }
+        latest = news[news.Count - 1].When;
+        if (Quiet()) { return; }
+        // the timer and screenshots have a picture of their own already
+        foreach (var n in news.Where(i => i.App != "Clock" && i.App != "Screenshot")) { waiting.Enqueue(n); }
+        while (waiting.Count > 3) { waiting.Dequeue(); }
+        Next(true);
+    }
+
+    static void Next(bool sound)
+    {
+        bool any = false;
+        while (waiting.Count > 0 && shown.Count < 3) { var b = new Banner(waiting.Dequeue()); shown.Add(b); b.Place(); b.Appear(); any = true; }
+        if (any && sound && Notify.Global("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND")) { PlaySound("Notification.Default", IntPtr.Zero, 0x10000 | 0x1 | 0x2); }
+    }
+
+    readonly NoticeBoard.Item item;
+    readonly Anim slide = new Anim(1), row = new Anim();       // 1: outside at the right; 0: in place
+    readonly System.Windows.Forms.Timer leave = new System.Windows.Forms.Timer { Interval = Stay };
+    readonly Func<bool> step;
+    Bitmap picture;
+    bool over, down, going;
+    int downX, moved, wheel;
+    Rectangle card, cross;
+
+    Banner(NoticeBoard.Item item)
+    {
+        this.item = item;
+        Text = "JanOS Notification";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        leave.Tick += (s, e) => { leave.Stop(); if (!over && !down) { Go(); } };
+        step = () =>
+        {
+            if (IsDisposed) { return false; }
+            Put();
+            if (going && !slide.Moving) { Gone(); return false; }
+            return slide.Moving || row.Moving;
+        };
+        Paint2();
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x8; return cp; } }
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    static int S(float v) { return (int)Math.Round(v * scale); }
+
+    public static bool Picture(string file, float factor)
+    {
+        scale = factor;
+        using (var b = new Banner(new NoticeBoard.Item { App = "JanOS Protect", Title = "December 2026 security update", Text = "Done. This PC has the newest protection lists, from JanOS and from Microsoft Defender.", When = DateTime.Now, Open = "" }))
+        using (var img = new Bitmap(b.picture.Width, b.picture.Height)) using (var g = Graphics.FromImage(img)) { b.over = true; b.Paint2(); g.Clear(Color.SteelBlue); g.DrawImage(b.picture, 0, 0); img.Save(file, ImageFormat.Png); }
+        return true;
+    }
+
+    void Paint2()
+    {
+        bool dark = Theme.Dark;
+        Color ink = dark ? Color.FromArgb(242, 242, 244) : Color.FromArgb(28, 28, 30), dim = dark ? Color.FromArgb(178, 178, 184) : Color.FromArgb(92, 92, 98);
+        int pad = S(12), w = S(356);
+        using (var bold = new Font("Segoe UI Semibold", S(13.5f), GraphicsUnit.Pixel))
+        using (var small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel))
+        using (var tiny = new Font("Segoe UI", S(11.5f), GraphicsUnit.Pixel))
+        using (var fmt = new StringFormat { Trimming = StringTrimming.EllipsisWord })
+        using (var one = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter })
+        {
+            int th;
+            using (var m = Graphics.FromHwnd(IntPtr.Zero)) { th = Math.Min((int)Math.Ceiling(small.GetHeight(m) * 3), (int)Math.Ceiling(m.MeasureString(item.Text, small, w - S(74), fmt).Height)); }
+            int h = Math.Max(S(64), S(36) + th + S(8));
+            card = new Rectangle(pad, pad, w, h);
+            cross = new Rectangle(pad - S(7), pad - S(7), S(22), S(22));
+            var b = new Bitmap(w + pad * 2, h + pad * 2 + S(4), PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                for (int i = pad; i > 0; i -= Math.Max(1, S(2)))
+                {
+                    var r = RectangleF.Inflate(card, i, i); r.Y += S(3);
+                    using (var p = Theme.Round(r, S(18) + i)) using (var br = new SolidBrush(Color.FromArgb(7, 0, 0, 0))) { g.FillPath(br, p); }
+                }
+                using (var p = Theme.Round(card, S(18)))
+                {
+                    using (var br = new SolidBrush(dark ? Color.FromArgb(246, 48, 48, 52) : Color.FromArgb(246, 250, 250, 252))) { g.FillPath(br, p); }
+                    using (var pen = new Pen(dark ? Color.FromArgb(60, 255, 255, 255) : Color.FromArgb(30, 0, 0, 0))) { g.DrawPath(pen, p); }
+                }
+                string glyph; Color tile;
+                NotificationCenter.AppLook(item, out glyph, out tile);
+                Glyphs.Tile(g, new Rectangle(card.X + S(12), card.Y + (h - S(38)) / 2, S(38), S(38)), tile, glyph);
+                using (var br = new SolidBrush(ink)) { g.DrawString(item.Title, bold, br, new RectangleF(card.X + S(60), card.Y + S(10), w - S(112), S(22)), one); }
+                using (var br = new SolidBrush(dim))
+                {
+                    g.DrawString("now", tiny, br, new PointF(card.Right - S(38), card.Y + S(12)));
+                    g.DrawString(item.Text, small, br, new RectangleF(card.X + S(60), card.Y + S(31), w - S(74), th + S(3)), fmt);
+                }
+                if (over)
+                {
+                    using (var br = new SolidBrush(dark ? Color.FromArgb(96, 96, 102) : Color.FromArgb(228, 228, 233))) { g.FillEllipse(br, cross); }
+                    using (var pen = new Pen(ink, Math.Max(1.4f, S(1.6f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    {
+                        float cx = cross.X + cross.Width / 2f, cy = cross.Y + cross.Height / 2f, k = S(4);
+                        g.DrawLine(pen, cx - k, cy - k, cx + k, cy + k); g.DrawLine(pen, cx + k, cy - k, cx - k, cy + k);
+                    }
+                }
+            }
+            if (picture != null) { picture.Dispose(); }
+            picture = b;
+        }
+    }
+
+    // one under the other, below the menu bar
+    void Place()
+    {
+        int y = Displays.Free(Displays.Main).Top + S(2);
+        foreach (var b in shown) { if (b == this) { break; } y += b.picture.Height - S(12); }
+        row.Go(y, 260);
+        if (!Motion.Reduced) { Motion.Run(step); } else if (Visible) { Put(); }
+    }
+
+    void Appear() { Put(); Show(); Put(); slide.Go(0, 420, true); Motion.Run(step); leave.Start(); }
+
+    void Put()
+    {
+        var area = Displays.Free(Displays.Main);
+        int x = area.Right - picture.Width - S(2) + (int)((picture.Width + S(10)) * slide.Value) + Math.Max(0, moved);
+        Layered.Apply(this, picture, new Point(x, (int)row.Value));
+    }
+
+    void Go() { if (going) { return; } going = true; leave.Stop(); slide.Go(1, 260); Motion.Run(step); }
+
+    void Gone()
+    {
+        shown.Remove(this);
+        leave.Dispose();
+        if (picture != null) { picture.Dispose(); picture = null; }
+        Dispose();
+        foreach (var b in shown) { b.Place(); }
+        Next(false);
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (going) { return; } over = true; leave.Stop(); Paint2(); Put(); }
+
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (going || down) { return; } over = false; Paint2(); Put(); leave.Interval = 2500; leave.Start(); }
+
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { down = true; downX = Cursor.Position.X; moved = 0; } }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!down || going) { return; }
+        moved = Cursor.Position.X - downX;
+        if (moved > S(4)) { Put(); }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (!down || going) { return; }
+        down = false;
+        int m = moved;
+        moved = Math.Max(0, moved);
+        if (cross.Contains(e.Location) || m > S(70)) { Go(); return; }
+        moved = 0;
+        Put();
+        if (m > S(6)) { return; }
+        string o = item.Open ?? "";
+        Go();
+        if (o.StartsWith("settings:", StringComparison.OrdinalIgnoreCase)) { if (settings != null) { settings(o.Substring(9)); } return; }   // that page's notices are seen then, the others are not
+        NoticeBoard.MarkSeen();
+        if (o.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) { Apps.Open(o); }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; }                // a click does not take the keyboard from the app
+        if (m.Msg == 0x20E)                                                     // two fingers to the right
+        {
+            wheel += (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+            if (Math.Abs(wheel) >= 120) { wheel = 0; Go(); }
+            m.Result = new IntPtr(1);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+}
+
+// The files JanOS Protect took away (protect\quarantine, one note each).
+static class Quarantine
+{
+    public class Kept { public string Id, Name, From, Reason, When; }
+
+    static string Field(string json, string name)
+    {
+        var m = Regex.Match(json, "\"" + name + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        return m.Success ? Regex.Replace(m.Groups[1].Value, @"\\(u[0-9a-fA-F]{4}|.)", x => { string v = x.Groups[1].Value; return v[0] == 'u' ? ((char)Convert.ToInt32(v.Substring(1), 16)).ToString() : v == "n" || v == "r" || v == "t" ? " " : v; }) : "";
+    }
+
+    public static List<Kept> List()
+    {
+        var l = new List<Kept>();
+        string dir = Path.Combine(Path.GetDirectoryName(Prefs.FilePath), @"protect\quarantine");
+        try
+        {
+            if (!Directory.Exists(dir)) { return l; }
+            foreach (string f in Directory.GetFiles(dir, "*.json"))
+            {
+                string id = Path.GetFileNameWithoutExtension(f);
+                if (!Regex.IsMatch(id, @"^\d{14}-[0-9a-f]{8}$") || !File.Exists(Path.Combine(dir, id + ".quarantined"))) { continue; }
+                string j = File.ReadAllText(f);
+                l.Add(new Kept { Id = id, Name = Field(j, "name"), From = Field(j, "from"), Reason = Field(j, "reason"), When = Field(j, "when") });
+            }
+        }
+        catch (Exception ex) { Log.Write("quarantine: " + ex.Message); }
+        return l.OrderByDescending(x => x.When).ToList();
+    }
+}
+
 static class Program
 {
     static MenuBar bar;
     static string settingsPage;
     static string controlView = "main";
+    static bool noticesTest;
+    static string protectTest;
+    static string napTest;
+    static int dockTo;
+    static string plug, lockTest, lockLive;
     // -hidden (with -preview): nothing on the screen and no focus taken; for pictures of JanOS Settings while someone uses the PC
-    public static bool Hidden, MotionTest;
-    static Genie minimizer;
+    public static bool Hidden, MotionTest, ButtonsTest, KeysTest;   // KeysTest (-keys): a preview that listens to the Windows key too
+    static string appsText, filesPlace, lookAt;
+    static bool overviewTest;
+    public static bool GenieTest, DeskTest;       // DeskTest (-desk): a preview that shows JanOS's menu on the desktop
     static Point previewClick = new Point(-1, -1);   // a preview's -click x,y: a click in JanOS Settings, then the picture 12 s later
 
     [STAThread]
@@ -8389,10 +17026,28 @@ static class Program
             else if (args[i] == "-after" && i + 1 < args.Length) { int.TryParse(args[++i], out after); }
             else if (args[i] == "-shot" && i + 1 < args.Length) { shot = args[++i]; }
             else if (args[i] == "-menu") { menu = true; }
+            else if (args[i] == "-notices") { noticesTest = true; }
+            else if (args[i] == "-nap" && i + 1 < args.Length) { napTest = args[++i]; }
+            else if (args[i] == "-protect" && i + 1 < args.Length) { protectTest = args[++i]; }     // a picture of a job's window, or "banner"
+            else if (args[i] == "-screens" && i + 1 < args.Length) { Displays.Pretend(args[++i]); }      // pretended screens
+            else if (args[i] == "-plug" && i + 1 < args.Length) { plug = args[++i]; }        // other pretended screens a moment later
+            else if (args[i] == "-dockto" && i + 1 < args.Length) { int.TryParse(args[++i], out dockTo); }
+            else if (args[i] == "-keys") { KeysTest = true; }
+            else if (args[i] == "-buttons") { ButtonsTest = true; }
+            else if (args[i] == "-desk") { DeskTest = true; }
+            else if (args[i] == "-strips" && i + 1 < args.Length) { int.TryParse(args[++i], out Genie.StripCount); }
+            else if (args[i] == "-overview") { overviewTest = true; }
+            else if (args[i] == "-apps") { appsText = i + 1 < args.Length && !args[i + 1].StartsWith("-") ? args[++i] : ""; }
+            else if (args[i] == "-files" && i + 1 < args.Length) { filesPlace = args[++i]; }
+            else if (args[i] == "-look" && i + 1 < args.Length) { lookAt = args[++i]; }
             else if (args[i] == "-control") { controls = true; if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) { controlView = args[++i]; } }
             else if (args[i] == "-hidden") { Hidden = true; }
-            else if (args[i] == "-genie") { genie = true; }
+            else if (args[i] == "-genie") { genie = GenieTest = true; }
             else if (args[i] == "-motion") { MotionTest = true; }
+            else if (args[i] == "-guard" && i + 2 < args.Length) { return Locker.Guard(args[i + 1], args[i + 2], i + 3 < args.Length); }     // while the lock screen is up
+            else if (args[i] == "-lock" && i + 1 < args.Length) { lockTest = args[++i]; }      // a picture of the lock screen; nothing is locked
+            else if (args[i] == "-pin" && i + 1 < args.Length) { LockData.Pretend(args[++i]); Locker.Testing = true; }      // for a picture of the page with a PIN set
+            else if (args[i] == "-locklive" && i + 1 < args.Length) { lockLive = args[++i]; }
             else if (args[i] == "-restore") { ShowTaskbar(true); return 0; }
             else if (args[i] == "-icons" && i + 1 < args.Length) { return DesktopIcons(args[i + 1] == "show"); }
         }
@@ -8416,6 +17071,7 @@ static class Program
             Theme.Load();
             float scale;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) { scale = g.DpiY / 96f; }
+            FilesWindow.UiScale = scale;
             bar = new MenuBar(preview > 0, scale);
             var dock = new DockBar(preview > 0, scale);
             bar.DockWindow = dock;
@@ -8428,6 +17084,10 @@ static class Program
                 Application.ApplicationExit += (s, e) => { ShowTaskbar(true); Screens.Reset(); Log.Write("quit"); };
                 Screens.Follow(true);
                 Notify.Follow();
+                // the apps are read a little after sign-in, when the PC is quieter, so the Apps grid opens at once
+                var warm = new System.Windows.Forms.Timer { Interval = 12000 };
+                warm.Tick += (s, e) => { warm.Stop(); warm.Dispose(); AppsGrid.Warm(scale); AppIndex.Refresh(); };
+                warm.Start();
             }
             // janos sets this event to make it quit cleanly (a preview has its own, for tests)
             var quit = new EventWaitHandle(false, EventResetMode.ManualReset, preview > 0 ? @"Local\JanOSDesktopPreviewQuit" : @"Local\JanOSDesktopQuit");
@@ -8447,9 +17107,13 @@ static class Program
             };
             if (bar.IsHandleCreated) { watch(); } else { bar.HandleCreated += (s, e) => watch(); }
             if (!Hidden) { dock.Show(); }
-            else if (DockBar.PictureFile != null) { dock.TestPicture(); }   // hidden: drawn off-screen for its picture only
+            else if (DockBar.PictureFile != null || Displays.Pretending) { dock.TestPicture(); }   // hidden: drawn off-screen for its picture only
             // windows pour into the Dock as they minimize (a preview only with -genie, for tests)
-            if (!Hidden && (preview == 0 || genie)) { minimizer = new Genie(exe => dock.MinimizeTarget(exe)); }
+            if (!Hidden && (preview == 0 || genie)) { bar.HandleCreated += (s, e) => Genie.Start(bar, exe => dock.MinimizeTarget(exe)); if (bar.IsHandleCreated) { Genie.Start(bar, exe => dock.MinimizeTarget(exe)); } }
+            if (preview == 0) { bar.HandleCreated += (s, e) => AppNap.Follow(); if (bar.IsHandleCreated) { AppNap.Follow(); } Application.ApplicationExit += (s, e) => AppNap.Stop(); }
+            else if (napTest != null) { AppNap.Test(napTest); Application.ApplicationExit += (s, e) => AppNap.Stop(); }
+            // red, yellow and green buttons on every app's windows (a preview only with -buttons, for tests)
+            if (!Hidden && (preview == 0 || ButtonsTest)) { bar.HandleCreated += (s, e) => WindowButtons.Start(bar, scale); if (bar.IsHandleCreated) { WindowButtons.Start(bar, scale); } }
             Application.Run(bar);
             GC.KeepAlive(one);
         }
@@ -8470,11 +17134,20 @@ static class Program
             if (step == 1 && searchText != null) { bar.OpenSearch(searchText); }
             else if (step == 1 && menu) { bar.OpenLogoMenu(); }
             else if (step == 1 && controls) { bar.OpenControl(controlView); }
+            else if (step == 1 && noticesTest) { bar.ToggleNotices(); }
+            if (step == 1 && lockLive != null) { LockData.Pretend(lockLive); Locker.Testing = true; Locker.Start(bar, bar.UiScale); Locker.Now(); }
+            if (step == 1 && dockTo > 0) { dock.MoveTo(Displays.All[dockTo]); }
+            if (step == 2 && plug != null) { Displays.Pretend(plug); bar.ScreensChanged(); }
+            if (step == 1 && appsText != null) { AppsGrid.Test(appsText, bar.UiScale); }
+            if (step == 1 && overviewTest) { OverviewWindow.Toggle(bar.UiScale); }
+            if (step == 1 && filesPlace != null) { FilesWindow.Open(filesPlace, bar.UiScale); }
+            if (step >= 1 && filesPlace != null && Hidden) { FilesWindow.PaintHidden(); }
+            if (step == 3 && lookAt != null) { FilesWindow.TestLook(lookAt); }
             if (step == 1 && settingsPage != null) { SettingsWindow.Show(settingsPage, bar.UiScale); }
             if (step == 2 && previewClick.X >= 0) { SettingsWindow.ClickAt(previewClick); }
             if (Hidden && step >= 2) { SettingsWindow.PaintHidden(); }
             if (MotionTest && step >= 3 && step < 14) { SettingsWindow.TestMotion(step); ControlCenter.TestMotion(step); }
-            if (step == (previewClick.X >= 0 ? 16 : 3) && shot != null) { Shot(shot, dock); }
+            if (step == (previewClick.X >= 0 ? 16 : filesPlace != null || appsText != null ? 6 : 3) && shot != null) { Shot(shot, dock); }
             if (step * 900 >= seconds * 1000) { t.Stop(); Application.Exit(); }
         };
         t.Start();
@@ -8485,8 +17158,17 @@ static class Program
     {
         try
         {
+            if (lockTest == "facesetup") { FaceSheet.Picture(file, bar.UiScale); return; }
+            if (lockTest != null)
+            {
+                using (var lw = new LockWindow(Displays.Main, bar.UiScale, true)) using (var b = new Bitmap(lw.Width, lw.Height)) { lw.Test(lockTest); lw.CreateControl(); lw.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); b.Save(file, ImageFormat.Png); }
+                return;
+            }
             // Settings open: its own drawing (other windows may be in front of it)
-            if (ControlCenter.Picture(file)) { return; }
+            if (protectTest != null) { if (protectTest == "banner") { Banner.Picture(file, bar.UiScale); } else { ProtectSheet.Picture(file, protectTest, bar.UiScale); } return; }
+            if (Displays.Pretending && settingsPage == null) { Displays.Shot(file, MenuBar.All, dock); return; }
+            if (ControlCenter.Picture(file) || NotificationCenter.Picture(file)) { return; }
+            if (AppsGrid.Picture(file) || OverviewWindow.Picture(file) || QuickLook.Picture(file) || FilesWindow.Picture(file)) { return; }
             if (bar.SearchBounds.IsEmpty && SettingsWindow.Picture(file)) { return; }
             // Search open: a picture of it alone (it may cover the preview's menu bar)
             IntPtr alone = bar.SearchBounds.IsEmpty ? IntPtr.Zero : bar.SearchHandle;
@@ -8559,7 +17241,16 @@ static class Program
     }
 
     // Like right-click on the desktop > View > Show desktop icons: Explorer changes it at once and remembers it.
-    static int DesktopIcons(bool show)
+    public static int DesktopIcons(bool show)
+    {
+        IntPtr list = DesktopList();
+        if (list == IntPtr.Zero) { return 2; }
+        if (Native.IsWindowVisible(list) != show) { Native.SendMessage(GetParent(list), 0x111, new IntPtr(0x7402), IntPtr.Zero); }
+        return 0;
+    }
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+
+    public static IntPtr DesktopList()
     {
         IntPtr view = Native.FindWindowEx(Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null), IntPtr.Zero, "SHELLDLL_DefView", null);
         IntPtr w = IntPtr.Zero;
@@ -8567,11 +17258,7 @@ static class Program
         {
             view = Native.FindWindowEx(w, IntPtr.Zero, "SHELLDLL_DefView", null);
         }
-        if (view == IntPtr.Zero) { return 2; }
-        IntPtr list = Native.FindWindowEx(view, IntPtr.Zero, "SysListView32", null);
-        bool shown = list != IntPtr.Zero && Native.IsWindowVisible(list);
-        if (shown != show) { Native.SendMessage(view, 0x111, new IntPtr(0x7402), IntPtr.Zero); }
-        return 0;
+        return view == IntPtr.Zero ? IntPtr.Zero : Native.FindWindowEx(view, IntPtr.Zero, "SysListView32", null);
     }
 
     // Explorer shows its taskbar again after some changes (its auto-hide setting, a new screen): hidden again here,
@@ -8618,6 +17305,24 @@ static class Program
         }
     }
 
+    // JanOS's own parts by name: the Dock (janos:apps, janos:calendar), hot corners and Search open them
+    public static void Part(string name)
+    {
+        if (bar == null) { return; }
+        switch (name.ToLowerInvariant())
+        {
+            case "apps": AppsGrid.Toggle(bar.UiScale); break;
+            case "overview": OverviewWindow.Toggle(bar.UiScale); break;
+            case "files": FilesWindow.Bring(bar.UiScale); break;
+            case "calendar": case "notices": bar.ToggleNotices(); break;
+            case "search": bar.ToggleSearch(); break;
+            case "desktop": ToggleDesktop(); break;
+            case "lock": Locker.Now(); break;
+            case "display": Native.PostMessage(new IntPtr(0xFFFF), 0x112, new IntPtr(0xF170), new IntPtr(2)); break;   // the display goes off until a key or the mouse
+            default: Log.Write("no such part: " + name); break;
+        }
+    }
+
     public static void RunJanOS(string args)
     {
         string janos = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\app\janos.cmd");
@@ -8627,8 +17332,19 @@ static class Program
     static string AppDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\app"); } }
     static readonly string stateFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\state.json");
 
-    // a janos command with no window; done gets its exit code and what it wrote (on a pool thread)
-    public static void RunHidden(string args, Action<int, string> done)
+    public static ProcessStartInfo JanOSCommand(string args)
+    {
+        return new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(AppDir, @"src\janos.ps1") + "\" " + args)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            WindowStyle = ProcessWindowStyle.Hidden, StandardOutputEncoding = Encoding.UTF8
+        };
+    }
+
+    // a janos command with no window; done gets its exit code and what it wrote (on a pool thread). It is stopped after
+    // two minutes, unless wait is -1 (no limit, for a command that waits for Windows, like windows-update).
+    public static void RunHidden(string args, Action<int, string> done, int wait = 600000)
     {
         ThreadPool.QueueUserWorkItem(_ =>
         {
@@ -8636,19 +17352,16 @@ static class Program
             string output = "";
             try
             {
-                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(AppDir, @"src\janos.ps1") + "\" " + args)
+                using (var pr = Process.Start(JanOSCommand(args)))
                 {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                    WindowStyle = ProcessWindowStyle.Hidden, StandardOutputEncoding = Encoding.UTF8
-                };
-                using (var pr = Process.Start(psi))
-                {
+                    var said = pr.StandardOutput.ReadToEndAsync();
                     var err = pr.StandardError.ReadToEndAsync();
-                    output = pr.StandardOutput.ReadToEnd();
-                    if (!pr.WaitForExit(120000)) { try { pr.Kill(); } catch (Exception) { } }
-                    output += err.Result;
-                    code = pr.HasExited ? pr.ExitCode : -1;
+                    bool ended = pr.WaitForExit(wait);
+                    if (!ended) { try { pr.Kill(); } catch (Exception) { } Log.Write("janos " + args + ": stopped, it took too long"); }
+                    // a program it started can hold the two texts open: they are not waited for longer than a moment
+                    System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { said, err }, 3000);
+                    output = (said.IsCompleted ? said.Result : "") + (err.IsCompleted ? err.Result : "");
+                    code = ended ? pr.ExitCode : -1;
                 }
             }
             catch (Exception ex) { output = ex.Message; }
@@ -8714,4 +17427,1446 @@ static class Program
         catch (Exception ex) { Log.Write("show desktop: " + ex.Message); }
         finally { if (shell != null) { Marshal.ReleaseComObject(shell); } }
     }
+}
+
+// ---------------------------------------------------------------- the lock screen
+// JanOS's own lock screen: the clock over the wallpaper on every screen, opened with a PIN, a finger or a face. It is off
+// until someone turns it on (Settings > Lock Screen), and Windows+L stays Windows' own. It is a window of this program,
+// not Windows' protected screen, so whenever something unexpected happens (five wrong tries, another window that comes to
+// the front, JanOS Desktop ending) Windows' own lock takes over. Signing in to Windows opens this one too.
+
+// The PIN and the numbers that describe a face, encrypted by Windows for this account. The PIN itself is not kept, only
+// a slow hash of it; pictures are never kept.
+static class LockData
+{
+    public static string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\lock.dat");
+    static readonly byte[] purpose = Encoding.ASCII.GetBytes("JanOS lock screen 1");
+    const int Rounds = 300000;
+    static byte[] salt = new byte[0], hash = new byte[0];
+    public static int Digits;
+    public static List<float[]> Faces = new List<float[]>();
+    public static float Straight = 0.5f;     // where the nose is between the eyes when looking straight ahead
+    public static int Side = 1;              // 1: the nose goes to larger numbers when the head turns left, -1: a camera that mirrors
+    static bool loaded;
+
+    // a test's own PIN, in memory only
+    public static void Pretend(string pin) { loaded = true; salt = new byte[16]; hash = Hash(pin, salt); Digits = pin.Length; }
+
+    public static bool HasPin { get { Load(); return hash.Length == 32 && Digits > 0; } }
+    public static bool HasFace { get { Load(); return Faces.Count > 0; } }
+
+    public static void Load()
+    {
+        if (loaded) { return; }
+        loaded = true;
+        if (!File.Exists(FilePath)) { return; }
+        try { Read(System.Security.Cryptography.ProtectedData.Unprotect(File.ReadAllBytes(FilePath), purpose, System.Security.Cryptography.DataProtectionScope.CurrentUser)); }
+        catch (Exception ex) { Log.Write("lock screen: its file cannot be read, so Windows' own lock is used: " + ex.Message); Empty(); }
+    }
+
+    static void Empty() { salt = new byte[0]; hash = new byte[0]; Digits = 0; Faces = new List<float[]>(); Straight = 0.5f; Side = 1; }
+
+    static void Read(byte[] b)
+    {
+        using (var r = new BinaryReader(new MemoryStream(b)))
+        {
+            if (r.ReadInt32() != 1) { throw new InvalidDataException("another version"); }
+            Digits = r.ReadInt32();
+            salt = r.ReadBytes(16);
+            hash = r.ReadBytes(32);
+            Straight = r.ReadSingle();
+            Side = r.ReadInt32();
+            var l = new List<float[]>();
+            for (int n = r.ReadInt32(); n > 0; n--) { var f = new float[r.ReadInt32()]; for (int i = 0; i < f.Length; i++) { f[i] = r.ReadSingle(); } l.Add(f); }
+            Faces = l;
+        }
+    }
+
+    static bool Save()
+    {
+        try
+        {
+            var m = new MemoryStream();
+            var w = new BinaryWriter(m);
+            w.Write(1); w.Write(Digits); w.Write(salt); w.Write(hash); w.Write(Straight); w.Write(Side); w.Write(Faces.Count);
+            foreach (var f in Faces) { w.Write(f.Length); foreach (float v in f) { w.Write(v); } }
+            w.Flush();
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+            File.WriteAllBytes(FilePath, System.Security.Cryptography.ProtectedData.Protect(m.ToArray(), purpose, System.Security.Cryptography.DataProtectionScope.CurrentUser));
+            return true;
+        }
+        catch (Exception ex) { Log.Write("lock screen not saved: " + ex.Message); return false; }
+    }
+
+    // PBKDF2 with SHA-256, done by Windows' own crypto: many times faster than .NET's, so it can count more rounds
+    [DllImport("bcrypt.dll", CharSet = CharSet.Unicode)] static extern int BCryptOpenAlgorithmProvider(out IntPtr alg, string name, string by, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptCloseAlgorithmProvider(IntPtr alg, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptDeriveKeyPBKDF2(IntPtr alg, byte[] secret, int secretSize, byte[] salt, int saltSize, ulong rounds, byte[] key, int keySize, int flags);
+    static byte[] Hash(string pin, byte[] with)
+    {
+        IntPtr alg;
+        if (BCryptOpenAlgorithmProvider(out alg, "SHA256", null, 8) != 0) { throw new InvalidOperationException("Windows' crypto did not open"); }
+        try
+        {
+            var secret = Encoding.UTF8.GetBytes(pin);
+            var key = new byte[32];
+            if (BCryptDeriveKeyPBKDF2(alg, secret, secret.Length, with, with.Length, Rounds, key, key.Length, 0) != 0) { throw new InvalidOperationException("Windows' crypto did not work"); }
+            return key;
+        }
+        finally { BCryptCloseAlgorithmProvider(alg, 0); }
+    }
+
+    public static bool SetPin(string pin)
+    {
+        Load();
+        var s = new byte[16];
+        using (var r = new System.Security.Cryptography.RNGCryptoServiceProvider()) { r.GetBytes(s); }
+        salt = s;
+        hash = Hash(pin, s);
+        Digits = pin.Length;
+        return Save();
+    }
+
+    public static bool Check(string pin)
+    {
+        if (!HasPin || pin == null) { return false; }
+        var h = Hash(pin, salt);
+        int d = 0;
+        for (int i = 0; i < 32; i++) { d |= h[i] ^ hash[i]; }     // takes the same time however much is right
+        return d == 0;
+    }
+
+    public static bool SetFaces(List<float[]> faces, float straight, int side) { Load(); Faces = faces; Straight = straight; Side = side; return Save(); }
+    public static void Erase() { Empty(); loaded = true; try { File.Delete(FilePath); } catch (Exception ex) { Log.Write("lock screen: " + ex.Message); } }
+
+    // why a new PIN is not good enough (null: it is)
+    public static string Weak(string pin)
+    {
+        if (pin.Length < 4 || pin.Length > 12 || !pin.All(c => c >= '0' && c <= '9')) { return "A PIN has 4 to 12 digits."; }
+        if (pin.All(c => c == pin[0])) { return "All digits are the same: too easy to guess."; }
+        bool up = true, down = true;
+        for (int i = 1; i < pin.Length; i++) { if (pin[i] != pin[i - 1] + 1) { up = false; } if (pin[i] != pin[i - 1] - 1) { down = false; } }
+        return up || down ? "Digits in a row like 1234 are too easy to guess." : null;
+    }
+}
+
+// The fingerprint reader, asked through Windows' own biometric service. Windows compares the finger and only says whose
+// it is; JanOS never sees a print. The fingers are the ones added in Windows' sign-in options.
+static class Finger
+{
+    [StructLayout(LayoutKind.Sequential)] struct IDENTITY { public int Type; public int Size; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 68)] public byte[] Data; }
+    [DllImport("winbio.dll")] static extern int WinBioEnumBiometricUnits(uint factor, out IntPtr list, out IntPtr count);
+    [DllImport("winbio.dll")] static extern int WinBioFree(IntPtr p);
+    [DllImport("winbio.dll")] static extern int WinBioGetEnrolledFactors(ref IDENTITY who, out uint factors);
+    [DllImport("winbio.dll")] static extern int WinBioOpenSession(uint factor, uint pool, uint flags, IntPtr units, IntPtr count, IntPtr database, out uint session);
+    [DllImport("winbio.dll")] static extern int WinBioCloseSession(uint session);
+    [DllImport("winbio.dll")] static extern int WinBioCancel(uint session);
+    [DllImport("winbio.dll")] static extern int WinBioIdentify(uint session, out int unit, out IDENTITY who, out byte finger, out int reject);
+
+    static IDENTITY Me()
+    {
+        var id = new IDENTITY { Type = 3, Data = new byte[68] };
+        using (var u = System.Security.Principal.WindowsIdentity.GetCurrent()) { id.Size = u.User.BinaryLength; u.User.GetBinaryForm(id.Data, 0); }
+        return id;
+    }
+
+    public static bool Reader()
+    {
+        IntPtr p = IntPtr.Zero, n;
+        try { return WinBioEnumBiometricUnits(8, out p, out n) == 0 && n.ToInt64() > 0; }
+        catch (Exception) { return false; }
+        finally { if (p != IntPtr.Zero) { WinBioFree(p); } }
+    }
+
+    // whether this account has a finger in Windows
+    public static bool Added()
+    {
+        try { var me = Me(); uint f; return WinBioGetEnrolledFactors(ref me, out f) == 0 && (f & 8) != 0; }
+        catch (Exception) { return false; }
+    }
+
+    static uint session;
+    static int run;
+
+    // waits for a finger on its own thread; said(true): this account's, said(false): someone else's or not known
+    public static void Listen(Action<bool> said)
+    {
+        int mine = Interlocked.Increment(ref run);
+        var t = new Thread(() =>
+        {
+            uint s = 0;
+            int odd = 0;
+            try
+            {
+                int hr = WinBioOpenSession(8, 1, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out s);
+                if (hr != 0) { Log.Write("fingerprint reader: 0x" + hr.ToString("X8", CultureInfo.InvariantCulture)); return; }
+                session = s;
+                var me = Me();
+                while (run == mine && odd < 5)
+                {
+                    int unit, reject;
+                    IDENTITY who;
+                    byte finger;
+                    hr = WinBioIdentify(s, out unit, out who, out finger, out reject);
+                    if (run != mine) { return; }
+                    if (hr == 0) { said(who.Type == 3 && who.Size == me.Size && who.Data.Take(me.Size).SequenceEqual(me.Data.Take(me.Size))); odd = 0; }
+                    else if (hr == unchecked((int)0x80098003) || hr == unchecked((int)0x80098005)) { said(false); odd = 0; }     // not known
+                    else if (hr == unchecked((int)0x80098008)) { continue; }                                                   // a bad reading: again
+                    else { odd++; Log.Write("fingerprint reader: 0x" + hr.ToString("X8", CultureInfo.InvariantCulture)); Thread.Sleep(700); }
+                }
+            }
+            catch (Exception ex) { Log.Write("fingerprint reader: " + ex.Message); }
+            finally { if (s != 0) { try { WinBioCloseSession(s); } catch (Exception) { } if (session == s) { session = 0; } } }
+        });
+        t.IsBackground = true;
+        t.Name = "Fingerprint";
+        t.Start();
+    }
+
+    public static void Stop() { Interlocked.Increment(ref run); uint s = session; if (s != 0) { try { WinBioCancel(s); } catch (Exception) { } } }
+}
+
+// While locked every key comes here and goes nowhere else (Windows keeps only Ctrl+Alt+Del and Windows+L for itself).
+static class LockKeys
+{
+    delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct KEY { public uint Vk, Scan, Flags, Time; public UIntPtr Extra; }
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool PostThreadMessage(uint thread, uint msg, IntPtr w, IntPtr l);
+    static readonly HookProc proc = OnKey;
+    static readonly HashSet<uint> held = new HashSet<uint>();
+    static IntPtr hook;
+    static uint thread;
+    static Action<int> pressed;
+
+    public static bool Start(Action<int> key)
+    {
+        pressed = key;
+        held.Clear();
+        var ready = new ManualResetEvent(false);
+        var t = new Thread(() =>
+        {
+            thread = GetCurrentThreadId();
+            hook = SetWindowsHookEx(13, proc, GetModuleHandle(null), 0);
+            ready.Set();
+            if (hook == IntPtr.Zero) { return; }
+            Application.Run();
+            UnhookWindowsHookEx(hook);
+            hook = IntPtr.Zero;
+        });
+        t.IsBackground = true;
+        t.Priority = ThreadPriority.AboveNormal;
+        t.Name = "Lock screen keys";
+        t.Start();
+        ready.WaitOne(3000);
+        return hook != IntPtr.Zero;
+    }
+
+    public static void Stop() { if (hook != IntPtr.Zero) { PostThreadMessage(thread, 0x12, IntPtr.Zero, IntPtr.Zero); } }
+
+    static IntPtr OnKey(int code, IntPtr w, IntPtr l)
+    {
+        if (code != 0) { return CallNextHookEx(hook, code, w, l); }
+        var k = (KEY)Marshal.PtrToStructure(l, typeof(KEY));
+        // volume and media keys, and the key without meaning JanOS sends to come to the front, go on as always
+        if (k.Vk >= 0xAD && k.Vk <= 0xB3 || k.Vk == 0xE8) { return CallNextHookEx(hook, code, w, l); }
+        int message = w.ToInt32();
+        if (message == 0x100 || message == 0x104)
+        {
+            bool again = !held.Add(k.Vk);
+            if (!again || k.Vk == 8) { pressed((int)k.Vk); }
+            return new IntPtr(1);
+        }
+        // a key that was already down when the screen was locked is let go for Windows too
+        return held.Remove(k.Vk) ? new IntPtr(1) : CallNextHookEx(hook, code, w, l);
+    }
+}
+
+static class Locker
+{
+    static readonly List<LockWindow> windows = new List<LockWindow>();
+    static Control ui;
+    static float scale;
+    static Process guard;
+    static EventWaitHandle opened;
+    static Native.WinEventProc frontProc;
+    static IntPtr frontHook;
+    static System.Windows.Forms.Timer second, idle;
+    static int wrong, wrongFingers, lockedAt, lost;
+    static bool handedOver, forget, checking, windowsLocked;
+    static int handedAt, missedFaces;
+    static string typed = "";
+
+    public static bool Locked { get; private set; }
+    public static bool Chosen { get { return Prefs.Get("lock_janos", "0") == "1"; } }
+    public static bool Ready { get { return (Chosen || Testing) && LockData.HasPin; } }
+    public static bool Testing;     // a preview's -locklive: locks with a pretended PIN, and only notes when Windows would lock
+    public static bool UseFinger { get { return Prefs.Get("lock_finger", "1") != "0"; } }
+    public static bool UseFace { get { return Prefs.Get("lock_face", "1") != "0" && LockData.HasFace && FaceModel.Has; } }
+    public static bool TurnHead { get { return Prefs.Get("lock_turn", "1") != "0"; } }
+
+    public static void Start(Control window, float s)
+    {
+        ui = window;
+        scale = s;
+        SystemEvents.SessionSwitch += OnSession;
+        idle = new System.Windows.Forms.Timer();
+        idle.Tick += (o, e) => WhenIdle();
+        Choices();
+    }
+
+    // every Lock button: JanOS's lock screen when it is on, else Windows' own
+    public static void Now()
+    {
+        if (Locked) { return; }
+        if (!Ready || ui == null) { Native.LockWorkStation(); return; }
+        try { Lock(); }
+        catch (Exception ex) { Log.Write("lock screen: " + ex); Native.LockWorkStation(); if (Locked) { HandOver("it did not open"); } }
+    }
+
+    static void Lock()
+    {
+        string name = @"Local\JanOSUnlock-" + Guid.NewGuid().ToString("N");
+        opened = new EventWaitHandle(false, EventResetMode.ManualReset, name);
+        guard = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "-guard " + Process.GetCurrentProcess().Id + " " + name + (Testing ? " test" : "")) { UseShellExecute = false });
+        if (AppsGrid.IsOpen) { AppsGrid.CloseNow(); }
+        if (OverviewWindow.IsOpen) { OverviewWindow.CloseNow(); }
+        Locked = true;
+        handedOver = false;
+        wrong = wrongFingers = lost = missedFaces = 0;
+        typed = "";
+        lockedAt = Environment.TickCount;
+        HotCorner.FullScreen(true);
+        Cover();
+        Main.Front();
+        if (!LockKeys.Start(vk => Ui(() => Key(vk)))) { HandOver("the keyboard could not be held"); return; }
+        var g = guard;
+        g.EnableRaisingEvents = true;
+        g.Exited += (o, e) => Ui(() => { if (Locked && !handedOver && g == guard) { HandOver("its guard ended"); } });
+        if (g.HasExited) { HandOver("its guard ended"); return; }
+        frontProc = (hook, ev, h, obj, child, thread, time) => { if (Locked && !Mine(h)) { Regain(); } };
+        frontHook = Native.SetWinEventHook(3, 3, IntPtr.Zero, frontProc, 0, 0, 0);
+        second = new System.Windows.Forms.Timer { Interval = 1000 };
+        second.Tick += (o, e) => Second();
+        second.Start();
+        SystemEvents.DisplaySettingsChanged += OnDisplay;
+        if (UseFinger && Finger.Added()) { Finger.Listen(ok => Ui(() => Touched(ok))); }
+        Log.Write("locked with JanOS's lock screen");
+    }
+
+    static LockWindow Main { get { return windows.Count > 0 ? windows[0] : null; } }
+    static void Ui(Action a) { try { ui.BeginInvoke(a); } catch (Exception) { } }
+
+    // one window on every screen; the first has the name, PIN and face
+    static void Cover()
+    {
+        var old = windows.ToList();
+        windows.Clear();
+        var here = Displays.Here;
+        foreach (var s in Displays.All.OrderByDescending(r => r == here)) { windows.Add(new LockWindow(s, scale, windows.Count == 0)); }
+        foreach (var w in windows) { w.Show(); w.OnTop(); }
+        foreach (var w in old) { w.Close(); w.Dispose(); }
+    }
+
+    static void OnDisplay(object s, EventArgs e) { if (Locked) { Cover(); Main.Front(); } }
+
+    static bool Mine(IntPtr h)
+    {
+        if (windows.Any(w => w.IsHandleCreated && w.Handle == h)) { return true; }
+        return false;
+    }
+
+    // another window came to the front: this one comes back, and if it cannot, Windows locks
+    static void Regain()
+    {
+        if (handedOver || !Locked || windows.Count == 0 || windows.Any(w => w.IsDisposed)) { return; }      // disposed: JanOS Desktop is ending, and its guard locks Windows
+        lost++;
+        foreach (var w in windows) { w.OnTop(); }
+        Main.Front();
+        if (lost > 6) { HandOver("other windows keep coming to the front"); }
+    }
+
+    static void Second()
+    {
+        if (Locked && handedOver && !windowsLocked && Environment.TickCount - handedAt > 8000) { handedOver = false; lost = 0; Main.Say(""); Main.Front(); }     // Windows did not lock after all
+        if (!Locked || handedOver || windows.Any(w => w.IsDisposed)) { return; }
+        IntPtr h = Native.GetForegroundWindow();
+        // Windows' own secure screens have no window here (zero): they need nothing from us
+        if (h != IntPtr.Zero && !Mine(h)) { Regain(); if (!Mine(Native.GetForegroundWindow()) && ++lost > 3) { HandOver("another window is in front"); } }
+        else if (lost > 0) { lost--; }
+        foreach (var w in windows) { w.OnTop(); w.Tick(); }
+    }
+
+    // Windows' own lock takes over; signing in there opens this one too
+    static void HandOver(string why)
+    {
+        if (handedOver) { return; }
+        Log.Write("lock screen: Windows' own lock takes over: " + why);
+        Rest();
+        handedOver = true;
+        windowsLocked = false;
+        handedAt = Environment.TickCount;
+        if (Testing) { Log.Write("lock test: Windows would lock now"); handedOver = false; Open("test: " + why); return; }
+        if (Native.LockWorkStation()) { Main.Say("Sign in to Windows to go on"); return; }
+        // Windows does not lock on this PC (a rule of its administrator): this one stays, and waits a minute
+        handedOver = false;
+        blockedUntil = Environment.TickCount + 60000;
+        Main.Say("Wait a minute, then try again");
+    }
+    static int blockedUntil;
+    static bool Blocked { get { return blockedUntil != 0 && blockedUntil - Environment.TickCount > 0; } }
+
+    static void OnSession(object s, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock) { Ui(() => { windowsLocked = true; if (Locked) { Rest(); } }); }
+        else if (e.Reason == SessionSwitchReason.SessionUnlock)
+        {
+            Ui(() =>
+            {
+                windowsLocked = false;
+                if (forget) { forget = false; LockData.Erase(); Prefs.Set("lock_janos", "0"); Log.Write("lock screen: PIN and face removed after signing in to Windows"); }
+                if (Locked) { Open("signed in to Windows"); }
+            });
+        }
+    }
+
+    // a forgotten PIN: Windows checks who it is, then the PIN and face are removed
+    public static void Forget() { forget = true; if (!Native.LockWorkStation()) { forget = false; } }
+
+    static void Rest() { FaceUnlock.Stop(); if (Main != null) { Main.Asleep(); } typed = ""; }
+
+    static void Open(string how)
+    {
+        if (!Locked) { return; }
+        Log.Write("lock screen opened: " + how);
+        Locked = false;
+        opened.Set();
+        LockKeys.Stop();
+        Finger.Stop();
+        FaceUnlock.Stop();
+        SystemEvents.DisplaySettingsChanged -= OnDisplay;
+        if (frontHook != IntPtr.Zero) { Native.UnhookWinEvent(frontHook); frontHook = IntPtr.Zero; }
+        if (second != null) { second.Stop(); second.Dispose(); second = null; }
+        HotCorner.FullScreen(false);
+        guard = null;
+        blockedUntil = 0;
+        typed = "";
+        var gone = windows.ToList();
+        windows.Clear();
+        foreach (var w in gone) { w.FadeOut(); }
+        Choices();
+    }
+
+    // ---- keys, clicks, fingers and faces
+    public static void Key(int vk)
+    {
+        if (!Locked || handedOver) { return; }
+        if (vk == 0x1B) { Rest(); Main.Show2(typed); return; }
+        Wake(true);
+        if (vk >= 0x60 && vk <= 0x69) { vk -= 0x30; }
+        if (vk >= 0x30 && vk <= 0x39 && typed.Length < 12) { typed += (char)vk; Main.Show2(typed); if (typed.Length == LockData.Digits) { Try(); } }
+        else if (vk == 8 && typed.Length > 0) { typed = typed.Substring(0, typed.Length - 1); Main.Show2(typed); }
+        else if (vk == 0x0D && typed.Length > 0) { Try(); }
+    }
+
+    public static void Wake(bool face)
+    {
+        if (!Locked || handedOver) { return; }
+        bool first = Main.WakeUp();
+        // the person who just locked is still in front of the camera: the face counts only from the first key or click on
+        if (face && first && UseFace && Environment.TickCount - lockedAt > 1500) { LookForFace(); }
+    }
+
+    public static void LookForFace()
+    {
+        if (!UseFace || Blocked || handedOver || missedFaces >= 5) { return; }
+        Main.Face(1, "Looking for your face\u2026");
+        FaceUnlock.Start(TurnHead, (state, text) => Ui(() =>
+        {
+            if (!Locked || handedOver) { return; }
+            if (state == 3) { Main.Face(3, "Welcome back"); Open("face"); }
+            else { if (state == 0 && ++missedFaces >= 5) { text = "Face unlock is off now. Enter your PIN"; } Main.Face(state, text); }
+        }));
+    }
+
+    static void Try()
+    {
+        if (Blocked) { typed = ""; Main.Wrong("Wait a minute, then try again"); return; }
+        if (checking) { return; }      // digits typed meanwhile are kept, and checked after it
+        string pin = typed;
+        typed = "";
+        checking = true;
+        // the slow hash is counted away from the screen, so nothing stops moving
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            bool ok = false;
+            try { ok = LockData.Check(pin); } catch (Exception ex) { Log.Write("lock screen: " + ex.Message); }
+            Ui(() =>
+            {
+                checking = false;
+                if (!Locked || handedOver) { return; }
+                if (ok) { Main.Face(3, "Welcome back"); Open("PIN"); return; }
+                wrong++;
+                int left = 5 - wrong;
+                Main.Wrong(left > 0 ? "Wrong PIN. " + left + (left == 1 ? " try left" : " tries left") : "Too many tries");
+                if (left <= 0) { wrong = 0; HandOver("five wrong PINs"); }
+                else if (typed.Length > 0) { Main.Show2(typed); if (typed.Length == LockData.Digits) { Try(); } }
+            });
+        });
+    }
+
+    static void Touched(bool ok)
+    {
+        if (!Locked || handedOver) { return; }
+        if (ok) { Main.WakeUp(); Main.Face(3, "Welcome back"); Open("fingerprint"); return; }
+        Main.WakeUp();
+        if (++wrongFingers >= 5) { Finger.Stop(); Main.Wrong("Fingerprint is off now. Enter your PIN"); }
+        else { Main.Wrong("Finger not recognized"); }
+    }
+
+    public static void WindowsSignIn() { HandOver("chosen"); }
+
+    // ---- locking by itself after a while without keys and mouse; the wait is worked out, nothing is checked in between
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUT { public int cbSize; public uint dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUT l);
+    [DllImport("powrprof.dll")] static extern int CallNtPowerInformation(int level, IntPtr input, int inSize, out uint state, int outSize);
+
+    public static void Choices()
+    {
+        if (idle == null) { return; }
+        idle.Stop();
+        if (Ready && !Locked && Minutes > 0) { idle.Interval = 1000 * 60 * Minutes; WhenIdle(); }
+    }
+    public static int Minutes { get { return Prefs.GetInt("lock_idle", 0, 0, 240); } }
+
+    static void WhenIdle()
+    {
+        idle.Stop();
+        if (!Ready || Locked || Minutes == 0) { return; }
+        var l = new LASTINPUT { cbSize = 8 };
+        GetLastInputInfo(ref l);
+        long still = unchecked((uint)Environment.TickCount - l.dwTime), wait = Minutes * 60000L;
+        uint state;
+        bool video = CallNtPowerInformation(16, IntPtr.Zero, 0, out state, 4) == 0 && (state & 2) != 0;     // a video or a call keeps the display on
+        if (still >= wait && !video) { Now(); return; }
+        idle.Interval = (int)Math.Max(1000, still >= wait ? 60000 : wait - still + 200);
+        idle.Start();
+    }
+
+    // the guard: a second copy of this program that only waits. If JanOS Desktop ends while the screen is locked,
+    // Windows locks.
+    public static int Guard(string pid, string name, bool test)
+    {
+        try
+        {
+            using (var ok = EventWaitHandle.OpenExisting(name))
+            using (var p = Process.GetProcessById(int.Parse(pid, CultureInfo.InvariantCulture)))
+            using (var end = new ManualResetEvent(false))
+            {
+                end.SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(p.Handle, false);
+                if (WaitHandle.WaitAny(new WaitHandle[] { ok, end }) == 0) { return 0; }
+                if (ok.WaitOne(0)) { return 0; }
+            }
+        }
+        catch (Exception) { }
+        if (test) { Log.Write("lock test: the guard would lock Windows now"); } else { Native.LockWorkStation(); }
+        return 1;
+    }
+}
+
+// The lock screen's window on one screen.
+class LockWindow : Form
+{
+    readonly Rectangle screen;
+    readonly float scale;
+    readonly bool main;
+    readonly Bitmap clear, soft;
+    readonly Anim awake = new Anim(0), shake = new Anim(0), gone = new Anim(0), ring = new Anim(0);
+    readonly Font clockFont, dateFont, nameFont, textFont, smallFont, keyFont, iconFont;
+    readonly List<KeyValuePair<Rectangle, int>> hot = new List<KeyValuePair<Rectangle, int>>();
+    Rectangle middle;         // what changes while typing and looking
+    string typed = "", said = "", clock = "";
+    int face;                 // 0 not looking, 1 looking, 2 turn the head, 3 known
+    bool keypad, leaving;
+    Point mouse = new Point(-1, -1), lastMouse;
+    int since = Environment.TickCount, used = Environment.TickCount;
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+
+    public LockWindow(Rectangle screen, float scale, bool main)
+    {
+        this.screen = screen;
+        this.scale = scale;
+        this.main = main;
+        Text = "JanOS Lock Screen";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        DoubleBuffered = true;
+        BackColor = Color.Black;
+        Bounds = Program.Hidden ? new Rectangle(-32000, -32000, screen.Width, screen.Height) : screen;
+        clear = Wallpaper.Strip(screen, screen.Height);
+        soft = Wallpaper.Backdrop(screen, Color.FromArgb(70, 0, 0, 0));
+        // a soft shade behind the clock, so it reads well on a light picture too
+        using (var g = Graphics.FromImage(clear)) using (var shade = new LinearGradientBrush(new Rectangle(0, -1, screen.Width, screen.Height * 45 / 100 + 2), Color.FromArgb(96, 0, 0, 0), Color.FromArgb(0, 0, 0, 0), LinearGradientMode.Vertical)) { g.FillRectangle(shade, 0, 0, screen.Width, screen.Height * 45 / 100); }
+        int foot = Math.Max(1, screen.Height * 18 / 100);
+        using (var g = Graphics.FromImage(clear)) using (var shade = new LinearGradientBrush(new Rectangle(0, screen.Height - foot - 1, screen.Width, foot + 2), Color.FromArgb(0, 0, 0, 0), Color.FromArgb(110, 0, 0, 0), LinearGradientMode.Vertical)) { g.FillRectangle(shade, 0, screen.Height - foot, screen.Width, foot); }
+        clockFont = new Font("Segoe UI Semibold", S(118), GraphicsUnit.Pixel);
+        dateFont = new Font("Segoe UI Semibold", S(25), GraphicsUnit.Pixel);
+        nameFont = new Font("Segoe UI Semibold", S(19), GraphicsUnit.Pixel);
+        textFont = new Font("Segoe UI", S(16), GraphicsUnit.Pixel);
+        smallFont = new Font("Segoe UI", S(14.5f), GraphicsUnit.Pixel);
+        keyFont = new Font("Segoe UI", S(25), GraphicsUnit.Pixel);
+        iconFont = new Font(Glyphs.IconFont, S(17), GraphicsUnit.Pixel);
+        clock = ClockText();
+        lastMouse = Cursor.Position;
+        middle = new Rectangle(0, screen.Height * 29 / 100, screen.Width, screen.Height - screen.Height * 29 / 100);
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x8; return cp; } }
+    protected override void Dispose(bool all)
+    {
+        if (all) { foreach (var d in new IDisposable[] { clear, soft, clockFont, dateFont, nameFont, textFont, smallFont, keyFont, iconFont }) { d.Dispose(); } }
+        base.Dispose(all);
+    }
+    protected override void OnFormClosing(FormClosingEventArgs e) { if (Locker.Locked && e.CloseReason == CloseReason.UserClosing && Owned()) { e.Cancel = true; } base.OnFormClosing(e); }
+    bool Owned() { return Native.GetForegroundWindow() == Handle && Visible && !leaving; }
+
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    public void OnTop() { if (IsHandleCreated && !Program.Hidden) { SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); } }
+    public void Front() { if (!Program.Hidden) { Activate(); WinKey.Front(Handle); } }
+
+    static string ClockText()
+    {
+        string t = DateTime.Now.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, CultureInfo.CurrentCulture);
+        // large clocks go without AM and PM
+        foreach (string d in new[] { CultureInfo.CurrentCulture.DateTimeFormat.AMDesignator, CultureInfo.CurrentCulture.DateTimeFormat.PMDesignator }) { if (d.Length > 0) { t = t.Replace(d, ""); } }
+        return t.Trim();
+    }
+
+    public void Tick()
+    {
+        string c = ClockText();
+        if (c != clock) { clock = c; Invalidate(); }
+        // left alone for a while: only the clock again
+        if (main && awake.Target > 0 && Environment.TickCount - used > 25000) { Locker.Key(0x1B); }
+    }
+
+    // ---- what the others tell it
+    public bool WakeUp()
+    {
+        used = Environment.TickCount;
+        if (awake.Target > 0) { return false; }
+        if (awake.Go(1, 260)) { Motion.Run(Step); } else { awake.Set(1); Invalidate(); }
+        return true;
+    }
+
+    public void Asleep()
+    {
+        typed = said = "";
+        face = 0;
+        keypad = false;
+        if (awake.Go(0, 260)) { Motion.Run(Step); } else { awake.Set(0); Invalidate(); }
+    }
+
+    public void Show2(string t) { typed = t; if (t.Length > 0 && face == 0) { said = ""; } used = Environment.TickCount; Invalidate(middle); }
+    public void Say(string t) { said = t; Invalidate(middle); }
+
+    public void Face(int state, string text)
+    {
+        face = state;
+        if (text != null) { said = text; }
+        used = Environment.TickCount;
+        if (state == 1 || state == 2) { if (!ring.Moving) { ring.Set(0); ring.Go(1, 1300); } Motion.Run(Step); }
+        Invalidate(middle);
+    }
+
+    public void Wrong(string text)
+    {
+        typed = "";
+        said = text;
+        face = 0;
+        shake.Set(1);
+        if (shake.Go(0, 420)) { Motion.Run(Step); }
+        Invalidate(middle);
+    }
+
+    // open: the picture fades away over the desktop
+    public void FadeOut()
+    {
+        leaving = true;
+        if (Motion.Reduced) { Close(); Dispose(); return; }
+        gone.Go(1, 420);
+        Motion.Run(() =>
+        {
+            if (IsDisposed) { return false; }
+            Opacity = Math.Max(0.01, 1 - gone.Value);
+            if (gone.Moving) { return true; }
+            Close();
+            Dispose();
+            return false;
+        });
+    }
+
+    bool Step()
+    {
+        if (IsDisposed || leaving) { return false; }
+        if ((face == 1 || face == 2) && !ring.Moving) { ring.Set(0); ring.Go(1, 1300); }
+        if (awake.Moving) { Invalidate(); } else { Invalidate(middle); }
+        bool more = awake.Moving || shake.Moving || face == 1 || face == 2;
+        if (!more) { Invalidate(); }
+        return more;
+    }
+
+    // ---- the pointer
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        mouse = e.Location;
+        var c = Cursor.Position;
+        bool far = Math.Abs(c.X - lastMouse.X) + Math.Abs(c.Y - lastMouse.Y) > S(24);
+        if (far && Environment.TickCount - since > 2500) { lastMouse = c; Locker.Wake(true); }
+        used = Environment.TickCount;
+        Cursor = hot.Any(h => h.Key.Contains(mouse)) ? Cursors.Hand : Cursors.Default;
+        if (main && awake.Value > 0) { Invalidate(middle); }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (leaving) { return; }
+        int what = awake.Value > 0.5 ? hot.Where(h => h.Key.Contains(e.Location)).Select(h => h.Value).DefaultIfEmpty(-1).First() : -1;
+        if (what < 0) { Locker.Wake(true); }
+        else if (what < 10) { Locker.Key(0x30 + what); }
+        else if (what == 10) { Locker.Key(8); }
+        else if (what == 11) { keypad = !keypad; Invalidate(middle); }
+        else if (what == 12) { Locker.LookForFace(); }
+        else if (what == 13) { Locker.WindowsSignIn(); }
+        else if (what == 14) { Application.SetSuspendState(PowerState.Suspend, false, false); }
+        else if (what == 15) { Locker.Key(0x0D); }
+    }
+
+    // for pictures of a hidden preview
+    public void Test(string what)
+    {
+        if (what == "idle") { return; }
+        awake.Set(1);
+        typed = what == "awake" ? "123" : "";
+        if (what == "keypad") { keypad = true; typed = "12"; }
+        if (what == "face") { face = 1; said = "Looking for your face\u2026"; ring.Set(0.4f); }
+        if (what == "turn") { face = 2; said = "Turn your head to the left"; ring.Set(0.4f); }
+        if (what == "wrong") { said = "Wrong PIN. 3 tries left"; }
+        if (what == "done") { face = 3; said = "Welcome back"; }
+    }
+
+    // ---- drawing
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        double v = Motion.Clamp(awake.Value);
+        g.CompositingMode = CompositingMode.SourceCopy;
+        if (v < 1) { g.DrawImage(clear, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel); }
+        g.CompositingMode = CompositingMode.SourceOver;
+        if (v >= 1) { g.DrawImage(soft, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel); }
+        else if (v > 0) { using (var ia = new ImageAttributes()) { ia.SetColorMatrix(new ColorMatrix { Matrix33 = (float)v }); g.DrawImage(soft, e.ClipRectangle, e.ClipRectangle.X, e.ClipRectangle.Y, e.ClipRectangle.Width, e.ClipRectangle.Height, GraphicsUnit.Pixel, ia); } }
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        int w = Width, h = Height;
+        using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+        {
+            Color ink = Color.FromArgb(242, 255, 255, 255);
+            int top = h * 9 / 100;
+            using (var b = new SolidBrush(ink))
+            {
+                g.DrawString(DateTime.Now.ToString("dddd, d MMMM", CultureInfo.CurrentCulture), dateFont, b, new RectangleF(0, top, w, S(36)), mid);
+                g.DrawString(clock, clockFont, b, new RectangleF(0, top + S(26), w, S(150)), mid);
+            }
+            hot.Clear();
+            if (!main) { return; }
+            if (v < 1)
+            {
+                using (var b = new SolidBrush(Color.FromArgb((int)(200 * (1 - v)), 255, 255, 255)))
+                using (var shade = new SolidBrush(Color.FromArgb((int)(90 * (1 - v)), 0, 0, 0)))
+                {
+                    var r = new RectangleF(0, h - S(74), w, S(30));
+                    g.DrawString("Press a key or click to unlock", textFont, shade, new RectangleF(r.X + 1, r.Y + 1, r.Width, r.Height), mid);
+                    g.DrawString("Press a key or click to unlock", textFont, b, r, mid);
+                }
+            }
+            if (v > 0) { DrawMain(g, v, mid); }
+        }
+    }
+
+    void DrawMain(Graphics g, double v, StringFormat mid)
+    {
+        int w = Width, h = Height, a = (int)(255 * v);
+        int rise = (int)((1 - v) * S(26));
+        int x = w / 2, d = S(92);
+        int by = h - S(58), tall = S(94 + 52 + 36 + 46 + 38) + (keypad ? S(56 * 4 + 12 * 4 + 4) : 0);
+        int y = Math.Min(h * 50 / 100, by - S(10) - tall) + rise;
+        var av = new Rectangle(x - d / 2, y, d, d);
+        DrawFace(g, av);
+        // the ring: it runs while looking, and is green when the face, finger or PIN is right
+        var round = Rectangle.Inflate(av, S(7), S(7));
+        if (face == 1 || face == 2)
+        {
+            using (var p = new Pen(Color.FromArgb(a * 60 / 255, 255, 255, 255), S(3))) { g.DrawEllipse(p, round); }
+            using (var p = new Pen(Color.FromArgb(a, face == 2 ? Color.FromArgb(255, 204, 0) : Color.FromArgb(90, 200, 250)), S(3)) { StartCap = LineCap.Round, EndCap = LineCap.Round }) { g.DrawArc(p, round, (float)(ring.Value * 360) - 90, 90); }
+        }
+        else if (face == 3) { using (var p = new Pen(Color.FromArgb(52, 199, 89), S(4))) { g.DrawEllipse(p, round); } }
+        using (var white = new SolidBrush(Color.FromArgb(a * 240 / 255, 255, 255, 255)))
+        using (var dim = new SolidBrush(Color.FromArgb(a * 190 / 255, 255, 255, 255)))
+        {
+            g.DrawString(ThisPC.FullName(), nameFont, white, new RectangleF(0, av.Bottom + S(14), w, S(28)), mid);
+            // the PIN: a round field with a dot for each digit
+            int off = shake.Value > 0 ? (int)(Math.Sin(shake.Value * Math.PI * 7) * S(12) * shake.Value) : 0;
+            var field = new Rectangle(x - S(112) + off, av.Bottom + S(52), S(224), S(36));
+            using (var p = Theme.Round(field, field.Height / 2f)) using (var b = new SolidBrush(Color.FromArgb(a * 62 / 255, 255, 255, 255))) using (var edge = new Pen(Color.FromArgb(a * 60 / 255, 255, 255, 255))) { g.FillPath(b, p); g.DrawPath(edge, p); }
+            if (typed.Length == 0) { g.DrawString("Enter PIN", textFont, dim, field, mid); }
+            else
+            {
+                int gap = S(14), start = x + off - (typed.Length - 1) * gap / 2;
+                for (int i = 0; i < typed.Length; i++) { g.FillEllipse(white, start + i * gap - S(4), field.Y + field.Height / 2f - S(4), S(8), S(8)); }
+                Button(g, new Rectangle(field.Right - S(33), field.Y + S(3), S(30), S(30)), "\uE72A", 15, a, mid, true);
+            }
+            string line = said.Length > 0 ? said : Hint();
+            g.DrawString(line, smallFont, dim, new RectangleF(0, field.Bottom + S(10), w, S(24)), mid);
+            int below = field.Bottom + S(44);
+            if (keypad) { below = Keys2(g, x, below, a, white, mid); }
+            // the small buttons under it
+            var row = new List<KeyValuePair<string, int>> { new KeyValuePair<string, int>("\uE75F", 11) };
+            if (Locker.UseFace) { row.Add(new KeyValuePair<string, int>("\uE722", 12)); }
+            int bx = x - (row.Count * S(38) + (row.Count - 1) * S(12)) / 2;
+            foreach (var r in row) { Button(g, new Rectangle(bx, below, S(38), S(38)), r.Key, r.Value, a, mid, false); bx += S(50); }
+            // the bottom: Sleep and Windows' own sign-in
+            foreach (var t in new[] { new KeyValuePair<string, int>("Sleep", 14), new KeyValuePair<string, int>("Use Windows sign-in", 13) })
+            {
+                var r = t.Value == 14 ? new Rectangle(x - S(170), by, S(120), S(32)) : new Rectangle(x - S(20), by, S(190), S(32));
+                hot.Add(new KeyValuePair<Rectangle, int>(r, t.Value));
+                g.DrawString(t.Key, smallFont, r.Contains(mouse) ? white : dim, r, mid);
+            }
+        }
+    }
+
+    static string Hint()
+    {
+        if (fingerThere == null) { fingerThere = Finger.Added(); }
+        bool f = Locker.UseFinger && fingerThere.Value;
+        return f && Locker.UseFace ? "Look at the camera, touch the reader or enter your PIN" : f ? "Touch the fingerprint reader or enter your PIN" : Locker.UseFace ? "Look at the camera or enter your PIN" : "Enter your PIN to unlock";
+    }
+    static bool? fingerThere;
+    public static void Forget() { fingerThere = null; }
+
+    void Button(Graphics g, Rectangle r, string glyph, int what, int a, StringFormat mid, bool small)
+    {
+        hot.Add(new KeyValuePair<Rectangle, int>(r, what));
+        using (var b = new SolidBrush(Color.FromArgb(a * (r.Contains(mouse) ? 90 : small ? 0 : 46) / 255, 255, 255, 255))) { g.FillEllipse(b, r); }
+        using (var b = new SolidBrush(Color.FromArgb(a * 235 / 255, 255, 255, 255))) { g.DrawString(glyph, iconFont, b, new RectangleF(r.X, r.Y + S(1), r.Width, r.Height), mid); }
+    }
+
+    int Keys2(Graphics g, int x, int y, int a, Brush white, StringFormat mid)
+    {
+        int d = S(56), gap = S(12), left = x - (d * 3 + gap * 2) / 2;
+        for (int i = 0; i < 12; i++)
+        {
+            if (i == 9) { continue; }
+            int n = i == 10 ? 0 : i == 11 ? 10 : i + 1;
+            var r = new Rectangle(left + i % 3 * (d + gap), y + i / 3 * (d + gap), d, d);
+            hot.Add(new KeyValuePair<Rectangle, int>(r, n));
+            if (n < 10) { using (var b = new SolidBrush(Color.FromArgb(a * (r.Contains(mouse) ? 100 : 52) / 255, 255, 255, 255))) { g.FillEllipse(b, r); } }
+            if (n < 10) { g.DrawString(n.ToString(CultureInfo.InvariantCulture), keyFont, white, r, mid); } else { g.DrawString("\uE750", iconFont, white, r, mid); }
+        }
+        return y + 4 * (d + gap) + S(4);
+    }
+
+    void DrawFace(Graphics g, Rectangle av)
+    {
+        var pic = ThisPC.PictureImage();
+        if (pic != null)
+        {
+            using (var path = new GraphicsPath())
+            {
+                path.AddEllipse(av);
+                var clip = g.Clip;
+                g.SetClip(path, CombineMode.Intersect);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(pic, av);
+                g.Clip = clip;
+            }
+            return;
+        }
+        string name = Environment.UserName;
+        using (var b = new LinearGradientBrush(av, Color.FromArgb(120, 170, 255), Color.FromArgb(40, 100, 220), LinearGradientMode.ForwardDiagonal)) { g.FillEllipse(b, av); }
+        using (var f = new Font("Segoe UI Semibold", av.Height * 0.42f, GraphicsUnit.Pixel))
+        using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(name.Length > 0 ? name.Substring(0, 1).ToUpperInvariant() : "J", f, Brushes.White, av, mid); }
+    }
+}
+
+// ---------------------------------------------------------------- face unlock with a normal camera
+// Two small networks of the OpenCV Zoo find a face (YuNet, MIT license) and turn it into 128 numbers (SFace, Apache 2.0);
+// Windows' own machine learning runs them on this PC. Nothing is sent anywhere and no picture is kept. A normal camera
+// sees no depth as an infrared one does, so by default the head has to be turned to a side chosen at that moment: on a
+// flat photo the nose does not move between the eyes.
+class CameraFrame { public byte[] Bgra = new byte[4]; public int W = 1, H = 1; }
+class FoundFace
+{
+    public float Score;
+    public RectangleF Box;
+    public PointF[] Points;     // the eye at the picture's left, the other eye, the nose, the mouth's corners
+
+    // Where the nose is, counted in steps along the eyes (x) and from the eyes down to the mouth (y). Turning, tilting or
+    // squeezing a flat picture moves all five points together and leaves these two as they were; on a real head the nose
+    // stands out, so it moves when the head turns.
+    PointF Nose()
+    {
+        float ex = Points[1].X - Points[0].X, ey = Points[1].Y - Points[0].Y;
+        float mx = (Points[3].X + Points[4].X - Points[0].X - Points[1].X) / 2, my = (Points[3].Y + Points[4].Y - Points[0].Y - Points[1].Y) / 2;
+        float nx = Points[2].X - Points[0].X, ny = Points[2].Y - Points[0].Y, d = ex * my - ey * mx;
+        if (Math.Abs(d) < 0.001f) { return new PointF(0.5f, 0.5f); }
+        return new PointF((nx * my - ny * mx) / d, (ex * ny - ey * nx) / d);
+    }
+    public float Turn { get { return Nose().X; } }     // 0.5 straight ahead, more or less when the head turns
+    public float Nod { get { return Nose().Y; } }      // less when it looks up, more when it looks down
+}
+
+static class FaceModel
+{
+    class Part { public string File, Url, Sha; public long Size; }
+    const string Zoo = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/";
+    static readonly Part[] parts = {
+        new Part { File = "face_detection_yunet_2023mar.onnx", Url = Zoo + "face_detection_yunet/face_detection_yunet_2023mar.onnx", Size = 232589, Sha = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4" },
+        new Part { File = "face_recognition_sface_2021dec.onnx", Url = Zoo + "face_recognition_sface/face_recognition_sface_2021dec.onnx", Size = 38696353, Sha = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79" } };
+    public static string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\models");
+    public const string SizeText = "39 MB";
+
+    static string At(Part p) { return Path.Combine(Folder, p.File); }
+    static bool There(Part p) { var f = new FileInfo(At(p)); return f.Exists && f.Length == p.Size; }
+    public static bool Has { get { return FaceEngine.Built && parts.All(There); } }
+
+    static bool Right(string file, Part p)
+    {
+        using (var s = File.OpenRead(file)) using (var h = System.Security.Cryptography.SHA256.Create()) { return BitConverter.ToString(h.ComputeHash(s)).Replace("-", "").Equals(p.Sha, StringComparison.OrdinalIgnoreCase); }
+    }
+    // the file's path, once it is sure to be the right one
+    public static string Checked(int i) { if (!Right(At(parts[i]), parts[i])) { throw new InvalidDataException(parts[i].File + " is not the file JanOS knows"); } return At(parts[i]); }
+
+    // null when both files are there, else what went wrong
+    public static string Download(Action<int> percent)
+    {
+        try
+        {
+            System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;     // TLS 1.2
+            Directory.CreateDirectory(Folder);
+            long all = parts.Sum(p => p.Size), done = 0;
+            foreach (var p in parts)
+            {
+                if (There(p) && Right(At(p), p)) { done += p.Size; continue; }
+                string part = At(p) + ".part";
+                var q = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(p.Url);
+                q.UserAgent = "JanOS";
+                q.Timeout = q.ReadWriteTimeout = 30000;
+                using (var a = q.GetResponse()) using (var from = a.GetResponseStream()) using (var to = File.Create(part))
+                {
+                    var b = new byte[81920];
+                    int n;
+                    long got = 0;
+                    while ((n = from.Read(b, 0, b.Length)) > 0) { got += n; if (got > p.Size) { break; } to.Write(b, 0, n); percent((int)((done + got) * 100 / all)); }
+                }
+                if (!Right(part, p)) { File.Delete(part); return "What came is not the file JanOS knows, so it was not kept."; }
+                File.Delete(At(p));
+                File.Move(part, At(p));
+                done += p.Size;
+            }
+            return null;
+        }
+        catch (Exception ex) { Log.Write("face files: " + ex.Message); return "The files could not be downloaded: " + ex.Message; }
+    }
+
+    public static void Remove() { foreach (var p in parts) { try { File.Delete(At(p)); } catch (Exception ex) { Log.Write("face files: " + ex.Message); } } }
+
+    // ---- the arithmetic (no Windows in it, so the tests can check it)
+    public static float Alike(float[] a, float[] b)
+    {
+        if (a.Length != b.Length) { return 0; }
+        double ab = 0, aa = 0, bb = 0;
+        for (int i = 0; i < a.Length; i++) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; }
+        return aa <= 0 || bb <= 0 ? 0 : (float)(ab / Math.Sqrt(aa * bb));
+    }
+    public static float Alike(float[] a, List<float[]> known) { float best = 0; foreach (var k in known) { best = Math.Max(best, Alike(a, k)); } return best; }
+
+    // the picture fitted into a square of the network's size: blue, green, red, one after the other
+    public static float[] Square(CameraFrame f, int size, out float scale)
+    {
+        scale = Math.Min(size / (float)f.W, size / (float)f.H);
+        var t = new float[3 * size * size];
+        int w = Math.Min(size, (int)(f.W * scale)), h = Math.Min(size, (int)(f.H * scale)), plane = size * size;
+        for (int y = 0; y < h; y++)
+        {
+            float fy = Math.Min(f.H - 1.001f, y / scale);
+            int y0 = (int)fy, y1 = Math.Min(f.H - 1, y0 + 1);
+            float ky = fy - y0;
+            for (int x = 0; x < w; x++)
+            {
+                float fx = Math.Min(f.W - 1.001f, x / scale);
+                int x0 = (int)fx, x1 = Math.Min(f.W - 1, x0 + 1);
+                float kx = fx - x0;
+                int a = (y0 * f.W + x0) * 4, b = (y0 * f.W + x1) * 4, c = (y1 * f.W + x0) * 4, d = (y1 * f.W + x1) * 4, to = y * size + x;
+                for (int k = 0; k < 3; k++) { t[k * plane + to] = (f.Bgra[a + k] * (1 - kx) + f.Bgra[b + k] * kx) * (1 - ky) + (f.Bgra[c + k] * (1 - kx) + f.Bgra[d + k] * kx) * ky; }
+            }
+        }
+        return t;
+    }
+
+    // the finder's answers for one grid (8, 16 or 32 pixels a step) as faces in the picture
+    public static void Read(List<FoundFace> to, int size, int step, float[] cls, float[] obj, float[] box, float[] points, float scale, float least)
+    {
+        int cols = size / step;
+        for (int i = 0; i < cols * cols; i++)
+        {
+            float s = (float)Math.Sqrt(Math.Max(0, Math.Min(1, cls[i])) * Math.Max(0, Math.Min(1, obj[i])));
+            if (s < least) { continue; }
+            int c = i % cols, r = i / cols;
+            float cx = (c + box[i * 4]) * step, cy = (r + box[i * 4 + 1]) * step, w = (float)Math.Exp(box[i * 4 + 2]) * step, h = (float)Math.Exp(box[i * 4 + 3]) * step;
+            var f = new FoundFace { Score = s, Box = new RectangleF((cx - w / 2) / scale, (cy - h / 2) / scale, w / scale, h / scale), Points = new PointF[5] };
+            for (int k = 0; k < 5; k++) { f.Points[k] = new PointF((points[i * 10 + k * 2] + c) * step / scale, (points[i * 10 + k * 2 + 1] + r) * step / scale); }
+            to.Add(f);
+        }
+    }
+
+    // the best of those that lie on each other
+    public static List<FoundFace> Best(List<FoundFace> all)
+    {
+        var keep = new List<FoundFace>();
+        foreach (var f in all.OrderByDescending(x => x.Score))
+        {
+            bool same = false;
+            foreach (var k in keep) { var i = RectangleF.Intersect(f.Box, k.Box); float a = i.Width * i.Height; if (a / (f.Box.Width * f.Box.Height + k.Box.Width * k.Box.Height - a) > 0.3f) { same = true; break; } }
+            if (!same) { keep.Add(f); }
+        }
+        return keep;
+    }
+
+    // where the eyes, nose and mouth belong in the 112 x 112 picture the describing network was taught with
+    static readonly PointF[] Usual = { new PointF(38.2946f, 51.6963f), new PointF(73.5318f, 51.5014f), new PointF(56.0252f, 71.7366f), new PointF(41.5493f, 92.3655f), new PointF(70.7299f, 92.2041f) };
+
+    // turned, scaled and moved so that they are there: red, green, blue
+    public static float[] Aligned(CameraFrame f, PointF[] p)
+    {
+        float mx = p.Average(q => q.X), my = p.Average(q => q.Y), ux = Usual.Average(q => q.X), uy = Usual.Average(q => q.Y);
+        double a = 0, b = 0, n = 0;
+        for (int i = 0; i < 5; i++) { double x = Usual[i].X - ux, y = Usual[i].Y - uy, X = p[i].X - mx, Y = p[i].Y - my; a += x * X + y * Y; b += x * Y - y * X; n += x * x + y * y; }
+        a /= n; b /= n;
+        const int size = 112;
+        var t = new float[3 * size * size];
+        for (int y = 0; y < size; y++) for (int x = 0; x < size; x++)
+        {
+            double fx = a * (x - ux) - b * (y - uy) + mx, fy = b * (x - ux) + a * (y - uy) + my;
+            if (fx < 0 || fy < 0 || fx >= f.W - 1 || fy >= f.H - 1) { continue; }
+            int x0 = (int)fx, y0 = (int)fy, at = (y0 * f.W + x0) * 4, under = at + f.W * 4;
+            double kx = fx - x0, ky = fy - y0;
+            for (int k = 0; k < 3; k++) { t[k * size * size + y * size + x] = (float)((f.Bgra[at + 2 - k] * (1 - kx) + f.Bgra[at + 6 - k] * kx) * (1 - ky) + (f.Bgra[under + 2 - k] * (1 - kx) + f.Bgra[under + 6 - k] * kx) * ky); }
+        }
+        return t;
+    }
+
+    public static bool Dark(CameraFrame f) { long sum = 0; int n = 0; for (int i = 1; i < f.Bgra.Length; i += 4 * 97) { sum += f.Bgra[i]; n++; } return n > 0 && sum / n < 28; }
+}
+
+#if !NOMEDIA
+class FaceEngine : IDisposable
+{
+    public const bool Built = true;
+    readonly Windows.AI.MachineLearning.LearningModelSession finder, describer;
+    readonly string findIn, describeIn;
+
+    public FaceEngine()
+    {
+        finder = Open(FaceModel.Checked(0), out findIn);
+        describer = Open(FaceModel.Checked(1), out describeIn);
+    }
+
+    static Windows.AI.MachineLearning.LearningModelSession Open(string file, out string input)
+    {
+        var m = Windows.AI.MachineLearning.LearningModel.LoadFromFilePath(file);
+        input = m.InputFeatures[0].Name;
+        return new Windows.AI.MachineLearning.LearningModelSession(m, new Windows.AI.MachineLearning.LearningModelDevice(Windows.AI.MachineLearning.LearningModelDeviceKind.Cpu));
+    }
+
+    static Windows.AI.MachineLearning.LearningModelEvaluationResult Ask(Windows.AI.MachineLearning.LearningModelSession s, string input, int size, float[] data)
+    {
+        var b = new Windows.AI.MachineLearning.LearningModelBinding(s);
+        b.Bind(input, Windows.AI.MachineLearning.TensorFloat.CreateFromArray(new long[] { 1, 3, size, size }, data));
+        return s.Evaluate(b, "");
+    }
+    static float[] Out(Windows.AI.MachineLearning.LearningModelEvaluationResult r, string name) { return ((Windows.AI.MachineLearning.TensorFloat)r.Outputs[name]).GetAsVectorView().ToArray(); }
+
+    // the largest face in the picture (null: none)
+    public FoundFace Find(CameraFrame f)
+    {
+        const int size = 640;
+        float scale;
+        var r = Ask(finder, findIn, size, FaceModel.Square(f, size, out scale));
+        var all = new List<FoundFace>();
+        foreach (int step in new[] { 8, 16, 32 }) { FaceModel.Read(all, size, step, Out(r, "cls_" + step), Out(r, "obj_" + step), Out(r, "bbox_" + step), Out(r, "kps_" + step), scale, 0.7f); }
+        return FaceModel.Best(all).OrderByDescending(x => x.Box.Width * x.Box.Height).FirstOrDefault();
+    }
+
+    public float[] Describe(CameraFrame f, FoundFace face)
+    {
+        var r = Ask(describer, describeIn, 112, FaceModel.Aligned(f, face.Points));
+        return ((Windows.AI.MachineLearning.TensorFloat)r.Outputs.First().Value).GetAsVectorView().ToArray();
+    }
+
+    public void Dispose() { finder.Dispose(); describer.Dispose(); }
+}
+
+// The PC's camera, a picture at a time, straight from memory.
+class FaceCamera : IDisposable
+{
+    Windows.Media.Capture.MediaCapture capture;
+    Windows.Media.Capture.Frames.MediaFrameReader reader;
+    readonly object gate = new object();
+    readonly AutoResetEvent fresh = new AutoResetEvent(false);
+    CameraFrame last;
+
+    static T Wait<T>(Windows.Foundation.IAsyncOperation<T> op)
+    {
+        using (var done = new ManualResetEvent(false)) { op.Completed = (o, s) => done.Set(); if (!done.WaitOne(8000)) { throw new TimeoutException("the camera did not answer"); } return op.GetResults(); }
+    }
+    static void Wait(Windows.Foundation.IAsyncAction op)
+    {
+        using (var done = new ManualResetEvent(false)) { op.Completed = (o, s) => done.Set(); if (!done.WaitOne(8000)) { throw new TimeoutException("the camera did not answer"); } op.GetResults(); }
+    }
+
+    public static bool There()
+    {
+        try { return Wait(Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(Windows.Devices.Enumeration.DeviceClass.VideoCapture)).Count > 0; }
+        catch (Exception ex) { Log.Write("camera: " + ex.Message); return false; }
+    }
+
+    public FaceCamera()
+    {
+        try
+        {
+            capture = new Windows.Media.Capture.MediaCapture();
+            Wait(capture.InitializeAsync(new Windows.Media.Capture.MediaCaptureInitializationSettings {
+                StreamingCaptureMode = Windows.Media.Capture.StreamingCaptureMode.Video, MemoryPreference = Windows.Media.Capture.MediaCaptureMemoryPreference.Cpu }));
+            var source = capture.FrameSources.Values.Where(s => s.Info.SourceKind == Windows.Media.Capture.Frames.MediaFrameSourceKind.Color)
+                .OrderByDescending(s => s.Info.MediaStreamType == Windows.Media.Capture.MediaStreamType.VideoPreview).FirstOrDefault();
+            if (source == null) { throw new InvalidOperationException("it has no color picture"); }
+            reader = Wait(capture.CreateFrameReaderAsync(source, "BGRA8"));
+            reader.FrameArrived += OnFrame;
+            var st = Wait(reader.StartAsync());
+            if (st != Windows.Media.Capture.Frames.MediaFrameReaderStartStatus.Success) { throw new InvalidOperationException("it did not start (" + st + ")"); }
+        }
+        catch (Exception) { Dispose(); throw; }
+    }
+
+    void OnFrame(Windows.Media.Capture.Frames.MediaFrameReader r, Windows.Media.Capture.Frames.MediaFrameArrivedEventArgs e)
+    {
+        try
+        {
+            using (var f = r.TryAcquireLatestFrame())
+            {
+                if (f == null || f.VideoMediaFrame == null || f.VideoMediaFrame.SoftwareBitmap == null) { return; }
+                using (var b = f.VideoMediaFrame.SoftwareBitmap)
+                using (var c = b.BitmapPixelFormat == Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8 ? null : Windows.Graphics.Imaging.SoftwareBitmap.Convert(b, Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8))
+                {
+                    var from = c ?? b;
+                    var n = new CameraFrame { W = from.PixelWidth, H = from.PixelHeight };
+                    n.Bgra = new byte[n.W * n.H * 4];
+                    var buf = new Windows.Storage.Streams.Buffer((uint)n.Bgra.Length);
+                    from.CopyToBuffer(buf);
+                    Windows.Storage.Streams.DataReader.FromBuffer(buf).ReadBytes(n.Bgra);
+                    lock (gate) { last = n; }
+                    fresh.Set();
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("camera picture: " + ex.Message); }
+    }
+
+    // the newest picture not seen yet (null: none came in time)
+    public CameraFrame Next(int ms) { if (!fresh.WaitOne(ms)) { return null; } lock (gate) { return last; } }
+
+    public void Dispose()
+    {
+        try { if (reader != null) { reader.FrameArrived -= OnFrame; Wait(reader.StopAsync()); reader.Dispose(); reader = null; } } catch (Exception ex) { Log.Write("camera: " + ex.Message); }
+        try { if (capture != null) { capture.Dispose(); capture = null; } } catch (Exception) { }
+    }
+}
+#else
+class FaceEngine : IDisposable
+{
+    public static readonly bool Built = false;
+    public FoundFace Find(CameraFrame f) { return null; }
+    public float[] Describe(CameraFrame f, FoundFace face) { return new float[0]; }
+    public void Dispose() { }
+}
+class FaceCamera : IDisposable
+{
+    public static bool There() { return false; }
+    public CameraFrame Next(int ms) { return null; }
+    public void Dispose() { }
+}
+#endif
+
+static class FaceUnlock
+{
+    // how alike two descriptions have to be: the network's makers use 0.36 for "the same person"; a lock asks for more
+    public const float Same = 0.50f, SameTurned = 0.38f, Straight = 0.10f, Turned = 0.16f;     // a flat photo moves the nose by less than 0.08
+    static int run;
+    static readonly Random dice = new Random();
+
+    // The decision, picture by picture, without the camera (the tests feed it numbers).
+    public class Judge
+    {
+        readonly bool turn;
+        readonly float middle;
+        readonly int side;         // 1: the nose goes to larger numbers when the head turns left
+        readonly int want;         // 1 left, -1 right
+        int good, turned, other;
+        public int State = 1;      // 1 looking, 2 waiting for the turn, 3 known, 4 someone else
+        public Judge(bool turn, float middle, int side, int want) { this.turn = turn; this.middle = middle; this.side = side; this.want = want; }
+        public string Ask { get { return want > 0 ? "Turn your head to the left" : "Turn your head to the right"; } }
+
+        public int See(bool face, float alike, float nose)
+        {
+            if (State >= 3) { return State; }
+            if (!face) { good = 0; turned = 0; if (State == 2) { State = 1; } return State; }     // gone: from the start again
+            float moved = (nose - middle) * side * want;
+            if (State == 1)
+            {
+                if (alike >= Same && Math.Abs(nose - middle) < Straight) { other = 0; if (++good >= 2) { State = turn ? 2 : 3; } }
+                else { good = 0; if (alike < 0.30f && ++other >= 12) { State = 4; } }
+            }
+            else
+            {
+                if (alike < 0.25f) { State = 1; good = turned = 0; }                             // another face came in
+                else if (moved >= Turned && alike >= SameTurned) { if (++turned >= 2) { State = 3; } }
+                else { turned = 0; }
+            }
+            return State;
+        }
+    }
+
+    // tell(1 or 2, text) while looking, tell(3) when known, tell(0, why) when not
+    public static void Start(bool turn, Action<int, string> tell)
+    {
+        int mine = Interlocked.Increment(ref run);
+        var t = new Thread(() =>
+        {
+            Action<int, string> say = (s, x) => { if (run == mine) { tell(s, x); } };
+            string end = "Face not recognized. Enter your PIN";
+            try
+            {
+                using (var camera = new FaceCamera())
+                using (var engine = new FaceEngine())
+                {
+                    int want;
+                    lock (dice) { want = dice.Next(2) == 0 ? 1 : -1; }
+                    var judge = new Judge(turn, LockData.Straight, LockData.Side, want);
+                    int began = Environment.TickCount, state = 1;
+                    bool dark = false, seen = false;
+                    while (run == mine && Environment.TickCount - began < (state == 2 ? 18000 : 12000))
+                    {
+                        var f = camera.Next(1500);
+                        if (f == null) { continue; }
+                        dark = FaceModel.Dark(f);
+                        var face = engine.Find(f);
+                        bool near = face != null && face.Box.Width >= f.H * 0.12f;
+                        seen |= near;
+                        int now = judge.See(near, near ? FaceModel.Alike(engine.Describe(f, face), LockData.Faces) : 0, near ? face.Turn : 0);
+                        if (now != state) { state = now; if (state == 1) { say(1, "Looking for your face\u2026"); } else if (state == 2) { say(2, judge.Ask); } }
+                        if (state == 3) { say(3, ""); return; }
+                        if (state == 4) { break; }
+                    }
+                    if (!seen) { end = dark ? "Too dark for the camera. Enter your PIN" : "No face seen. Enter your PIN"; }
+                }
+            }
+            catch (Exception ex) { Log.Write("face unlock: " + ex.Message); end = "The camera cannot be used now. Enter your PIN"; }
+            say(0, end);
+        });
+        t.IsBackground = true;
+        t.Name = "Face unlock";
+        t.Start();
+    }
+
+    public static void Stop() { Interlocked.Increment(ref run); }
+}
+
+// Learning a face: the camera's picture in a round window, and a ring that fills while the head turns to each side.
+class FaceSheet : Form
+{
+    readonly float scale;
+    readonly Font head, font;
+    static readonly string[] Asks = { "Look straight at the camera", "Turn your head slowly to the left", "Now slowly to the right", "Look up a little", "Look down a little" };
+    readonly object gate = new object();
+    readonly Anim part = new Anim(0);
+    Bitmap picture;
+    int step;
+    volatile bool stop;
+    string say = "Starting the camera\u2026", hint = "";
+    bool done, failed;
+    Rectangle button;
+    public static bool Run(IWin32Window owner, float scale) { using (var f = new FaceSheet(scale)) { f.ShowDialog(owner); return f.done; } }
+
+    int S(float v) { return (int)Math.Round(v * scale); }
+
+    FaceSheet(float scale)
+    {
+        this.scale = scale;
+        Text = "Set up face unlock";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.CenterParent;
+        ShowInTaskbar = false;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        ClientSize = new Size(S(440), S(520));
+        head = new Font("Segoe UI Semibold", S(19), GraphicsUnit.Pixel);
+        font = new Font("Segoe UI", S(14), GraphicsUnit.Pixel);
+        Shown += (s, e) => { if (!Program.Hidden) { var t = new Thread(Learn) { IsBackground = true, Name = "Face setup" }; t.Start(); } };
+        FormClosed += (s, e) => { stop = true; };
+    }
+
+    // for pictures: how it looks half way
+    public static void Picture(string file, float scale)
+    {
+        using (var f = new FaceSheet(scale)) using (var b = new Bitmap(f.Width, f.Height))
+        {
+            f.say = Asks[2]; f.step = 2; f.part.Set(2);
+            f.picture = new Bitmap(320, 240);
+            using (var g = Graphics.FromImage(f.picture)) using (var l = new LinearGradientBrush(new Rectangle(0, 0, 320, 240), Color.SlateGray, Color.DarkSlateBlue, 60f)) { g.FillRectangle(l, 0, 0, 320, 240); }
+            f.CreateControl();
+            f.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+            b.Save(file, ImageFormat.Png);
+        }
+    }
+
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; return cp; } }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); int round = 2; Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); }
+    protected override bool ProcessCmdKey(ref Message msg, Keys k) { if (k == Keys.Escape || (k == Keys.Enter && (done || failed))) { Close(); return true; } return base.ProcessCmdKey(ref msg, k); }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); if (button.Contains(e.Location)) { Close(); } }
+
+    void Redraw() { try { BeginInvoke(new Action(() => { part.Go(step, 300); Invalidate(); })); } catch (Exception) { } }
+
+    void Learn()
+    {
+        try
+        {
+            using (var camera = new FaceCamera())
+            using (var engine = new FaceEngine())
+            {
+                var faces = new List<float[]>();
+                float middle = 0, level = 0;
+                int side = 1, got = 0, began = Environment.TickCount;
+                var first = new List<float[]>();
+                while (!stop && step < 5)
+                {
+                    var f = camera.Next(1500);
+                    if (f == null) { hint = "The camera sends no picture"; Redraw(); continue; }
+                    Show(f);
+                    say = Asks[step];
+                    var face = engine.Find(f);
+                    if (face == null) { hint = FaceModel.Dark(f) ? "It is too dark here" : "No face to be seen"; Redraw(); continue; }
+                    if (face.Box.Width < f.H * 0.22f) { hint = "Come a little closer"; Redraw(); continue; }
+                    hint = "";
+                    float turn = face.Turn, nod = face.Nod;
+                    bool right = false;
+                    if (step == 0) { right = Math.Abs(turn - 0.5f) < 0.12f; }
+                    else if (step == 1) { right = Math.Abs(turn - middle) >= FaceUnlock.Turned + 0.02f; if (right && got == 0) { side = turn > middle ? 1 : -1; } right = right && (turn - middle) * side > 0; }
+                    else if (step == 2) { right = (turn - middle) * side <= -(FaceUnlock.Turned + 0.02f); }
+                    else { right = (step == 3 ? level - nod : nod - level) >= 0.05f && Math.Abs(turn - middle) < 0.12f; }
+                    if (right)
+                    {
+                        var d = engine.Describe(f, face);
+                        if (faces.Count > 0 && FaceModel.Alike(d, first) < 0.30f) { hint = "Only one person, please"; }
+                        else
+                        {
+                            faces.Add(d);
+                            if (step == 0) { first.Add(d); middle += turn; level += nod; }
+                            if (++got >= (step == 0 ? 5 : 3)) { if (step == 0) { middle /= got; level /= got; } step++; got = 0; began = Environment.TickCount; }
+                            else { Thread.Sleep(120); }
+                        }
+                    }
+                    // up and down only make it better: not needed when they do not come
+                    else if (step >= 3 && Environment.TickCount - began > 7000) { step++; got = 0; began = Environment.TickCount; }
+                    Redraw();
+                }
+                if (stop) { return; }
+                done = LockData.SetFaces(faces, middle, side);
+                failed = !done;
+                say = done ? "Your face is set up" : "It could not be saved";
+                hint = done ? "The lock screen knows you now. Your PIN always works too." : "";
+            }
+        }
+        catch (Exception ex) { Log.Write("face setup: " + ex.Message); failed = true; say = "The camera cannot be used"; hint = "Is another app using it, or is camera access off in Windows?"; }
+        Redraw();
+    }
+
+    // like a mirror
+    void Show(CameraFrame f)
+    {
+        var b = new Bitmap(f.W / 2, f.H / 2, PixelFormat.Format32bppRgb);
+        var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+        var row = new int[b.Width];
+        for (int y = 0; y < b.Height; y++)
+        {
+            for (int x = 0; x < b.Width; x++) { int at = (y * 2 * f.W + (b.Width - 1 - x) * 2) * 4; row[x] = f.Bgra[at] | (f.Bgra[at + 1] << 8) | (f.Bgra[at + 2] << 16); }
+            Marshal.Copy(row, 0, new IntPtr(d.Scan0.ToInt64() + y * d.Stride), row.Length);
+        }
+        b.UnlockBits(d);
+        lock (gate) { if (picture != null) { picture.Dispose(); } picture = b; }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        g.Clear(Theme.Dark ? Color.FromArgb(36, 36, 40) : Color.FromArgb(246, 246, 248));
+        Color ink = Theme.Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 28, 30), dim = Color.FromArgb(140, 140, 146);
+        int d = S(260), x = (Width - d) / 2, y = S(50);
+        var round = new Rectangle(x, y, d, d);
+        using (var p = new GraphicsPath())
+        {
+            p.AddEllipse(round);
+            var clip = g.Clip;
+            g.SetClip(p);
+            lock (gate)
+            {
+                if (picture == null) { g.Clear(Color.FromArgb(20, 20, 24)); }
+                else { float k = d / (float)picture.Height; float w = picture.Width * k; g.DrawImage(picture, x + (d - w) / 2, y, w, d); }
+            }
+            g.Clip = clip;
+        }
+        // small lines around it, green as far as it has got
+        const int lines = 72;
+        float full = done ? lines : part.Value / 5f * lines;
+        for (int i = 0; i < lines; i++)
+        {
+            double a = i * Math.PI * 2 / lines - Math.PI / 2, r1 = d / 2 + S(10), r2 = d / 2 + (i < full ? S(26) : S(20));
+            float cx = x + d / 2f, cy = y + d / 2f;
+            using (var p = new Pen(i < full ? Color.FromArgb(52, 199, 89) : Color.FromArgb(90, dim), S(3)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            { g.DrawLine(p, cx + (float)(Math.Cos(a) * r1), cy + (float)(Math.Sin(a) * r1), cx + (float)(Math.Cos(a) * r2), cy + (float)(Math.Sin(a) * r2)); }
+        }
+        using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        using (var b = new SolidBrush(ink)) using (var b2 = new SolidBrush(dim))
+        {
+            g.DrawString(say, head, b, new RectangleF(S(20), y + d + S(42), Width - S(40), S(32)), mid);
+            g.DrawString(hint, font, b2, new RectangleF(S(30), y + d + S(76), Width - S(60), S(44)), mid);
+            button = new Rectangle((Width - S(150)) / 2, Height - S(56), S(150), S(36));
+            using (var p = Theme.Round(button, S(9))) using (var f = new SolidBrush(done ? Color.FromArgb(0, 122, 255) : Color.FromArgb(60, dim))) { g.FillPath(f, p); }
+            using (var t = new SolidBrush(done ? Color.White : ink)) { g.DrawString(done ? "Done" : failed ? "Close" : "Cancel", font, t, button, mid); }
+        }
+    }
+
+    protected override void Dispose(bool all) { if (all) { stop = true; head.Dispose(); font.Dispose(); lock (gate) { if (picture != null) { picture.Dispose(); picture = null; } } } base.Dispose(all); }
 }
