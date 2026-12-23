@@ -40,8 +40,8 @@ plainly what it cannot.
 | macOS 27 feature | In JanOS |
 |---|---|
 | One bar for search and questions | **Search or Ask** (Alt+Space). Answers to questions come from the web service you choose (`ask=`); JanOS has no AI of its own |
-| Live items in the menu bar (music, timers) with hiding per item | **Now Playing** and **timers**, each can be hidden. Calls and file transfers: not yet (Windows gives apps no shared API for them) |
-| Transparency slider | `janos glass 0-100` (Mac desktop's glass, or JanOS Desktop's Dock) |
+| Live items in the menu bar (music, timers) with hiding per item | **Now Playing**, **timers**, **calls** (a calling app that uses the microphone) and Files' own **file transfers**, each can be hidden except timers |
+| Transparency slider | `janos glass 0-100` (Mac desktop's glass, or JanOS Desktop's Dock and menu bar) |
 | Notify me when a page changes | `janos watch add <url>` |
 | Adaptive dark mode | `janos appearance auto` (light by day, dark by night) |
 | Ultrawide screens | JanOS Desktop's bars fit any width, and it works on several screens |
