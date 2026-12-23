@@ -1750,7 +1750,7 @@ static class Tiles
 
 // ---------------------------------------------------------------- settings: %LOCALAPPDATA%\JanOS\desktop.txt
 // One key=value per line, read again as soon as the file changes (janos glass writes it):
-//   glass=0-100       the Dock, from clear (0) to tinted (100)
+//   glass=0-100       the Dock and the menu bar, from clear (0) to tinted (100)
 //   nowplaying=0      no Now Playing in the menu bar
 //   ask=<address>     where Ask sends a question, {q} standing for it (default: a web search on Bing)
 //   search_key=off    Alt+Space does not open Search or Ask (the magnifier in the menu bar still does)
@@ -1764,13 +1764,18 @@ static class Tiles
 //   overview_key=0    Windows+Tab opens Windows' Task View, not Overview
 //   files=0           File Explorer instead of Files (the Dock, Windows+E, Downloads and Trash)
 //   corner_tl, corner_tr, corner_bl, corner_br=apps|overview|desktop|notices|search|lock|display   hot corners
-//   menubar_wifi=0, menubar_battery=0, menubar_search=0, menubar_sound=1   the menu bar's icons
+//   menubar_wifi=0, menubar_battery=0, menubar_search=0, menubar_sound=1   the menu bar's icons; also menubar_bluetooth,
+//                     _focus, _night, _display, _dark, _cast, _lock and _screenshot=1
+//   menubar_order=search,sound,...   their order, from right to left
+//   menubar_hide=always|desktop|fullscreen|never   when the menu bar hides (fullscreen)
+//   menubar_calls=0, menubar_transfers=0, menubar_privacy=0   no calls, file copies or privacy icon in the menu bar
 static class Prefs
 {
     public static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\desktop.txt");
     static Dictionary<string, string> values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     static FileSystemWatcher watcher;
     public static event Action Changed;
+    public static readonly Dictionary<string, string> Test = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);     // a preview's -set key=value: saved nowhere
 
     public static void Load()
     {
@@ -1794,7 +1799,7 @@ static class Prefs
     public static string Get(string key, string fallback)
     {
         string v;
-        return values.TryGetValue(key, out v) && v.Length > 0 ? v : fallback;
+        return (Test.TryGetValue(key, out v) || values.TryGetValue(key, out v)) && v.Length > 0 ? v : fallback;
     }
 
     public static int GetInt(string key, int fallback, int min, int max)
@@ -3178,7 +3183,9 @@ static class Checks
             }
             var df = Privacy.Defender();
             object rt;
-            if (df != null && df.TryGetValue("RealTimeProtectionEnabled", out rt) && rt is bool && !(bool)rt && Once("notice_defender"))
+            bool off = df != null && df.TryGetValue("RealTimeProtectionEnabled", out rt) && rt is bool && !(bool)rt;
+            Guards.Defender(off);
+            if (off && Once("notice_defender"))
             {
                 NoticeBoard.Add("JanOS Protect", "Real-time protection is off", "Microsoft Defender is not scanning files as they open. Turn it back on in Windows Security.", "settings:privacy");
             }
@@ -4259,6 +4266,12 @@ class ControlCenter : Form
     readonly List<KeyValuePair<Rectangle, Action>> hits = new List<KeyValuePair<Rectangle, Action>>();
     class Slide { public string Key; public Rectangle Track; public Action<int> Live; }
     readonly List<Slide> slides = new List<Slide>();
+    // controls that can be dragged to the menu bar, and the one being dragged
+    readonly List<KeyValuePair<Rectangle, string>> pins = new List<KeyValuePair<Rectangle, string>>();
+    string pulled;
+    bool pulling;
+    Point pullFrom;
+    DockGhost ghost;
     readonly System.Windows.Forms.Timer again = new System.Windows.Forms.Timer { Interval = 2500 };
     readonly Anims anims;
     readonly Anim show = new Anim(0), swap = new Anim(1);
@@ -4312,7 +4325,7 @@ class ControlCenter : Form
         anims = new Anims(() => { if (Visible && !closing) { Refresh(); } });
         Deactivate += (s, e) => { if (!Program.Hidden && !asking) { Close(true); } };
         again.Tick += (s, e) => { if (Visible && drag == null && !closing) { Read(); } };
-        VisibleChanged += (s, e) => { if (Visible) { again.Start(); } else { again.Stop(); drag = null; } };
+        VisibleChanged += (s, e) => { if (Visible) { again.Start(); } else { again.Stop(); drag = null; EndPull(false); } };
     }
 
     protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x80; return cp; } }   // layered, tool window
@@ -4498,6 +4511,7 @@ class ControlCenter : Form
         if (!IsHandleCreated) { CreateHandle(); }
         hits.Clear();
         slides.Clear();
+        pins.Clear();
         var bmp = new Bitmap(W + M * 2, S(900), PixelFormat.Format32bppPArgb);
         int h;
         using (var g = Graphics.FromImage(bmp))
@@ -4614,6 +4628,8 @@ class ControlCenter : Form
         string wifiSub = wifi == null ? "\u2026" : !wifi.Present ? "Not available" : wifi.HardwareOff ? "Off (Wi-Fi switch)" : !wifi.On ? "Off" : (string.IsNullOrEmpty(wifi.Name) ? "Not connected" : wifi.Name);
         Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(16), conn.Width - S(16), S(44)), "wifi", "\uE701", "Wi-Fi", wifiSub, wifiOn,
             wifi != null && wifi.Present && !wifi.HardwareOff ? (Action)(() => FlipWifi(!wifiOn)) : null, () => Go("wifi"));
+        Pin(new Rectangle(conn.X, conn.Y, conn.Width, conn.Height / 2), "wifi");
+        Pin(new Rectangle(conn.X, conn.Y + conn.Height / 2, conn.Width, conn.Height / 2), "bluetooth");
         bool btOn = bt == true;
         string btSub = !btKnown ? "\u2026" : bt == null ? "Not available" : (btOn ? "On" : "Off");
         Switch(g, new Rectangle(conn.X + S(10), conn.Y + S(80), conn.Width - S(16), S(44)), "bt", "\uE702", "Bluetooth", btSub, btOn,
@@ -4621,12 +4637,14 @@ class ControlCenter : Form
 
         var focus = new Rectangle(conn.Right + gap, y, half, (S(140) - gap) / 2);
         Card(g, focus);
+        Pin(focus, "focus");
         bool focusOn = Notify.FocusOn;
         Switch(g, new Rectangle(focus.X + S(10), focus.Y + (focus.Height - S(44)) / 2, focus.Width - S(16), S(44)), "focus", "\uE708", "Focus",
             focusOn ? Prefs.Get("focus_mode", "Do Not Disturb") : "Off", focusOn,
             () => { if (Notify.FocusOn) { Notify.EndFocus(); } else { Notify.StartFocus(null); } Refresh(); }, () => Go("focus"));
         var night = new Rectangle(focus.X, focus.Bottom + gap, half, focus.Height);
         Card(g, night);
+        Pin(night, "night");
         bool nightOn = Screens.NightShiftNow();
         string ns = Prefs.Get("nightshift", "off").ToLowerInvariant();
         Switch(g, new Rectangle(night.X + S(10), night.Y + (night.Height - S(44)) / 2, night.Width - S(16), S(44)), "night", "\uE706", "Night Shift",
@@ -4640,6 +4658,7 @@ class ControlCenter : Form
             Card(g, r);
             Bar(g, r, "Display", "bright", Now("bright", bright), "\uE706", v => { bright = v; Screens.SetBrightnessSoon(v); }, null);
             Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("display"));
+            Pin(r, "display");
             y = r.Bottom + gap;
         }
         int vol = Sound.Volume(true);
@@ -4650,6 +4669,7 @@ class ControlCenter : Form
             Card(g, r);
             Bar(g, r, "Sound", "vol", Now("vol", muted ? 0 : vol), muted ? "\uE74F" : "\uE767", SetVolume, () => { Sound.SetMuted(true, !Sound.Muted(true)); Refresh(); });
             Hot(new Rectangle(r.X, r.Y, r.Width, S(26)), () => Go("sound"));
+            Pin(r, "sound");
             y = r.Bottom + gap;
         }
         if (NowPlaying.Has && Prefs.Get("nowplaying", "1") != "0")
@@ -4687,11 +4707,13 @@ class ControlCenter : Form
             () => { if (Access.Running("Magnify")) { Apps.Keys(0x5B, 0x1B); } else { Apps.Open("magnify.exe"); } Soon(700, Refresh); },
             () => { if (Access.Running("osk")) { foreach (var p in Process.GetProcessesByName("osk")) { try { p.CloseMainWindow(); } catch (Exception) { } } } else { Apps.Open("osk.exe"); } Soon(700, Refresh); },
             null };
+        string[] pinned = { "lock", "screenshot", "dark", "battery", "cast", null, null, null };
         int gap2 = S(8), quarter = (inner - gap2 * 3) / 4;
         for (int i = 0; i < names.Length; i++)
         {
             var r = new Rectangle(x + (i % 4) * (quarter + gap2), y + (i / 4) * (S(74) + gap2), quarter, S(74));
             Card(g, r);
+            if (pinned[i] != null) { Pin(r, pinned[i]); }
             var c = new Rectangle(r.X + (r.Width - S(32)) / 2, r.Y + S(9), S(32), S(32));
             Circle(g, c, glyphs[i], "small" + i, lit[i], r.Contains(mouse));
             Label(g, names[i], tiny, Ink, new Rectangle(r.X + S(1), c.Bottom + S(3), r.Width - S(2), S(22)), true);
@@ -4711,14 +4733,14 @@ class ControlCenter : Form
     void FlipBluetooth(bool to) { bt = to; Refresh(); Flip(() => Bluetooth.SetOn(to), "Bluetooth"); }
 
     // Windows' dark mode for apps and for Windows itself
-    void SetDark(bool on)
+    void SetDark(bool on) { DarkMode(on); Refresh(); }
+    public static void DarkMode(bool on)
     {
         const string key = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
         Reg.Set(key, "AppsUseLightTheme", on ? 0 : 1, RegistryValueKind.DWord);
         Reg.Set(key, "SystemUsesLightTheme", on ? 0 : 1, RegistryValueKind.DWord);
         ThreadPool.QueueUserWorkItem(_ => Reg.Announce("ImmersiveColorSet"));
         Theme.Load();
-        Refresh();
     }
 
     void Soon(int ms, Action a)
@@ -5075,6 +5097,7 @@ class ControlCenter : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Right && !swap.Moving) { PinMenu(e.Location); return; }
         if (e.Button != MouseButtons.Left || swap.Moving) { return; }
         foreach (var s in slides)
         {
@@ -5089,7 +5112,51 @@ class ControlCenter : Form
             }
         }
         pressed = new Rectangle(e.Location, new Size(1, 1));
+        pulled = PinAt(e.Location);
+        pullFrom = e.Location;
         Refresh();
+    }
+
+    void Pin(Rectangle r, string key) { pins.Add(new KeyValuePair<Rectangle, string>(r, key)); }
+    string PinAt(Point p) { return pins.Where(x => x.Key.Contains(p)).Select(x => x.Value).FirstOrDefault(); }
+
+    // a control is being dragged: its icon follows the pointer, and the menu bar shows where it would go
+    void Pull()
+    {
+        if (!pulling) { pulling = true; pressed = Rectangle.Empty; Cursor = Cursors.Hand; Refresh(); }
+        if (ghost == null) { ghost = new DockGhost(); }
+        int size = S(36);
+        using (var b = new Bitmap(size, size, PixelFormat.Format32bppArgb))
+        {
+            using (var g = Graphics.FromImage(b)) { Glyphs.Tile(g, new Rectangle(1, 1, size - 2, size - 2), Theme.Accent, BarItems.Glyph(pulled)); }
+            ghost.ShowAt(b, size, Cursor.Position, false, scale);
+        }
+        MenuBar.DropMark(Cursor.Position);
+    }
+
+    void EndPull(bool drop)
+    {
+        string key = pulled;
+        bool was = pulling;
+        pulled = null;
+        pulling = false;
+        Capture = false;
+        if (ghost != null) { ghost.Dispose(); ghost = null; }
+        if (was) { MenuBar.Drop(Cursor.Position, drop ? key : null); }
+    }
+
+    // the same without dragging
+    void PinMenu(Point p)
+    {
+        string key = PinAt(p);
+        if (key == null) { return; }
+        bool on = BarItems.On(key);
+        var m = Menus.New();
+        Menus.Add(m, on ? "Remove " + BarItems.Name(key) + " from Menu Bar" : "Add " + BarItems.Name(key) + " to Menu Bar", () => { BarItems.Set(key, !on); MenuBar.Redraw(); });
+        asking = true;
+        m.Closed += (s, e) => { asking = false; };
+        Menus.Once(m);
+        m.Show(this, p);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -5097,6 +5164,7 @@ class ControlCenter : Form
         base.OnMouseMove(e);
         mouse = e.Location;
         if (drag != null) { dragValue = ValueAt(drag, e.X); Live(false); Refresh(); return; }
+        if (pulled != null && e.Button == MouseButtons.Left && (pulling || Math.Abs(e.X - pullFrom.X) + Math.Abs(e.Y - pullFrom.Y) > S(10))) { Pull(); return; }
         int h = -1;
         for (int i = 0; i < hits.Count; i++) { if (hits[i].Key.Contains(e.Location)) { h = i; break; } }
         if (h != hover) { hover = h; Cursor = h >= 0 || slides.Any(s => s.Track.Contains(e.Location)) ? Cursors.Hand : Cursors.Default; if (!swap.Moving && !show.Moving) { Refresh(); } }
@@ -5109,6 +5177,9 @@ class ControlCenter : Form
         base.OnMouseUp(e);
         pressed = Rectangle.Empty;
         if (drag != null) { Live(true); drag = null; Capture = false; Refresh(); return; }
+        bool pull = pulling;
+        EndPull(true);
+        if (pull) { Refresh(); return; }
         if (e.Button != MouseButtons.Left || swap.Moving) { return; }
         foreach (var hit in hits.ToList())
         {
@@ -5126,6 +5197,248 @@ class ControlCenter : Form
     {
         base.OnKeyDown(e);
         if (e.KeyCode == Keys.Escape) { if (view != "main" && fromMain) { Go("main"); } else { Close(true); } }
+    }
+}
+
+// ---------------------------------------------------------------- what the menu bar shows at the right
+// The icons a person can choose, move and hide. Their order goes from right to left: what is at its end is tucked
+// behind the double arrow first when the bar runs out of room.
+static class BarItems
+{
+    public static readonly string[] Keys = { "search", "sound", "wifi", "battery", "bluetooth", "focus", "night", "display", "dark", "cast", "lock", "screenshot" };
+    static readonly string[] names = { "Search", "Sound", "Wi-Fi", "Battery", "Bluetooth", "Focus", "Night Shift", "Display", "Dark Mode", "Cast", "Lock Screen", "Screenshot" };
+    static readonly string[] glyphs = { "\uE721", "\uE767", "\uE701", "\uE83F", "\uE702", "\uE708", "\uE706", "\uE7F4", "\uE793", "\uEC15", "\uE72E", "\uE722" };
+
+    public static string Name(string key) { return names[Array.IndexOf(Keys, key)]; }
+    public static string Glyph(string key) { return glyphs[Array.IndexOf(Keys, key)]; }
+    public static bool On(string key) { return Prefs.Get("menubar_" + key, key == "search" || key == "wifi" || key == "battery" ? "1" : "0") != "0"; }
+    public static void Set(string key, bool on) { Prefs.Set("menubar_" + key, on ? "1" : "0"); }
+
+    // the saved order; unknown and repeated names are left out, and what it does not name comes after it
+    public static List<string> Order(string saved)
+    {
+        var o = saved.Split(',').Select(k => k.Trim().ToLowerInvariant()).Where(k => Keys.Contains(k)).Distinct().ToList();
+        o.AddRange(Keys.Where(k => !o.Contains(k)));
+        return o;
+    }
+    public static List<string> Order() { return Order(Prefs.Get("menubar_order", "")); }
+    public static void Save(List<string> order) { Prefs.Set("menubar_order", string.Join(",", order.ToArray())); }
+
+    // key goes just right of "left" (an icon that stays where it is), or left of "right" when there is none
+    public static List<string> Moved(List<string> order, string key, string left, string right)
+    {
+        var o = order.Where(k => k != key).ToList();
+        int at = left != null ? o.IndexOf(left) : right != null ? o.IndexOf(right) + 1 : 0;
+        o.Insert(Math.Max(0, at), key);
+        return o;
+    }
+
+    // how many of these widths fit, the first ones first; when not all do, the double arrow needs its room too
+    public static int Fit(int[] widths, int space, int button)
+    {
+        if (widths.Sum() <= space) { return widths.Length; }
+        int n = 0, used = button;
+        while (n < widths.Length && used + widths[n] <= space) { used += widths[n++]; }
+        return n;
+    }
+
+    // menubar_hide: when the bar goes out of sight
+    public static readonly string[] HideModes = { "always", "desktop", "fullscreen", "never" };
+    public static readonly string[] HideNames = { "Always", "On Desktop Only", "In Full Screen Only", "Never" };
+    public static string Hide { get { string h = Prefs.Get("menubar_hide", "fullscreen").ToLowerInvariant(); return HideModes.Contains(h) ? h : "fullscreen"; } }
+    public static bool HidesOnDesktop { get { return Hide == "always" || Hide == "desktop"; } }
+    public static bool HidesInFullScreen { get { return Hide == "always" || Hide == "fullscreen"; } }
+
+    // glass (0-100) over the wallpaper: how much of the veil's color covers it; 45, the usual, is how it always looked
+    public static int Veil(int glass, int usual) { return glass <= 45 ? usual / 3 + (usual - usual / 3) * glass / 45 : usual + (235 - usual) * (glass - 45) / 55; }
+}
+
+// Which apps use the camera, the microphone or the location at this moment, from the list Windows keeps for its own
+// privacy page. Windows says when it changes (a thread that sleeps until then); nothing is recorded or sent.
+static class Senses
+{
+    const string Store = @"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
+    public class Use { public string What, Name, Exe; public DateTime Since; public bool Call; }
+    static List<Use> now = new List<Use>();
+    public static List<Use> Now { get { return now; } }       // a new list each time: read it from any thread
+    public static event Action Changed;       // on the watching thread
+
+    [DllImport("advapi32.dll")] static extern int RegNotifyChangeKeyValue(Microsoft.Win32.SafeHandles.SafeRegistryHandle key, bool subtree, int filter, Microsoft.Win32.SafeHandles.SafeWaitHandle done, bool later);
+
+    static readonly string[] callApps = { "teams", "zoom", "skype", "whatsapp", "discord", "webex", "slack", "telegram", "signal", "viber", "messenger" };
+    // an app people call with; it is given by its program's or its package's name
+    public static bool IsCall(string app) { return callApps.Any(c => Regex.IsMatch(app, "(^|[^a-z])(ms|ms-|microsoft)?" + c + "($|[^a-z])", RegexOptions.IgnoreCase) || Regex.IsMatch(app, @"\.(MS|Microsoft)?" + c + @"(Desktop|App)?_", RegexOptions.IgnoreCase)); }
+
+    public static void Start()
+    {
+        var t = new Thread(Watch) { IsBackground = true, Name = "senses" };
+        t.Start();
+    }
+
+    static void Watch()
+    {
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(Store))
+            using (var hit = new AutoResetEvent(false))
+            {
+                if (k == null) { return; }
+                while (true)
+                {
+                    // asked for before looking, so nothing that changes in between is missed
+                    if (RegNotifyChangeKeyValue(k.Handle, true, 1 | 4, hit.SafeWaitHandle, true) != 0) { Log.Write("camera and microphone: Windows does not say when they are used"); return; }
+                    Look();
+                    // an app that crashed never says it stopped: looked at again each minute while something is in use
+                    while (!hit.WaitOne(now.Count > 0 ? 60000 : Timeout.Infinite)) { Look(); }
+                    Thread.Sleep(250);
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("camera and microphone: " + ex.Message); }
+    }
+
+    static void Look()
+    {
+        var list = new List<Use>();
+        foreach (string what in new[] { "webcam", "microphone", "location" })
+        {
+            foreach (var u in Privacy.Recent(what).Where(x => x.Now && (x.Exe == null || Running(x.Exe))))
+            {
+                list.Add(new Use { What = what, Name = u.Name, Exe = u.Exe, Since = u.When, Call = what == "microphone" && IsCall(u.Exe != null ? Path.GetFileNameWithoutExtension(u.Exe) : u.Id) });
+            }
+        }
+        string a = Text(now), b = Text(list);
+        now = list;
+        if (a != b && Changed != null) { Changed(); }
+    }
+
+    static string Text(List<Use> l) { return string.Join("|", l.Select(u => u.What + u.Name + u.Since.Ticks).ToArray()); }
+
+    static bool Running(string exe)
+    {
+        var all = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exe));
+        foreach (var p in all) { p.Dispose(); }
+        return all.Length > 0;
+    }
+
+    public static void Pretend(List<Use> l) { now = l; }
+}
+
+// What has power over the PC's protection: apps that run as administrator (they can control every other app), and
+// Windows' own protections that are off. Only looked at, never changed.
+static class Guards
+{
+    public class State { public List<string> Admins = new List<string>(); public bool AskOff, FirewallOff, DefenderOff; public bool Off { get { return AskOff || FirewallOff || DefenderOff; } } public bool Any { get { return Off || Admins.Count > 0; } } }
+    static State now = new State();
+    static int busy;
+    static bool defenderOff;
+    public static State Now { get { return now; } }
+    public static event Action Changed;       // on a pool thread
+
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int what, out int value, int size, out int got);
+
+    // the half-hourly check asked Defender
+    public static void Defender(bool off) { if (off != defenderOff) { defenderOff = off; LookSoon(); } }
+
+    public static void LookSoon()
+    {
+        if (Interlocked.Exchange(ref busy, 1) == 1) { return; }
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try { Look(); }
+            catch (Exception ex) { Log.Write("protection: " + ex.Message); }
+            finally { busy = 0; }
+        });
+    }
+
+    static void Look()
+    {
+        if (defenderOff)       // on again? then the icon should not wait for the next half hour
+        {
+            var d = Privacy.Defender();
+            object rt;
+            if (d == null || !d.TryGetValue("RealTimeProtectionEnabled", out rt) || true.Equals(rt)) { defenderOff = false; }
+        }
+        var s = new State {
+            AskOff = Convert.ToInt32(Reg.Machine(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 1), CultureInfo.InvariantCulture) == 0,
+            FirewallOff = !Privacy.FirewallOn(), DefenderOff = defenderOff };
+        // without UAC every app of an administrator has these rights: that is said once, not for each app
+        if (!s.AskOff)
+        {
+            var pids = new Dictionary<uint, IntPtr>();
+            Native.EnumWindows((h, l) =>
+            {
+                uint pid;
+                if (Apps.IsAppWindow(h)) { Native.GetWindowThreadProcessId(h, out pid); if (pid != Apps.Self && !pids.ContainsKey(pid)) { pids[pid] = h; } }
+                return true;
+            }, IntPtr.Zero);
+            foreach (var one in pids)
+            {
+                if (!Elevated(one.Key)) { continue; }
+                string exe = Apps.ExeOfPid(one.Key);
+                if (exe != null && Path.GetFileName(exe).Equals("taskmgr.exe", StringComparison.OrdinalIgnoreCase)) { continue; }      // Windows gives Task Manager these rights by itself
+                string name = exe != null ? Privacy.ExeName(exe) : Apps.TitleOf(one.Value);
+                if (!s.Admins.Contains(name)) { s.Admins.Add(name); }
+            }
+            s.Admins.Sort(StringComparer.CurrentCultureIgnoreCase);
+        }
+        string a = Text(now), b = Text(s);
+        now = s;
+        if (a != b && Changed != null) { Changed(); }
+    }
+
+    static string Text(State s) { return s.AskOff + "|" + s.FirewallOff + "|" + s.DefenderOff + "|" + string.Join("|", s.Admins.ToArray()); }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+    // Windows refuses a normal program the token of a process with more rights, or the whole process
+    public static bool Elevated(uint pid)
+    {
+        IntPtr p = OpenProcess(0x1000, false, pid), token;
+        if (p == IntPtr.Zero) { return Marshal.GetLastWin32Error() == 5; }
+        try
+        {
+            if (!OpenProcessToken(p, 8, out token)) { return Marshal.GetLastWin32Error() == 5; }
+            int yes, got;
+            bool ok = GetTokenInformation(token, 20, out yes, 4, out got);
+            Native.CloseHandle(token);
+            return ok && yes != 0;
+        }
+        finally { Native.CloseHandle(p); }
+    }
+
+    public static void Pretend(State s) { now = s; }
+}
+
+// Files being copied or moved by JanOS (Files, the desktop's menu), for the menu bar. Short ones are not shown.
+static class Transfers
+{
+    public class Job { public bool Moving; public int Count; public string To; public DateTime Since = DateTime.Now; public System.Threading.Timer Later; }
+    static readonly List<Job> jobs = new List<Job>();
+    const int ShortMs = 700;
+    public static event Action Changed;       // on any thread
+
+    public static Job Begin(bool moving, int count, string to)
+    {
+        var j = new Job { Moving = moving, Count = count, To = to };
+        lock (jobs) { jobs.Add(j); }
+        j.Later = new System.Threading.Timer(_ => Say(), null, ShortMs + 50, Timeout.Infinite);
+        return j;
+    }
+    public static void End(Job j)
+    {
+        lock (jobs) { jobs.Remove(j); }
+        j.Later.Dispose();
+        Say();
+    }
+    static void Say() { var c = Changed; if (c != null) { c(); } }
+
+    public static List<Job> Now { get { lock (jobs) { return jobs.Where(j => (DateTime.Now - j.Since).TotalMilliseconds >= ShortMs).ToList(); } } }
+    public static string Text(List<Job> l)
+    {
+        int n = l.Sum(j => j.Count);
+        return (l.All(j => j.Moving) ? "Moving " : "Copying ") + n + (n == 1 ? " item" : " items");
     }
 }
 
@@ -5156,7 +5469,7 @@ class MenuBar : Form
     AppBar appBar;
     string appName = "Desktop";
     IntPtr appWindow = IntPtr.Zero;
-    Rectangle soundRect, logoRect, appRect, batteryRect, clockRect, openRect, searchRect, mediaRect, timerRect, netRect, controlRect;
+    Rectangle logoRect, appRect, clockRect, openRect, mediaRect, timerRect, controlRect;
     readonly List<KeyValuePair<string, Rectangle>> menuRects = new List<KeyValuePair<string, Rectangle>>();
     static readonly string[] AppMenuTitles = { "File", "Edit", "View", "Window", "Help" };
     Bitmap back;            // the wallpaper strip behind the bar (null: a solid bar)
@@ -5184,7 +5497,7 @@ class MenuBar : Form
         // what changes here (the time, the app in front, a timer, the network) changes on the other screens' bars too
         Invalidated += (o, e) => { foreach (var b in bars) { if (b != this) { b.Invalidate(); } } };
         coveredSoon.Tick += (o, e) => { coveredSoon.Stop(); HideCovered(); };
-        minute.Tick += (o, e) => { NextMinute(); if (!preview) { Screens.Follow(false); Notify.Follow(); } Invalidate(); };
+        minute.Tick += (o, e) => { NextMinute(); if (!preview) { Screens.Follow(false); Notify.Follow(); ReadBluetooth(); LookAtProtection(); } Invalidate(); };
         NextMinute();
         minute.Start();
         foregroundProc = OnForeground;
@@ -5231,6 +5544,7 @@ class MenuBar : Form
         bars.Add(this);
         screen = on;
         Text = "JanOS Menu Bar";
+        tuckSoon.Tick += (o, a) => Tuck();
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -5243,7 +5557,7 @@ class MenuBar : Form
 
     void Put()
     {
-        if (appBar != null) { appBar.Screen = screen; appBar.Place(); Bounds = appBar.Rect; return; }
+        if (appBar != null) { appBar.Screen = screen; appBar.Place(); Settle(); return; }
         var p = Place;
         Bounds = new Rectangle(Program.Hidden ? -32000 : p.X, p.Y, p.Width, p.Height);
     }
@@ -5253,7 +5567,7 @@ class MenuBar : Form
     {
         var want = Prefs.Get("menubar_all", "1") == "0" || (preview && !Displays.Pretending) ? new List<Rectangle>() : Displays.All.Where(r => r != screen).ToList();
         foreach (var b in All) { if (b != this && !want.Contains(b.screen)) { b.Close(); b.Dispose(); } }
-        foreach (var r in want) { var b = On(r); if (b == null) { new MenuBar(this, r).Show(); } else { b.Put(); b.LoadBack(); b.Invalidate(); } }
+        foreach (var r in want) { var b = On(r); if (b == null) { new MenuBar(this, r).Show(); } else { b.Put(); b.LoadBack(); b.HideOrNot(); b.Invalidate(); } }
     }
 
     // the other bars show what the main one knows
@@ -5271,7 +5585,7 @@ class MenuBar : Form
     void HideCovered()
     {
         if (preview || !Displays.Several) { return; }
-        foreach (var b in All) { b.Visible = !Displays.Covered(b.screen); }
+        foreach (var b in All) { b.Filled(Displays.Covered(b.screen)); }
         if (DockWindow != null) { DockWindow.Visible = !Displays.Covered(DockWindow.Home); }
         HotCorner.HideCovered();
     }
@@ -5284,10 +5598,11 @@ class MenuBar : Form
         ink = Theme.BarText;
         paper = Theme.Bar;
         if (Prefs.Get("menubar", "clear").Equals("solid", StringComparison.OrdinalIgnoreCase)) { return; }
+        int glass = Prefs.GetInt("glass", 45, 0, 100);
         var b = Wallpaper.Strip(screen, barHeight);
         bool light = Wallpaper.IsLight(b);
         using (var g = Graphics.FromImage(b))
-        using (var veil = new SolidBrush(light ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(34, 0, 0, 0)))
+        using (var veil = new SolidBrush(light ? Color.FromArgb(BarItems.Veil(glass, 46), 255, 255, 255) : Color.FromArgb(BarItems.Veil(glass, 34), 0, 0, 0)))
         {
             g.FillRectangle(veil, 0, 0, b.Width, b.Height);
         }
@@ -5305,7 +5620,11 @@ class MenuBar : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        if (!preview) { appBar = new AppBar(this, 1, barHeight, screen); Bounds = appBar.Rect; }
+        if (!preview)
+        {
+            appBar = new AppBar(this, 1, BarItems.HidesOnDesktop ? 0 : barHeight, screen);
+            HideOrNot();
+        }
         if (first != null) { return; }
         if (!preview) { SearchKey(); HotCorner.Set(); Locker.Start(this, scale); }
         BeginInvoke(new Action(OtherScreens));
@@ -5320,7 +5639,16 @@ class MenuBar : Form
         Prefs.Watch(this);
         NowPlaying.Start();
         Net.Start();
+        if (preview) { return; }
+        Senses.Changed += Redraw;
+        Guards.Changed += Redraw;
+        Transfers.Changed += Redraw;
+        Senses.Start();
+        LookAtProtection();
+        ReadBluetooth();
     }
+
+    static void LookAtProtection() { if (Prefs.Get("menubar_privacy", "1") != "0") { Guards.LookSoon(); } }
 
     // Alt+Space opens Search or Ask (Alt is the Mac's Command key with janos keys mac)
     void SearchKey()
@@ -5335,6 +5663,9 @@ class MenuBar : Form
     {
         Theme.Load();
         LoadBack();
+        HideOrNot();
+        if (!Displays.Several && filled) { Filled(true); }
+        ReadBluetooth();
         Invalidate();
         OtherScreens();
         if (DockWindow != null) { DockWindow.Reload(); }
@@ -5345,7 +5676,7 @@ class MenuBar : Form
 
     // Control Center opens under the switches icon, its right edge lined up with the icon's
     public void ToggleControl() { ToggleControl("main", controlRect); }
-    public void OpenControl(string view) { ToggleControl(view, view == "wifi" ? netRect : view == "battery" ? batteryRect : controlRect); }
+    public void OpenControl(string view) { ToggleControl(view, RectOf(view)); }
 
     // Wi-Fi and the battery open their own view of it, under their icon
     public void ToggleControl(string view, Rectangle under)
@@ -5353,7 +5684,7 @@ class MenuBar : Form
         if (control.Visible && control.View == view) { control.Close(true); return; }
         if (control.Visible) { control.Close(false); }
         else if (control.JustHidden) { return; }
-        control.Open(view, new Point((Displays.Pretending ? screen.Left : Left) + under.Right + S(6), (Displays.Pretending ? Place.Bottom : Bottom) + S(6)));
+        control.Open(view, new Point((Displays.Pretending ? screen.Left : Left) + under.Right + S(6), (Displays.Pretending ? Place.Bottom : Top + barHeight) + S(6)));
     }
 
     // Notification Center: from the clock, at the right of the screen
@@ -5377,6 +5708,7 @@ class MenuBar : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         if (appBar != null) { appBar.Remove(); }
+        tuckSoon.Dispose();
         bars.Remove(this);
         if (first != null) { if (back != null) { back.Dispose(); back = null; } logoMenu.Dispose(); base.OnFormClosed(e); return; }
         if (hotkey) { Native.UnregisterHotKey(Handle, 1); }
@@ -5390,12 +5722,12 @@ class MenuBar : Form
 
     protected override void WndProc(ref Message m)
     {
-        if (appBar != null && appBar.Handle(ref m, () => Bounds = appBar.Rect, FullScreen)) { return; }
+        if (appBar != null && appBar.Handle(ref m, Settle, FullScreen)) { return; }
         if (m.Msg == 0x312 && m.WParam.ToInt32() == 1) { ToggleSearch(); return; }   // WM_HOTKEY
         if (m.Msg == (int)taskbarCreated && !preview)
         {
             // Explorer started again: it forgot the strips of screen, and shows its taskbar again
-            appBar.Register(); Bounds = appBar.Rect;
+            appBar.Register(); Settle();
             if (first == null)
             {
                 Log.Write("Explorer restarted: screen space and hidden taskbar set again");
@@ -5411,8 +5743,8 @@ class MenuBar : Form
         if (Displays.Several || first != null) { Boss.coveredSoon.Stop(); Boss.coveredSoon.Start(); return; }
         if (full && (AppsGrid.IsOpen || OverviewWindow.IsOpen)) { return; }     // JanOS's own full-screen windows keep the Dock
         HotCorner.FullScreen(full);
-        if (full) { Hide(); if (DockWindow != null) { DockWindow.Hide(); } }
-        else { Show(); if (DockWindow != null) { DockWindow.Show(); } }
+        Filled(full);
+        if (DockWindow != null) { DockWindow.Visible = !full; }
     }
 
     void NextMinute()
@@ -5463,6 +5795,7 @@ class MenuBar : Form
             appWindow = isApp ? hwnd : IntPtr.Zero;
             if (name != appName) { appName = name; Invalidate(); }
             if (DockWindow != null) { DockWindow.SoonRefresh(); }
+            if (!preview) { LookAtProtection(); }
             if (Displays.Several) { coveredSoon.Stop(); coveredSoon.Start(); }
             if (!preview) { WinSettings.Front(hwnd, this, scale); }
         }
@@ -5616,17 +5949,23 @@ class MenuBar : Form
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (e.Button != MouseButtons.Left) { return; }
         Copy();
+        string icon = shownIcons.FirstOrDefault(k => iconRects[k].Contains(e.Location));
+        if (e.Button == MouseButtons.Right) { if (icon != null) { ShowMenu(IconMenu(icon), iconRects[icon]); } return; }
+        if (e.Button != MouseButtons.Left) { return; }
+        if (lifted) { LetGo(true); return; }
+        held = null;
+        var call = Call;
         if (logoRect.Contains(e.Location)) { ShowMenu(logoMenu, logoRect); }
         else if (appRect.Contains(e.Location)) { ShowMenu(AppMenu(), appRect); }
         else if (clockRect.Contains(e.Location)) { ToggleNotices(); }
-        else if (batteryRect.Contains(e.Location)) { ToggleControl("battery", batteryRect); }
-        else if (searchRect.Contains(e.Location)) { ToggleSearch(); }
-        else if (soundRect.Contains(e.Location)) { ToggleControl("sound", soundRect); }
+        else if (icon != null) { ClickIcon(icon); }
+        else if (moreRect.Contains(e.Location)) { expanded = !expanded; Invalidate(); }
+        else if (privacyRect.Contains(e.Location)) { ShowMenu(PrivacyMenu(), privacyRect); }
+        else if (callRect.Contains(e.Location) && call != null) { ShowMenu(CallMenu(call), callRect); }
+        else if (copyRect.Contains(e.Location)) { ShowMenu(CopyMenu(), copyRect); }
         else if (mediaRect.Contains(e.Location)) { ShowMenu(MediaMenu(), mediaRect); }
         else if (timerRect.Contains(e.Location)) { ShowMenu(Boss.TimerMenu(), timerRect); }
-        else if (netRect.Contains(e.Location)) { ToggleControl("wifi", netRect); }
         else if (controlRect.Contains(e.Location)) { ToggleControl(); }
         else
         {
@@ -5718,12 +6057,381 @@ class MenuBar : Form
         }
     }
 
+    // ---- the right side: the icons (chosen, moved, hidden behind the double arrow) and the live items before them
+    readonly Dictionary<string, Rectangle> iconRects = new Dictionary<string, Rectangle>();
+    List<string> shownIcons = new List<string>();      // from right to left
+    Rectangle moreRect, privacyRect, callRect, copyRect;
+    bool expanded, more;
+    int markX = -1;                 // where an icon dragged from Control Center would go
+    static List<string> moving;     // the order while an icon is dragged (saved when it is let go)
+    string held;
+    bool lifted, droppingOff;
+    Point heldAt;
+    DockGhost ghost;
+    static bool? bluetoothOn;
+
+    static void ReadBluetooth()
+    {
+        if (!BarItems.On("bluetooth")) { return; }
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            bool? was = bluetoothOn;
+            try { bluetoothOn = Bluetooth.On(); } catch (Exception ex) { Log.Write("menu bar, Bluetooth: " + ex.Message); }
+            if (was != bluetoothOn) { Redraw(); }
+        });
+    }
+
+    // every bar, from any thread
+    public static void Redraw()
+    {
+        foreach (var b in All.Where(x => x.first == null)) { var bar = b; try { bar.BeginInvoke(new Action(bar.Invalidate)); } catch (Exception) { } }
+    }
+
+    Rectangle RectOf(string key) { Rectangle r; return iconRects.TryGetValue(key, out r) ? r : controlRect; }
+
+    static bool HasBattery(PowerStatus ps) { return (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent >= 0 && ps.BatteryLifePercent <= 1f; }
+
+    List<string> Icons()
+    {
+        return (moving ?? BarItems.Order()).Where(k => BarItems.On(k) && (k != "wifi" || Net.State >= 0) && (k != "battery" || HasBattery(SystemInformation.PowerStatus))).ToList();
+    }
+
+    int IconWidth(Graphics g, string key)
+    {
+        if (key == "battery") { return TextRenderer.MeasureText(g, BatteryText(), font, new Size(int.MaxValue, barHeight), BarText).Width + S(47); }
+        return key == "wifi" ? S(32) : S(30);
+    }
+
+    static string BatteryText() { return (int)Math.Round(SystemInformation.PowerStatus.BatteryLifePercent * 100) + "%"; }
+
+    void DrawIcon(Graphics g, string key, Rectangle r)
+    {
+        var dim = Color.FromArgb(110, ink);
+        if (key == "search") { Program.DrawMagnifier(g, new Rectangle(r.X + S(8), (barHeight - S(15)) / 2, S(15), S(15)), ink, scale); }
+        else if (key == "wifi")
+        {
+            var nr = new RectangleF(r.X + S(7), (barHeight - S(14)) / 2f, S(18), S(14));
+            if (Net.State == 2) { Glyphs.Wired(g, nr, ink, scale); }
+            else { Glyphs.Wifi(g, nr, Net.State == 1 ? ink : Color.FromArgb(90, ink), scale); }
+        }
+        else if (key == "battery")
+        {
+            var ps = SystemInformation.PowerStatus;
+            var body = new Rectangle(r.Right - S(33), (barHeight - S(12)) / 2, S(23), S(12));
+            DrawBattery(g, body, (int)Math.Round(ps.BatteryLifePercent * 100), ps.PowerLineStatus == PowerLineStatus.Online);
+            TextRenderer.DrawText(g, BatteryText(), font, new Rectangle(r.X + S(8), 0, body.Left - S(6) - r.X - S(8), barHeight), ink, BarText);
+        }
+        else
+        {
+            bool off = key == "bluetooth" ? bluetoothOn != true : key == "focus" ? !Notify.FocusOn : key == "night" && !Screens.NightShiftNow();
+            Symbol(g, key == "focus" && Notify.FocusOn ? "\uE708" : BarItems.Glyph(key), r, off ? dim : ink, key == "sound" ? 17 : 15);
+        }
+    }
+
+    void Symbol(Graphics g, string glyph, Rectangle r, Color c, float px)
+    {
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        using (var f = new Font(Glyphs.IconFont, S(px), GraphicsUnit.Pixel))
+        using (var b = new SolidBrush(c))
+        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.DrawString(glyph, f, b, r, fmt); }
+    }
+
+    void ClickIcon(string key)
+    {
+        switch (key)
+        {
+            case "search": ToggleSearch(); break;
+            case "night": Prefs.Set("nightshift", Screens.NightShiftNow() ? "off" : "on"); Screens.Follow(false); Redraw(); break;
+            case "dark": ControlCenter.DarkMode(!Theme.Dark); break;
+            case "cast": Apps.Keys(0x5B, 0x4B); break;
+            case "lock": Locker.Now(); break;
+            case "screenshot": Apps.Keys(0x5B, 0x10, 0x53); break;
+            default: ToggleControl(key, RectOf(key)); break;       // Sound, Wi-Fi, Battery, Bluetooth, Focus and Display: their part of Control Center
+        }
+    }
+
+    ContextMenuStrip IconMenu(string key)
+    {
+        var m = Menus.New();
+        Menus.Add(m, "Remove " + BarItems.Name(key) + " from Menu Bar", () => { BarItems.Set(key, false); Redraw(); });
+        Menus.Line(m);
+        Menus.Add(m, "Menu Bar Settings\u2026", () => SettingsWindow.Show("menubar", scale));
+        Menus.Once(m);
+        return m;
+    }
+
+    // ---- live items: a call, files on their way, and what uses the camera or has power over the PC's protection
+    static Senses.Use Call { get { return Prefs.Get("menubar_calls", "1") == "0" ? null : Senses.Now.Where(u => u.Call).OrderBy(u => u.Since).FirstOrDefault(); } }
+
+    static string Since(DateTime t)
+    {
+        int min = (int)Math.Max(0, (DateTime.Now - t).TotalMinutes);
+        return min < 60 ? min + " min" : min / 60 + ":" + (min % 60).ToString("00", CultureInfo.InvariantCulture) + " h";
+    }
+
+    // the small symbols of the privacy icon: camera green, microphone orange, location blue; the shield orange when a
+    // protection is off
+    List<KeyValuePair<string, Color>> PrivacySigns()
+    {
+        var l = new List<KeyValuePair<string, Color>>();
+        if (Prefs.Get("menubar_privacy", "1") == "0") { return l; }
+        var orange = Color.FromArgb(255, 149, 0);
+        var uses = Senses.Now;
+        if (Guards.Now.Any) { l.Add(new KeyValuePair<string, Color>("\uEA18", Guards.Now.Off ? orange : ink)); }
+        if (uses.Any(u => u.What == "location")) { l.Add(new KeyValuePair<string, Color>("\uE707", Color.FromArgb(10, 132, 255))); }
+        if (uses.Any(u => u.What == "microphone")) { l.Add(new KeyValuePair<string, Color>("\uE720", orange)); }
+        if (uses.Any(u => u.What == "webcam")) { l.Add(new KeyValuePair<string, Color>("\uE714", Color.FromArgb(40, 180, 80))); }
+        return l;
+    }
+
+    static void Head(ContextMenuStrip m, string text) { Menus.Add(m, text.Replace("&", "&&"), () => { }).Enabled = false; }
+
+    ContextMenuStrip PrivacyMenu()
+    {
+        var m = Menus.New();
+        var s = Guards.Now;
+        string[] what = { "webcam", "microphone", "location" }, names = { "Camera", "Microphone", "Location" };
+        for (int i = 0; i < 3; i++)
+        {
+            var users = Senses.Now.Where(u => u.What == what[i]).Select(u => u.Name).Distinct().ToArray();
+            if (users.Length > 0) { Head(m, names[i] + " in use by " + string.Join(", ", users)); }
+        }
+        if (s.Admins.Count > 0)
+        {
+            if (m.Items.Count > 0) { Menus.Line(m); }
+            Head(m, "Running as administrator (can control other apps)");
+            foreach (string a in s.Admins) { Head(m, "    " + a); }
+        }
+        if (s.Off)
+        {
+            if (m.Items.Count > 0) { Menus.Line(m); }
+            if (s.DefenderOff) { Menus.Add(m, "Defender's real-time protection is off\u2026", () => Apps.Open("windowsdefender:")); }
+            if (s.FirewallOff) { Menus.Add(m, "The firewall is off\u2026", () => Apps.Open("windowsdefender:")); }
+            if (s.AskOff) { Menus.Add(m, "Windows does not ask before apps get administrator rights\u2026", () => Apps.Open("UserAccountControlSettings.exe")); }
+        }
+        Menus.Line(m);
+        Menus.Add(m, "Privacy & Security Settings\u2026", () => SettingsWindow.Show("privacy", scale)).Text = "Privacy && Security Settings\u2026";
+        Menus.Add(m, "Hide This Icon", () => { Prefs.Set("menubar_privacy", "0"); Redraw(); });
+        Menus.Once(m);
+        return m;
+    }
+
+    ContextMenuStrip CallMenu(Senses.Use call)
+    {
+        var m = Menus.New();
+        Head(m, call.Name);
+        Head(m, "Microphone in use since " + call.Since.ToString("t", CultureInfo.CurrentCulture));
+        Menus.Line(m);
+        var window = call.Exe == null ? new KeyValuePair<string, IntPtr>() : Apps.Windows().FirstOrDefault(w => w.Key.Equals(call.Exe, StringComparison.OrdinalIgnoreCase));
+        if (window.Value != IntPtr.Zero) { Menus.Add(m, "Show " + call.Name.Replace("&", "&&"), () => Apps.Bring(window.Value)); }
+        bool muted = Sound.Muted(false);
+        Menus.Add(m, muted ? "Unmute Microphone" : "Mute Microphone", () => Sound.SetMuted(false, !muted));
+        Menus.Line(m);
+        Menus.Add(m, "Hide Calls", () => { Prefs.Set("menubar_calls", "0"); Redraw(); });
+        Menus.Once(m);
+        return m;
+    }
+
+    ContextMenuStrip CopyMenu()
+    {
+        var m = Menus.New();
+        foreach (var j in Transfers.Now)
+        {
+            string to = j.To;
+            Menus.Add(m, (Transfers.Text(new List<Transfers.Job> { j }) + " to " + Path.GetFileName(to.TrimEnd('\\'))).Replace("&", "&&"), () => FilesWindow.Open(to, scale));
+        }
+        if (m.Items.Count == 0) { Head(m, "Done"); }
+        Menus.Line(m);
+        Menus.Add(m, "Hide File Transfers", () => { Prefs.Set("menubar_transfers", "0"); Redraw(); });
+        Menus.Once(m);
+        return m;
+    }
+
+    // for a preview's picture (-live)
+    public static void PretendLive()
+    {
+        Senses.Pretend(new List<Senses.Use> { new Senses.Use { What = "microphone", Name = "Sample Call", Call = true, Since = DateTime.Now.AddMinutes(-12) }, new Senses.Use { What = "webcam", Name = "Sample Call", Since = DateTime.Now } });
+        Guards.Pretend(new Guards.State { Admins = new List<string> { "Sample App" } });
+        Transfers.Begin(false, 3, @"C:\Sample");
+    }
+
+    // ---- moving icons: with Ctrl or Alt held, along the bar to another place, or off it to remove one
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        held = null;
+        if (e.Button != MouseButtons.Left || (ModifierKeys & (Keys.Control | Keys.Alt)) == 0) { return; }
+        held = shownIcons.FirstOrDefault(k => iconRects[k].Contains(e.Location));
+        heldAt = e.Location;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (tucked) { Reveal(); }
+        if (held == null || e.Button != MouseButtons.Left || (!lifted && Math.Abs(e.X - heldAt.X) + Math.Abs(e.Y - heldAt.Y) < S(6))) { return; }
+        lifted = true;
+        Capture = true;
+        droppingOff = e.Y > barHeight + S(24);
+        if (droppingOff)
+        {
+            if (ghost == null) { ghost = new DockGhost(); }
+            int size = S(30);
+            using (var b = new Bitmap(size, size, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(b)) { Glyphs.Tile(g, new Rectangle(1, 1, size - 2, size - 2), Color.FromArgb(110, 110, 116), BarItems.Glyph(held)); }
+                ghost.ShowAt(b, size, Cursor.Position, true, scale);
+            }
+        }
+        else
+        {
+            if (ghost != null) { ghost.Hide(); }
+            moving = Placed(held, e.X);
+        }
+        Invalidate();
+    }
+
+    void LetGo(bool keep)
+    {
+        // forgotten first: giving the pointer back comes here again
+        string key = held;
+        var order = moving;
+        bool off = droppingOff;
+        moving = null;
+        held = null;
+        lifted = droppingOff = false;
+        if (ghost != null) { ghost.Dispose(); ghost = null; }
+        Capture = false;
+        if (keep && off) { BarItems.Set(key, false); }
+        else if (keep && order != null) { BarItems.Save(order); }
+        Invalidate();
+        Redraw();
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (lifted && !Capture) { LetGo(false); } }
+
+    // the order with key at this place: right of the first shown icon whose middle is left of it
+    List<string> Placed(string key, int x)
+    {
+        var others = shownIcons.Where(k => k != key).ToList();
+        string left = others.FirstOrDefault(k => iconRects[k].X + iconRects[k].Width / 2 < x);
+        return BarItems.Moved(moving ?? BarItems.Order(), key, left, left == null ? others.LastOrDefault() : null);
+    }
+
+    // ---- a control dragged here from Control Center
+    static MenuBar Under(Point p) { return All.FirstOrDefault(b => b.Visible && new Rectangle(b.Left, b.Top, b.Width, b.barHeight + b.S(10)).Contains(p)); }
+
+    public static void DropMark(Point p)
+    {
+        var on = Under(p);
+        foreach (var b in All)
+        {
+            int x = -1;
+            if (b == on)
+            {
+                var before = b.shownIcons.FirstOrDefault(k => b.iconRects[k].X + b.iconRects[k].Width / 2 < p.X - b.Left);
+                x = before != null ? b.iconRects[before].Right : b.shownIcons.Count > 0 ? b.iconRects[b.shownIcons.Last()].Left : b.RectOf("").Left;
+            }
+            if (x != b.markX) { b.markX = x; b.Invalidate(); }
+        }
+    }
+
+    // key null: the drag ended without dropping anything
+    public static void Drop(Point p, string key)
+    {
+        var on = Under(p);
+        foreach (var b in All) { b.markX = -1; b.Invalidate(); }
+        if (on == null || key == null) { return; }
+        BarItems.Save(on.Placed(key, p.X - on.Left));
+        BarItems.Set(key, true);
+        ReadBluetooth();
+        Redraw();
+    }
+
+    // ---- hiding: the bar slides up and leaves a thin line at the screen's edge, where the pointer brings it back
+    readonly Anim slide = new Anim(0);      // 0 shown, 1 out of sight
+    readonly System.Windows.Forms.Timer tuckSoon = new System.Windows.Forms.Timer { Interval = 450 };
+    bool tucked, filled;                    // filled: an app fills this bar's screen
+    bool HidesHere { get { return !preview && (BarItems.Hide == "always" || (BarItems.Hide == "desktop" && !filled)); } }
+
+    // its size and place now, and the strip of screen kept for it (none while it hides)
+    void Settle()
+    {
+        if (appBar == null) { return; }
+        if (!BarItems.HidesOnDesktop) { Bounds = appBar.Rect; return; }
+        int line = Math.Max(2, S(2));
+        Bounds = new Rectangle(screen.X, screen.Y, screen.Width, tucked && !slide.Moving ? line : Math.Max(line, (int)Math.Round(barHeight * (1 - Math.Max(0, Math.Min(1, slide.Value))))));
+        // almost clear, but still there for the pointer
+        double o = tucked && !slide.Moving ? 0.01 : 1;
+        if (Opacity != o) { Opacity = o; }
+    }
+
+    // the choice in Settings changed, or an app filled the screen
+    void HideOrNot()
+    {
+        if (appBar == null) { return; }
+        appBar.Resize(BarItems.HidesOnDesktop ? 0 : barHeight);
+        if (HidesHere) { if (!tucked) { tuckSoon.Start(); } }
+        else { tuckSoon.Stop(); tucked = false; slide.Set(0); Opacity = 1; }
+        Settle();
+        Invalidate();
+    }
+
+    void Reveal()
+    {
+        if (!tucked || MouseButtons != MouseButtons.None) { return; }       // not while a window is dragged to the top
+        tucked = false;
+        if (slide.Go(0, 180)) { Motion.Run(SlideStep); }
+        Settle();
+        Invalidate();
+        tuckSoon.Start();
+    }
+
+    bool SlideStep() { if (IsDisposed) { return false; } bool going = slide.Moving; Settle(); Invalidate(); return going; }
+
+    void Tuck()
+    {
+        if (!HidesHere || tucked) { tuckSoon.Stop(); return; }
+        // still used: the pointer is on it, a menu or a panel under it is open, or something is being dragged
+        if (new Rectangle(screen.X, screen.Y, screen.Width, barHeight).Contains(Cursor.Position) || !openRect.IsEmpty || control.Visible || notices.Visible || lifted || markX >= 0) { return; }
+        tuckSoon.Stop();
+        tucked = true;
+        if (slide.Go(1, 180)) { Motion.Run(SlideStep); }
+        Settle();
+        Invalidate();
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); Reveal(); }
+
+    // an app fills this bar's screen, or does not any more
+    void Filled(bool now)
+    {
+        bool was = filled;
+        filled = now;
+        bool show = !(now && BarItems.HidesInFullScreen);
+        if (Visible != show) { Visible = show; }
+        if (was != now && BarItems.Hide == "desktop") { HideOrNot(); }
+    }
+
+    const TextFormatFlags BarText = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+
     protected override void OnPaint(PaintEventArgs e)
     {
-        var g = e.Graphics;
+        if (tucked && !slide.Moving) { e.Graphics.Clear(paper); return; }
+        if (Height >= barHeight) { PaintBar(e.Graphics); return; }
+        // sliding: the lower part of the whole bar
+        using (var b = new Bitmap(Math.Max(1, Width), barHeight, PixelFormat.Format24bppRgb))
+        {
+            using (var g = Graphics.FromImage(b)) { PaintBar(g); }
+            e.Graphics.DrawImageUnscaled(b, 0, Height - barHeight);
+        }
+    }
+
+    void PaintBar(Graphics g)
+    {
         Copy();
         if (back != null) { g.DrawImageUnscaled(back, 0, 0); } else { g.Clear(Theme.Bar); }
-        const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+        const TextFormatFlags flags = BarText;
         if (!openRect.IsEmpty)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -5744,19 +6452,20 @@ class MenuBar : Form
         appRect = new Rectangle(x - S(9), 0, appW + S(18), barHeight);
         TextRenderer.DrawText(g, appName, bold, new Rectangle(x, 0, appW, barHeight), ink, flags);
         x += appW + S(20);
-        menuRects.Clear();
+        int titlesFrom = x;
+        var titles = new List<KeyValuePair<string, int>>();
         if (!Prefs.Get("appmenus", "1").Equals("0") && Width > S(900))
         {
             foreach (string t in AppMenuTitles)
             {
                 int tw = TextRenderer.MeasureText(g, t, font, new Size(int.MaxValue, barHeight), flags).Width;
-                TextRenderer.DrawText(g, t, font, new Rectangle(x, 0, tw, barHeight), ink, flags);
-                menuRects.Add(new KeyValuePair<string, Rectangle>(t, new Rectangle(x - S(9), 0, tw + S(18), barHeight)));
+                titles.Add(new KeyValuePair<string, int>(t, tw));
                 x += tw + S(19);
             }
         }
 
-        // right side, from the right: date and time, quick settings, search, network, battery, Now Playing, timer
+        // right side, from the right: date and time, Control Center, then the icons in their order, the double arrow
+        // when not all fit, and the live items
         int right = Width - S(16);
         var now = DateTime.Now;
         string clock = now.ToString("ddd d MMM", CultureInfo.CurrentCulture) + "  " + now.ToString(CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, CultureInfo.CurrentCulture);
@@ -5765,6 +6474,7 @@ class MenuBar : Form
         TextRenderer.DrawText(g, clock, font, new Rectangle(right - cs.Width, 0, cs.Width, barHeight), ink, flags);
         if (NoticeBoard.Unread && !notices.Visible)   // a notice not seen yet: a small dot after the clock
         {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var b = new SolidBrush(Color.FromArgb(255, 59, 48))) { g.FillEllipse(b, right + S(3), barHeight / 2f - S(9), S(6), S(6)); }
         }
         right -= cs.Width + S(14);
@@ -5773,71 +6483,96 @@ class MenuBar : Form
         Glyphs.Switches(g, new RectangleF(controlRect.X + S(7), (barHeight - S(14)) / 2f, S(17), S(14)), ink, scale);
         right = controlRect.Left;
 
-        searchRect = Rectangle.Empty;
-        if (Prefs.Get("menubar_search", "1") != "0")
+        // what there is to show, and how wide
+        var icons = Icons();
+        var widths = icons.Select(k => IconWidth(g, k)).ToArray();
+        Func<string, int> wide = t => TextRenderer.MeasureText(g, t, font, new Size(int.MaxValue, barHeight), flags).Width;
+        var signs = PrivacySigns();
+        int signsW = signs.Count == 0 ? 0 : signs.Count * S(20) + S(10);
+        bool media = NowPlaying.Has && Prefs.Get("nowplaying", "1") != "0";
+        string song = !media ? "" : NowPlaying.Title + (NowPlaying.Artist.Length > 0 ? " \u00B7 " + NowPlaying.Artist : "");
+        int songW = media ? Math.Min(wide(song), S(240)) : 0;
+        string timerText = timerOn ? TimerText() : "";
+        var call = Call;
+        string callText = call == null ? "" : (call.Name.Length > 18 ? call.Name.Substring(0, 17).TrimEnd() + "\u2026" : call.Name) + "  " + Since(call.Since);
+        var copies = Prefs.Get("menubar_transfers", "1") == "0" ? new List<Transfers.Job>() : Transfers.Now;
+        string copyText = copies.Count == 0 ? "" : Transfers.Text(copies);
+        Func<int> liveW = () => signsW + (timerOn ? wide(timerText) + S(36) : 0) + (call != null ? wide(callText) + S(36) : 0) + (copies.Count > 0 ? wide(copyText) + S(36) : 0);
+        int arrow = S(26), least = media ? S(126) : 0;
+        // little room: the calls and copies say it shorter, then the app menus go
+        if (liveW() + widths.Sum() + least > right - x - S(6))
         {
-            searchRect = new Rectangle(right - S(30), 0, S(30), barHeight);
-            Program.DrawMagnifier(g, new Rectangle(searchRect.X + S(8), (barHeight - S(15)) / 2, S(15), S(15)), ink, scale);
-            right = searchRect.Left;
+            if (call != null) { callText = Since(call.Since); }
+            if (copies.Count > 0) { copyText = copies.Sum(j => j.Count).ToString(CultureInfo.CurrentCulture); }
+        }
+        int live = liveW();
+        if (live + least + arrow > right - x - S(6)) { titles.Clear(); x = titlesFrom; }
+        int space = right - x - S(6) - live;
+        // a long title gives way before any icon does
+        if (media) { if (widths.Sum() + songW + S(36) > space) { songW = Math.Min(songW, Math.Max(S(90), space - widths.Sum() - S(36))); } space -= songW + S(36); }
+        int fit = BarItems.Fit(widths, space, arrow);
+        more = fit < icons.Count;
+        if (!more) { expanded = false; }
+        // open: the hidden ones take the room of the app menus
+        if (expanded) { fit = BarItems.Fit(widths, space + (x - titlesFrom) - arrow, arrow); }
+
+        iconRects.Clear();
+        shownIcons = icons.Take(fit).ToList();
+        for (int i = 0; i < fit; i++)
+        {
+            var r = new Rectangle(right - widths[i], 0, widths[i], barHeight);
+            iconRects[icons[i]] = r;
+            if (icons[i] == held && lifted)
+            {
+                if (droppingOff) { right = r.Left; continue; }
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var p = Theme.Round(new RectangleF(r.X + S(1), S(3), r.Width - S(2), barHeight - S(6)), S(6))) using (var b = new SolidBrush(Color.FromArgb(56, ink))) { g.FillPath(b, p); }
+            }
+            DrawIcon(g, icons[i], r);
+            right = r.Left;
+        }
+        moreRect = Rectangle.Empty;
+        if (more)
+        {
+            moreRect = new Rectangle(right - arrow, 0, arrow, barHeight);
+            for (int i = 0; i < 2; i++) { Glyphs.Chevron(g, new RectangleF(moreRect.X + S(6) + i * S(5), (barHeight - S(13)) / 2f, S(9), S(13)), ink, scale * 0.85f, !expanded); }
+            right = moreRect.Left;
         }
 
-        soundRect = Rectangle.Empty;
-        if (Prefs.Get("menubar_sound", "0") == "1")
+        privacyRect = Rectangle.Empty;
+        if (signsW > 0)
         {
-            soundRect = new Rectangle(right - S(30), 0, S(30), barHeight);
-            using (var f = new Font(Glyphs.IconFont, S(15), GraphicsUnit.Pixel))
-            using (var b = new SolidBrush(ink))
-            using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) { g.TextRenderingHint = TextRenderingHint.AntiAlias; g.DrawString("\uE767", f, b, soundRect, fmt); }
-            right = soundRect.Left;
+            privacyRect = new Rectangle(right - signsW, 0, signsW, barHeight);
+            for (int i = 0; i < signs.Count; i++) { Symbol(g, signs[i].Key, new Rectangle(privacyRect.X + S(5) + i * S(20), 0, S(20), barHeight), signs[i].Value, 14); }
+            right = privacyRect.Left;
         }
-
-        netRect = Rectangle.Empty;
-        if (Net.State >= 0 && Prefs.Get("menubar_wifi", "1") != "0")
+        // a symbol and a text each, from right to left
+        Func<string, int, Color, Action<Rectangle>, Rectangle> item = (text, tw, color, symbol) =>
         {
-            netRect = new Rectangle(right - S(32), 0, S(32), barHeight);
-            var nr = new RectangleF(netRect.X + S(7), (barHeight - S(14)) / 2f, S(18), S(14));
-            if (Net.State == 2) { Glyphs.Wired(g, nr, ink, scale); }
-            else { Glyphs.Wifi(g, nr, Net.State == 1 ? ink : Color.FromArgb(90, ink), scale); }
-            right = netRect.Left;
-        }
+            int gx = right - S(8) - tw - S(20);
+            if (gx - S(8) < titlesFrom - S(12)) { return Rectangle.Empty; }      // no room left beside the app's name
+            symbol(new Rectangle(gx, 0, S(14), barHeight));
+            TextRenderer.DrawText(g, text, font, new Rectangle(gx + S(20), 0, tw, barHeight), color, flags);
+            var r = new Rectangle(gx - S(8), 0, tw + S(36), barHeight);
+            right = r.Left;
+            return r;
+        };
+        mediaRect = !media ? Rectangle.Empty : item(song, songW, ink, r => DrawPlayState(g, new Rectangle(r.X + S(1), (barHeight - S(11)) / 2, S(11), S(11)), NowPlaying.Playing));
+        timerRect = !timerOn ? Rectangle.Empty : item(timerText, wide(timerText), timerPaused ? Color.FromArgb(150, ink) : ink, r => Program.DrawStopwatch(g, new Rectangle(r.X + S(1), (barHeight - S(13)) / 2, S(12), S(13)), ink, scale));
+        callRect = call == null ? Rectangle.Empty : item(callText, wide(callText), ink, r => Symbol(g, "\uE717", Rectangle.Inflate(r, S(3), 0), Color.FromArgb(40, 180, 80), 14));
+        copyRect = copies.Count == 0 ? Rectangle.Empty : item(copyText, wide(copyText), ink, r => Symbol(g, "\uE8C8", Rectangle.Inflate(r, S(3), 0), ink, 13));
 
-        var ps = SystemInformation.PowerStatus;
-        batteryRect = Rectangle.Empty;
-        if (Prefs.Get("menubar_battery", "1") != "0" && (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent >= 0 && ps.BatteryLifePercent <= 1f)
-        {
-            int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
-            var body = new Rectangle(right - S(31), (barHeight - S(12)) / 2, S(23), S(12));
-            DrawBattery(g, body, pct, ps.PowerLineStatus == PowerLineStatus.Online);
-            string t = pct + "%";
-            var ts = TextRenderer.MeasureText(g, t, font, new Size(int.MaxValue, barHeight), flags);
-            int tx = body.Left - S(6) - ts.Width;
-            TextRenderer.DrawText(g, t, font, new Rectangle(tx, 0, ts.Width, barHeight), ink, flags);
-            batteryRect = new Rectangle(tx - S(8), 0, right - tx + S(2), barHeight);
-            right = batteryRect.Left - S(2);
-        }
+        if (markX >= 0) { using (var b = new SolidBrush(Theme.Accent)) { g.FillRectangle(b, markX - S(1), S(4), Math.Max(2, S(2)), barHeight - S(8)); } }
 
-        mediaRect = Rectangle.Empty;
-        if (NowPlaying.Has && Prefs.Get("nowplaying", "1") != "0")
+        // the app menus, those there is room for
+        x = titlesFrom;
+        menuRects.Clear();
+        foreach (var t in titles)
         {
-            string song = NowPlaying.Title + (NowPlaying.Artist.Length > 0 ? " \u00B7 " + NowPlaying.Artist : "");
-            int most = S(240);
-            int sw = Math.Min(TextRenderer.MeasureText(g, song, font, new Size(most, barHeight), flags).Width, most);
-            int gx = right - sw - S(20);
-            DrawPlayState(g, new Rectangle(gx, (barHeight - S(11)) / 2, S(11), S(11)), NowPlaying.Playing);
-            TextRenderer.DrawText(g, song, font, new Rectangle(right - sw, 0, sw, barHeight), ink, flags);
-            mediaRect = new Rectangle(gx - S(8), 0, right - gx + S(12), barHeight);
-            right = mediaRect.Left - S(4);
-        }
-
-        timerRect = Rectangle.Empty;
-        if (timerOn)
-        {
-            string left = TimerText();
-            int lw = TextRenderer.MeasureText(g, left, font, new Size(int.MaxValue, barHeight), flags).Width;
-            int gx = right - lw - S(20);
-            Program.DrawStopwatch(g, new Rectangle(gx, (barHeight - S(13)) / 2, S(12), S(13)), ink, scale);
-            TextRenderer.DrawText(g, left, font, new Rectangle(right - lw, 0, lw, barHeight), timerPaused ? Color.FromArgb(150, ink) : ink, flags);
-            timerRect = new Rectangle(gx - S(8), 0, right - gx + S(12), barHeight);
+            if (x + t.Value + S(8) > right) { break; }
+            TextRenderer.DrawText(g, t.Key, font, new Rectangle(x, 0, t.Value, barHeight), ink, flags);
+            menuRects.Add(new KeyValuePair<string, Rectangle>(t.Key, new Rectangle(x - S(9), 0, t.Value + S(18), barHeight)));
+            x += t.Value + S(19);
         }
     }
 
@@ -6439,7 +7174,7 @@ class DockBar : Form
         var s = Home;
         if (!Vertical) { return s; }
         var above = MenuBar.On(s);
-        int top = above != null && above.Visible && above.Place.Top <= s.Top + 2 ? above.Place.Bottom : s.Top;
+        int top = above != null && above.Visible && !BarItems.HidesOnDesktop && above.Place.Top <= s.Top + 2 ? above.Place.Bottom : s.Top;
         return Rectangle.FromLTRB(s.Left, top, s.Right, s.Bottom);
     }
 
@@ -7861,6 +8596,7 @@ static class FileWork
         var t = new Thread(() =>
         {
             IntPtr f = IntPtr.Zero, d = IntPtr.Zero;
+            var shown = what == Copy || what == Move ? Transfers.Begin(what == Move, from.Count(), to) : null;
             try
             {
                 f = Marshal.StringToHGlobalUni(string.Join("\0", from.ToArray()) + "\0");      // the list ends with two zeros
@@ -7871,7 +8607,7 @@ static class FileWork
                 if (r != 0 && r != 0x4C7 && r != 0x75) { Log.Write("files: Windows answered " + r.ToString("X") + " to " + what); }
             }
             catch (Exception ex) { Log.Write("files: " + ex.Message); }
-            finally { if (f != IntPtr.Zero) { Marshal.FreeHGlobal(f); } if (d != IntPtr.Zero) { Marshal.FreeHGlobal(d); } }
+            finally { if (f != IntPtr.Zero) { Marshal.FreeHGlobal(f); } if (d != IntPtr.Zero) { Marshal.FreeHGlobal(d); } if (shown != null) { Transfers.End(shown); } }
             if (done != null) { done(); }
         });
         t.SetApartmentState(ApartmentState.STA);
@@ -11562,7 +12298,7 @@ static class Privacy
     public static bool DeviceOff(string what) { return "Deny".Equals(Convert.ToString(Reg.Machine(Store + what, "Value", "Allow")), StringComparison.OrdinalIgnoreCase); }
     public static void Allow(string what, bool on) { Reg.Set(Store + what, "Value", on ? "Allow" : "Deny", RegistryValueKind.String); }
 
-    public class Use { public string Name; public DateTime When; public bool Now; }
+    public class Use { public string Name, Id, Exe; public DateTime When; public bool Now; }      // Exe: null for a Store app
 
     public static List<Use> Recent(string what)
     {
@@ -11576,9 +12312,9 @@ static class Privacy
                 {
                     if (sub == "NonPackaged")
                     {
-                        using (var np = k.OpenSubKey(sub)) { if (np != null) { foreach (string exe in np.GetSubKeyNames()) { Add(list, np, exe, ExeName(exe.Replace('#', '\\'))); } } }
+                        using (var np = k.OpenSubKey(sub)) { if (np != null) { foreach (string exe in np.GetSubKeyNames()) { Add(list, np, exe, ExeName(exe.Replace('#', '\\')), exe.Replace('#', '\\')); } } }
                     }
-                    else { Add(list, k, sub, PackageName(sub)); }
+                    else { Add(list, k, sub, PackageName(sub), null); }
                 }
             }
         }
@@ -11586,18 +12322,18 @@ static class Privacy
         return list.OrderByDescending(u => u.Now).ThenByDescending(u => u.When).Take(6).ToList();
     }
 
-    static void Add(List<Use> list, RegistryKey parent, string sub, string name)
+    static void Add(List<Use> list, RegistryKey parent, string sub, string name, string exe)
     {
         using (var k = parent.OpenSubKey(sub))
         {
             if (k == null) { return; }
             long start = Convert.ToInt64(k.GetValue("LastUsedTimeStart", 0L)), stop = Convert.ToInt64(k.GetValue("LastUsedTimeStop", 0L));
             if (start <= 0) { return; }
-            list.Add(new Use { Name = name, When = DateTime.FromFileTime(Math.Max(start, stop)), Now = stop == 0 || stop < start });
+            list.Add(new Use { Name = name, Id = sub, Exe = exe, When = DateTime.FromFileTime(Math.Max(start, stop)), Now = stop == 0 || stop < start });
         }
     }
 
-    static string ExeName(string path)
+    public static string ExeName(string path)
     {
         try { if (File.Exists(path)) { string d = FileVersionInfo.GetVersionInfo(path).FileDescription; if (!string.IsNullOrEmpty(d)) { return d.Trim(); } } } catch (Exception) { }
         return Path.GetFileNameWithoutExtension(path);
@@ -14120,7 +14856,7 @@ class SettingsWindow : Form
         var gc = new Rectangle(a.X, y, a.Width, S(300));
         Fill(g, gc);
         DrawText(g, "Glass", big, Ink, new Rectangle(gc.X + S(18), gc.Y + S(16), S(200), S(24)));
-        DrawText(g, "The Dock, from clear to tinted", small, Dim, new Rectangle(gc.X + S(18), gc.Y + S(42), S(220), S(40)));
+        DrawText(g, "The Dock and the menu bar", small, Dim, new Rectangle(gc.X + S(18), gc.Y + S(42), S(220), S(40)));
         var pv = new Rectangle(gc.Right - S(18) - S(420), gc.Y + S(18), S(420), S(214));
         DrawGlassPreview(g, pv, glass);
         glassTrack = new Rectangle(pv.X + S(34), pv.Bottom + S(24), pv.Width - S(68), S(22));
@@ -14235,15 +14971,20 @@ class SettingsWindow : Form
     {
         y = Header(g, a, y, Gray, "\uE737", "Menu Bar", "What the bar at the top of the screen shows.");
         y = Group(g, a, y, new[] {
-            Toggle("See-through menu bar", "The wallpaper shows through; the text turns dark or light to match it", !Prefs.Get("menubar", "clear").Equals("solid", StringComparison.OrdinalIgnoreCase), on => Prefs.Set("menubar", on ? "clear" : "solid")),
-            Toggle("App menus", "File, Edit, View, Window and Help, for the app in front", Prefs.Get("appmenus", "1") != "0", on => Prefs.Set("appmenus", on ? "1" : "0")),
-            Toggle("Now Playing", "The song or video playing, with Play/Pause, Next and Previous", Prefs.Get("nowplaying", "1") != "0", on => Prefs.Set("nowplaying", on ? "1" : "0")) });
-        y = Section(g, a, y, "Icons");
+            Toggle("Show menu bar background", "Off: the wallpaper shows through, as clear or tinted as Appearance > Glass says", Prefs.Get("menubar", "clear").Equals("solid", StringComparison.OrdinalIgnoreCase), on => Prefs.Set("menubar", on ? "solid" : "clear")),
+            Choice("Automatically hide and show the menu bar", "On the desktop it comes back when the pointer touches the top of the screen", BarItems.HideNames, Array.IndexOf(BarItems.HideModes, BarItems.Hide), k => Prefs.Set("menubar_hide", BarItems.HideModes[k])),
+            Toggle("App menus", "File, Edit, View, Window and Help, for the app in front", Prefs.Get("appmenus", "1") != "0", on => Prefs.Set("appmenus", on ? "1" : "0")) });
+        y = Section(g, a, y, "Live Activities");
         y = Group(g, a, y, new[] {
-            Toggle("Wi-Fi", null, Prefs.Get("menubar_wifi", "1") != "0", on => Prefs.Set("menubar_wifi", on ? "1" : "0")),
-            Toggle("Battery", null, Prefs.Get("menubar_battery", "1") != "0", on => Prefs.Set("menubar_battery", on ? "1" : "0")),
-            Toggle("Sound", "Opens the volume and the outputs", Prefs.Get("menubar_sound", "0") == "1", on => Prefs.Set("menubar_sound", on ? "1" : "0")),
-            Toggle("Search", "Alt+Space works without it", Prefs.Get("menubar_search", "1") != "0", on => Prefs.Set("menubar_search", on ? "1" : "0")) });
+            Toggle("Now Playing", "The song or video playing, with Play/Pause, Next and Previous", Prefs.Get("nowplaying", "1") != "0", on => Prefs.Set("nowplaying", on ? "1" : "0")),
+            Toggle("Calls", "While Teams, Zoom, WhatsApp, Discord and others use the microphone", Prefs.Get("menubar_calls", "1") != "0", on => Prefs.Set("menubar_calls", on ? "1" : "0")),
+            Toggle("File transfers", "While Files copies or moves something", Prefs.Get("menubar_transfers", "1") != "0", on => Prefs.Set("menubar_transfers", on ? "1" : "0")),
+            Toggle("Privacy and protection", "Camera, microphone, location, administrator apps, protection that is off", Prefs.Get("menubar_privacy", "1") != "0", on => Prefs.Set("menubar_privacy", on ? "1" : "0")) });
+        y = Section(g, a, y, "Icons");
+        var icons = BarItems.Order().Select(k => Tiled(Toggle(BarItems.Name(k), k == "wifi" ? "A cable symbol while the PC is on a wired network" : k == "search" ? "Alt+Space works without it" : null, BarItems.On(k), on => BarItems.Set(k, on)), Gray, BarItems.Glyph(k))).ToList();
+        icons.Add(Prefs.Get("menubar_order", "").Length == 0 ? Info("Move them", "Hold Ctrl or Alt and drag an icon along the bar, or off it. Drag controls in from Control Center.")
+            : Action("Order", "Hold Ctrl or Alt and drag an icon along the bar, or off it", "Reset", () => Prefs.Set("menubar_order", "")));
+        y = Group(g, a, y, icons.ToArray());
         // the logo at the left of the bar: JanOS's J, or a picture chosen on this PC (it stays on this PC)
         string logo = Prefs.Get("logo", "");
         bool mine = logo.Length > 0 && File.Exists(logo);
@@ -14606,7 +15347,7 @@ class SettingsWindow : Form
         new[] { "Do Not Disturb", "focus" }, new[] { "Allow notifications", "notifications" }, new[] { "Show on the lock screen", "notifications" },
         new[] { "Fill Screen", "wallpaper" }, new[] { "Colors", "wallpaper" }, new[] { "Pictures", "wallpaper" }, new[] { "Proxy", "network" },
         new[] { "Processor", "about" }, new[] { "Memory", "about" }, new[] { "Serial number", "about" }, new[] { "Animations", "appearance" },
-        new[] { "Logo", "menubar" }, new[] { "Other Users on This PC", "users" }, new[] { "Widgets", "notifications" }, new[] { "Weather", "notifications" },
+        new[] { "Logo", "menubar" }, new[] { "Show menu bar background", "menubar" }, new[] { "Automatically hide and show the menu bar", "menubar" }, new[] { "Live Activities", "menubar" }, new[] { "Calls", "menubar" }, new[] { "File transfers", "menubar" }, new[] { "Privacy and protection", "menubar" }, new[] { "Other Users on This PC", "users" }, new[] { "Widgets", "notifications" }, new[] { "Weather", "notifications" },
         new[] { "Windows Update", "winupdate" }, new[] { "Update history", "winupdate" }, new[] { "Restart Now", "winupdate" }, new[] { "Uninstall", "apps" },
         new[] { "Red, yellow and green buttons", "dock" }, new[] { "Window Buttons", "dock" }, new[] { "Minimize windows using", "dock" }, new[] { "Genie effect", "dock" }, new[] { "Windows key opens Apps", "dock" }, new[] { "Hot Corners", "dock" }, new[] { "Files instead of File Explorer", "dock" },
         new[] { "Overview", "dock" }, new[] { "Icons", "dock" }, new[] { "Add the usual apps", "dock" }, new[] { "Magnification", "dock" },
@@ -17014,6 +17755,7 @@ static class Program
             if (args[i] == "-settings" && i + 1 < args.Length) { settingsPage = args[++i]; continue; }
             if (args[i] == "-dockpicture" && i + 1 < args.Length) { DockBar.PictureFile = args[++i]; continue; }
             if (args[i] == "-dockset" && i + 1 < args.Length) { var kv = args[++i].Split(new[] { '=' }, 2); if (kv.Length == 2) { DockBar.TestPrefs[kv[0]] = kv[1]; } continue; }
+            if (args[i] == "-set" && i + 1 < args.Length) { var kv = args[++i].Split(new[] { '=' }, 2); if (kv.Length == 2) { Prefs.Test[kv[0]] = kv[1]; } continue; }
             if (args[i] == "-dockpointer" && i + 1 < args.Length) { double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out DockBar.TestPointer); continue; }
             if (args[i] == "-click" && i + 1 < args.Length)
             {
@@ -17042,6 +17784,7 @@ static class Program
             else if (args[i] == "-look" && i + 1 < args.Length) { lookAt = args[++i]; }
             else if (args[i] == "-control") { controls = true; if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) { controlView = args[++i]; } }
             else if (args[i] == "-hidden") { Hidden = true; }
+            else if (args[i] == "-live") { MenuBar.PretendLive(); }       // a call, a copy, a camera in use and an administrator's app, pretended
             else if (args[i] == "-genie") { genie = GenieTest = true; }
             else if (args[i] == "-motion") { MotionTest = true; }
             else if (args[i] == "-guard" && i + 2 < args.Length) { return Locker.Guard(args[i + 1], args[i + 2], i + 3 < args.Length); }     // while the lock screen is up
@@ -17057,7 +17800,7 @@ static class Program
         using (var one = new Mutex(true, preview > 0 ? @"Local\JanOSDesktopPreview" : @"Local\JanOSDesktop", out first))
         {
             if (!first) { return 0; }
-            if (preview == 0) { Hidden = false; }
+            if (preview == 0) { Hidden = false; Prefs.Test.Clear(); }
             Native.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);

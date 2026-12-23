@@ -36,6 +36,10 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 |---|---|
 | Menu bar: JanOS menu, front app name, app menus (File, Edit, View, Window, Help), Wi-Fi, battery, clock | Done |
 | Menu bar: Now Playing and timers | Done |
+| Menu bar: calls and file transfers | Done. Limits: Windows does not tell about calls, so a call is a known calling app that uses the microphone (calls in a browser show only as microphone use); transfers are Files' own copies and moves, not Nearby Sharing's |
+| Menu bar: double arrow for icons that do not fit, nine more icons, dragging them in from Control Center, moving them with Ctrl or Alt | Done. Limit: other apps' tray icons are not in it (Windows has no public way to read them) |
+| Menu bar: hides always, on the desktop, in full screen or never; glass from clear to tinted | Done |
+| Menu bar: privacy and protection icon (camera, microphone, location, administrator apps, protection that is off) | Done |
 | Menu bar: Control Center (Wi-Fi, Bluetooth, Focus, Night Shift, brightness, volume, Lock Screen, Screenshot, Low Power) | Done |
 | Control Center: animated (opens with a fade and grow, views cross-fade, switches and sliders glide); views for Wi-Fi (join networks), Bluetooth, Focus, Display, Sound (outputs) and Battery (apps using significant energy); Dark Mode, Cast, Zoom, Keyboard and Timer buttons | Done |
 | Menu bar: Wi-Fi and battery icons open their own Control Center view | Done |
@@ -133,3 +137,4 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | 2026-12-23 | Script shield installed on the author's PC, where Defender refuses the native one | one Defender notice, none after a restart; test file caught by itself; one shield runs; 0 ms of processor time in 20 quiet seconds; about 150 MB of memory |
 | 2026-12-23 | Whole project: 60 tests in one run, both builds, setup program, trial installs (Windows 10 and 11) and uninstall, 22 janos commands, all 32 Settings pages drawn | all pass. Fixed: a second native shield could start (its marker was cleaned up), a downloaded list was used by it without checking the signature, programs named as documents missed by the scan, scripts saved with 16-bit letters missed, `janos protect check` did not ask Defender where the native shield is refused, an update left the old shield running, a stuck janos command held Settings forever, uninstall left the PIN and face data |
 | 2026-12-23 | Red numbers in JanOS Settings, with pretended notices and with this PC's own updates; all 61 tests; the built program searched for code nothing calls | all pass; 3 waiting updates found in 3 s without the internet; three unused members and one variable removed |
+| 2026-12-23 | New menu bar (1.4.0): drawn off-screen wide, narrow, full of live items, clear and tinted; hiding, moving, removing and dropping icons driven by a test program on the real screen | works; fixed: live items ran over the app's name on a narrow screen. Not yet tested by hand: a real call, an administrator's app, dragging from Control Center with the mouse, hiding with a real pointer |

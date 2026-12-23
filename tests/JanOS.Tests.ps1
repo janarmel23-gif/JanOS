@@ -860,6 +860,30 @@ Describe 'JanOS Desktop' {
         & $newer $null '1.3.4' | Should -BeNullOrEmpty
     }
 
+    It 'keeps the menu bar''s icons in order, and knows which fit' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+        $bar = $asm.GetType('BarItems')
+        $order = $bar.GetMethod('Order', [type[]]@([string]))
+        $all = $bar.GetField('Keys').GetValue($null).Count
+        $o = $order.Invoke($null, @('battery, wifi,nonsense,WIFI'))
+        $o.Count | Should -Be $all -Because 'nothing is lost or doubled'
+        ($o | Select-Object -First 3) -join ',' | Should -Be 'battery,wifi,search'
+        $moved = { param($Key, $Left, $Right) ($bar.GetMethod('Moved').Invoke($null, [object[]]@($o, $Key, $Left, $Right)) | Select-Object -First 3) -join ',' }
+        & $moved 'search' 'battery' $null | Should -Be 'search,battery,wifi'
+        & $moved 'battery' $null 'search' | Should -Be 'wifi,search,battery'
+        $fit = { param($Space) $bar.GetMethod('Fit').Invoke($null, [object[]]@([int[]]@(30, 30, 30), $Space, 26)) }
+        & $fit 90 | Should -Be 3
+        & $fit 89 | Should -Be 2 -Because 'the double arrow needs room too'
+        & $fit 60 | Should -Be 1
+        & $fit (-50) | Should -Be 0
+        $bar.GetMethod('Veil').Invoke($null, @(45, 46)) | Should -Be 46 -Because 'the usual glass looks as before'
+        $call = { param($App) $asm.GetType('Senses').GetMethod('IsCall').Invoke($null, @($App)) }
+        foreach ($yes in 'ms-teams', 'MSTeams_8wekyb3d8bbwe', 'MicrosoftTeams_8wekyb3d8bbwe', 'Zoom', '5319275A.WhatsAppDesktop_cv1g1gvanyjgm', 'Discord') { & $call $yes | Should -BeTrue -Because $yes }
+        foreach ($no in 'chrome', 'obs64', 'ZoomIt', 'Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe') { & $call $no | Should -BeFalse -Because $no }
+    }
+
     It 'reads how a job of JanOS Protect is getting on' {
         $exe = Join-Path $Temp 'JanOSDesktop.exe'
         if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }

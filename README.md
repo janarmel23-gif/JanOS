@@ -210,7 +210,16 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   JanOS menu (About This PC, JanOS Settings, Windows Settings, App Store, JanOS Update, Force Quit, Sleep, Restart,
   Shut Down, Lock Screen, Log Out), the name of the app in front with Hide and Quit, then **File, Edit, View, Window
   and Help** for that app (they send the app its usual keys: Ctrl+N, Ctrl+S, Ctrl+Z, Ctrl+C...). On the right: the
-  time (click for notifications), quick settings, Search, Wi-Fi or network, and the battery.
+  time (click for notifications), Control Center, Search, Wi-Fi (or a cable symbol on a wired network), and the battery.
+  - **More icons**: Sound, Bluetooth, Focus, Night Shift, Display, Dark Mode, Cast, Lock Screen and Screenshot. Drag a
+    control from Control Center onto the bar, right-click it there, or choose in Settings > Menu Bar.
+  - **Move them**: hold **Ctrl** or **Alt** and drag an icon along the bar, or off it to remove it.
+  - **Double arrow**: when the icons do not all fit, the leftmost hide behind it. Click it to show them in place of the
+    app menus, and again to hide them.
+  - **Hiding**: Settings > Menu Bar > Automatically hide and show the menu bar: Always, On Desktop Only, In Full Screen
+    Only (as before) or Never. Hidden on the desktop, it comes back when the pointer touches the top of the screen.
+  - **Background**: Settings > Appearance > Glass makes the bar, like the Dock, clear to tinted; Show menu bar
+    background makes it solid.
 - **Search or Ask** (**Alt+Space**, or the magnifier in the menu bar): a big rounded panel in the middle of the screen.
   Empty, it shows what it can do. Type to find apps (Store apps too), settings pages, and your files and folders by
   name (from the Windows Search index, so answers come at once), each file with its type, size, date and folder.
@@ -225,7 +234,11 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
 - **Live items in the menu bar**: **Now Playing** shows the song or video playing in any app that uses Windows' media
   controls (Spotify, a browser, Media Player...). Click it for Play/Pause, Next, Previous or Hide Now Playing. A
   **timer** from Search counts down next to it; click it to pause, add a minute or cancel. When it ends you hear a
-  sound and see a notice.
+  sound and see a notice. **Calls** show while Teams, Zoom, WhatsApp, Discord and similar apps use the microphone, with
+  how long and Mute Microphone. **File transfers** show while Files copies or moves something.
+- **Privacy and protection icon**: shows only when there is something to say: an app uses the camera (green), the
+  microphone (orange) or your location (blue), an app runs as administrator and so can control the others, or Defender's
+  real-time protection, the firewall or Windows' administrator question is off. Click it for the names.
 - **Apps** (the **Windows key**): all your apps on the whole screen, over the blurred wallpaper. Type to find one, Enter or
   a click opens it; the wheel, the arrows or a drag turn the page. With another key (Windows+L, Windows+V...) the Windows
   key works as always. While an app run as administrator is in front, Windows opens its own Start instead.
@@ -317,7 +330,7 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
 
   | Key | What it does |
   |---|---|
-  | `glass=0`-`100` | The Dock from clear to tinted (`janos glass` sets it) |
+  | `glass=0`-`100` | The Dock and the menu bar from clear to tinted (`janos glass` sets it) |
   | `nowplaying=0` | No Now Playing in the menu bar (its menu's Hide Now Playing sets it) |
   | `ask=https://...{q}...` | Where Ask sends a question; `{q}` stands for it. Only `https://` addresses are used |
   | `search_key=off` | Alt+Space does not open Search or Ask (the magnifier still does) |
@@ -325,7 +338,10 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   | `appmenus=0` | No File, Edit, View, Window and Help in the menu bar |
   | `win_key=start`, `overview_key=0`, `files=0` | The Windows key opens Windows' Start, Windows+Tab its Task View, and folders open in File Explorer |
   | `corner_tl`, `corner_tr`, `corner_bl`, `corner_br` | Hot corners: `apps`, `overview`, `desktop`, `notices`, `search`, `lock` or `display` |
-  | `menubar_wifi=0`, `menubar_battery=0`, `menubar_search=0`, `menubar_sound=1` | Menu bar icons to hide, and the Sound icon |
+  | `menubar_wifi=0`, `menubar_battery=0`, `menubar_search=0`, `menubar_sound=1` | Menu bar icons to hide, and the Sound icon. Also `=1` for `menubar_bluetooth`, `_focus`, `_night`, `_display`, `_dark`, `_cast`, `_lock`, `_screenshot` |
+  | `menubar_order=search,sound,...` | The icons' order, from right to left |
+  | `menubar_hide=always`, `desktop`, `fullscreen` or `never` | When the menu bar hides |
+  | `menubar_calls=0`, `menubar_transfers=0`, `menubar_privacy=0` | No calls, file transfers or privacy icon |
   | `buttons=0`, `buttons_side=left` or `right`, `buttons_size=small` or `large`, `buttons_color=graphite`, `buttons_order=mac` | Window buttons: off, their side, size, color, and red first on the right side too |
   | `buttons_apps=` | The apps whose buttons you swiped, as `program.exe:left,...` |
   | `minimize=scale` | Windows shrink into the Dock without the genie curve |
