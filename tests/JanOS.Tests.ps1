@@ -537,13 +537,14 @@ Describe 'native shield' {
 Describe 'speed settings' {
     It 'notes every value from before, and puts exactly those back' {
         $key = 'HKCU:\Software\JanOS-Tests-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $saved = $OptimizeTweaks
         try {
             New-Item -Path $key -Force | Out-Null
             Set-ItemProperty -Path $key -Name 'Had' -Value 7 -Type DWord
-            $script:OptimizeTweaks = @(
+            # in this test's own scope: in Pester a $script: variable would not reach the code
+            $OptimizeTweaks = @(
                 @{ Path = $key; Name = 'Had'; Value = 0; Type = 'DWord'; Text = 'a' },
                 @{ Path = "$key\New"; Name = 'HadNot'; Value = '1'; Type = 'String'; Text = 'b' })
+            (& { $OptimizeTweaks }).Count | Should -Be 2
             Enable-Optimize
             Enable-Optimize        # an update runs it again: the values from before stay the first ones
             (Get-ItemProperty $key).Had | Should -Be 0
@@ -555,7 +556,7 @@ Describe 'speed settings' {
             $s = Read-State $UserStateFile
             $s['Optimize'] | Should -BeNullOrEmpty
             $s['OptimizeOff'] | Should -BeTrue          # the next update of JanOS leaves it off
-        } finally { $script:OptimizeTweaks = $saved; Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue }
+        } finally { Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
     It 'changes only settings of your account, never Defender, updates or services' {
