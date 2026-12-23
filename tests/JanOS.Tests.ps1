@@ -571,7 +571,12 @@ Describe 'installer on a clean PC' {
     It 'gives Windows 10 JanOS Desktop, and Windows 11 the Mac desktop' {
         foreach ($case in @{ Build = '19045'; Has = 'install JanOS Desktop'; Not = 'install the Mac desktop' }, @{ Build = '22631'; Has = 'install the Mac desktop'; Not = 'install JanOS Desktop' }) {
             $env:JANOS_TEST_BUILD = $case.Build
-            try { $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'src\install.ps1') -DryRun -Yes -Language en 2>&1 | Out-String } finally { $env:JANOS_TEST_BUILD = $null }
+            # folders of its own: what other tests chose (speed settings off) is not a clean PC
+            $was = $env:LOCALAPPDATA, $env:APPDATA
+            $env:LOCALAPPDATA = Join-Path $Temp "clean$($case.Build)\local"
+            $env:APPDATA = Join-Path $Temp "clean$($case.Build)\roaming"
+            New-Item -ItemType Directory -Force $env:LOCALAPPDATA, $env:APPDATA | Out-Null
+            try { $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'src\install.ps1') -DryRun -Yes -Language en 2>&1 | Out-String } finally { $env:JANOS_TEST_BUILD = $null; $env:LOCALAPPDATA, $env:APPDATA = $was }
             $LASTEXITCODE | Should -Be 0 -Because $out
             $plan = $out.Substring($out.IndexOf('JanOS will'))
             $plan | Should -Match $case.Has
