@@ -824,6 +824,42 @@ Describe 'JanOS Desktop' {
         & $wait { (Test-Path -LiteralPath (Join-Path $to 'b.txt')) -and -not (Test-Path -LiteralPath (Join-Path $from 'b.txt')) } | Should -BeTrue -Because 'moved'
     }
 
+    It 'counts what is new for the red numbers in JanOS Settings, and forgets a page once it was opened' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+        $board = $asm.GetType('NoticeBoard'); $badges = $asm.GetType('Badges')
+        $all = { $d = $badges.GetMethod('All').Invoke($null, $null); ($d.Keys | Sort-Object | ForEach-Object { "$_=$($d[$_])" }) -join ' ' }
+        $total = { $badges.GetProperty('Total').GetValue($null, $null) }
+        $seen = { param($Page) $board.GetMethod('MarkSeen').Invoke($null, [object[]]@($Page)) }
+        # files of its own: never the notices of the person who runs the tests
+        $file = Join-Path $Temp 'badge-notices.txt'; $seenFile = Join-Path $Temp 'badge-seen.txt'
+        $hidden = [Reflection.BindingFlags]'Public,NonPublic,Static'
+        $board.GetField('FilePath', $hidden).SetValue($null, $file)
+        $board.GetField('SeenFile', $hidden).SetValue($null, $seenFile)
+        $board.GetField('SeenFile', $hidden).GetValue($null) | Should -Be $seenFile
+        $ago = (Get-Date).AddMinutes(-5).Ticks
+        [IO.File]::WriteAllLines($file, [string[]]@("$ago`tJanOS Protect`ta`tb`tsettings:protect", "$ago`tJanOS Protect`tc`td`tsettings:protect",
+                "$ago`tStorage`te`tf`tsettings:storage", "$ago`tWindows Update`tg`th`tsettings:winupdate", "$ago`tClock`tTimer done`t`t"))
+        $board.GetMethod('Read', $hidden).Invoke($null, $null)
+        & $all | Should -Be 'general=2 protect=2 storage=1 winupdate=1'
+        $badges.GetProperty('Windows').SetValue($null, 3, $null)   # three updates wait: the notice about them is not a fourth
+        $badges.GetProperty('JanOS').SetValue($null, '9.9.9', $null)
+        & $all | Should -Be 'general=5 protect=2 storage=1 update=1 winupdate=3'
+        & $total | Should -Be 7
+        & $seen 'protect'
+        & $all | Should -Be 'general=5 storage=1 update=1 winupdate=3'
+        $board.GetProperty('Unread').GetValue($null, $null) | Should -BeTrue
+        (Get-Content $seenFile)[1] | Should -BeLike "protect`t*"
+        & $seen $null                                              # Notification Center opened: updates still wait
+        & $all | Should -Be 'general=4 update=1 winupdate=3'
+        $board.GetProperty('Unread').GetValue($null, $null) | Should -BeFalse
+        $newer = { param($Noted, $Mine) $badges.GetMethod('NewerJanOS').Invoke($null, [object[]]@($Noted, $Mine)) }
+        & $newer '1.4.0' '1.3.4' | Should -Be '1.4.0'
+        & $newer '1.3.4' '1.3.4' | Should -BeNullOrEmpty
+        & $newer $null '1.3.4' | Should -BeNullOrEmpty
+    }
+
     It 'reads how a job of JanOS Protect is getting on' {
         $exe = Join-Path $Temp 'JanOSDesktop.exe'
         if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }

@@ -56,6 +56,8 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | Several screens: menu bar on each, a Dock that comes to the screen in use, Apps, Overview, Search and windows on that screen, hot corners at the outer corners, full screen on one screen only, plugging in and out, Extend or Mirror | Done, **tested only with pretended screens** (the author's PC has one). Limit: on a screen with another scale Windows enlarges the bars, so they are a little softer |
 | JanOS Lock Screen: PIN, fingerprint, face with a normal camera; locks by itself when inactive; Windows' own lock takes over after five wrong PINs or when anything interferes | Done, off until chosen. Limits: an ordinary window, not Windows' protected screen; a normal camera has no depth, so a head turn is asked for; fingerprint needs a finger added in Windows |
 | Widgets on the desktop | Next |
+| App store window; Force Quit window | Next (today: Microsoft Store and Task Manager) |
+| The front app's real menus in the menu bar | Limit: Windows apps do not share their menus; JanOS sends the usual keys |
 
 ### JanOS Settings
 | Page | Status |
@@ -70,6 +72,7 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | Apps (installed apps from Windows' list, Uninstall runs each app's own uninstaller) | Done |
 | Trackpad (speed, touch, secondary click, tap to click, scrolling, zoom), through Windows' own touchpad setting | Done. Needs Windows 11 24H2; a click in the bottom left corner is not something Windows offers |
 | Right-Click Menus: which parts and Quick Actions show, Control-click | Done |
+| Red numbers in the sidebar, on rows and on Settings in the Dock: Windows updates that wait, a new JanOS, notices not seen yet | Done. Windows updates are looked up without the internet, every 6 hours |
 | Windows Update page (waiting updates, sizes, history with Windows' own results, Install Now with an administrator prompt, Restart Now) | Done (Windows Update Agent) |
 | Windows Settings opens JanOS Settings (Windows+I, links, the Dock): the same page, about 45 pages mapped; others get a page with Open in Windows Settings | Done (off in General). Limit: reads Windows Settings' English page names; in another Windows language pages without a match get the Open in Windows Settings page |
 
@@ -129,3 +132,4 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 | 2026-12-23 | JanOS Lock Screen on the real screen with a test PIN: Windows key, wrong PIN, right PIN; program ended while locked | held, opened with the right PIN, and the guard would have locked Windows. Camera: pictures arrive, but it was dark, so no real face was learned yet; fingerprint: no finger was added in Windows to try |
 | 2026-12-23 | Script shield installed on the author's PC, where Defender refuses the native one | one Defender notice, none after a restart; test file caught by itself; one shield runs; 0 ms of processor time in 20 quiet seconds; about 150 MB of memory |
 | 2026-12-23 | Whole project: 60 tests in one run, both builds, setup program, trial installs (Windows 10 and 11) and uninstall, 22 janos commands, all 32 Settings pages drawn | all pass. Fixed: a second native shield could start (its marker was cleaned up), a downloaded list was used by it without checking the signature, programs named as documents missed by the scan, scripts saved with 16-bit letters missed, `janos protect check` did not ask Defender where the native shield is refused, an update left the old shield running, a stuck janos command held Settings forever, uninstall left the PIN and face data |
+| 2026-12-23 | Red numbers in JanOS Settings, with pretended notices and with this PC's own updates; all 61 tests; the built program searched for code nothing calls | all pass; 3 waiting updates found in 3 s without the internet; three unused members and one variable removed |

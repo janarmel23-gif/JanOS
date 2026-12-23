@@ -277,6 +277,8 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   Security, Lock Screen, Users, Keyboard, Mouse, About, Storage, Date & Time, Language & Region and Login Items are
   JanOS's own pages too. Pages slide in, the sidebar's highlight glides and switches slide. Search in the sidebar also
   finds settings inside pages (type `bright`, `night`, `firewall`...): click one and its page opens with it highlighted.
+  A red number says where something is new: Windows updates that wait, a new JanOS, or notices about a page you have not
+  opened since. General and the Settings icon in the Dock show them together.
 - **Control Center** (the switches icon in the menu bar): Wi-Fi, Bluetooth, Focus, Night Shift, brightness, volume,
   Now Playing and buttons for Lock Screen, Screenshot, Dark Mode, Low Power, Cast, Zoom, Keyboard and Timer. Click
   Wi-Fi, Bluetooth, Focus, Display, Sound or Battery for more: networks to join, devices, outputs, and the apps using

@@ -80,7 +80,6 @@ static class Native
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SendMessageText(IntPtr h, uint msg, IntPtr w, string l);
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint key);
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
@@ -2930,7 +2929,6 @@ class Anims
         return a.Value;
     }
     public void Wake() { Motion.Run(step); }
-    public void Clear() { all.Clear(); }
 }
 
 // ---------------------------------------------------------------- notices: %LOCALAPPDATA%\JanOS\notices.txt
@@ -2946,7 +2944,8 @@ static class NoticeBoard
     public static bool Test;                // a preview: reads the notices, changes nothing
     static FileSystemWatcher watcher;
     static List<Item> items = new List<Item>();
-    static DateTime seen = DateTime.MinValue;
+    static DateTime seen = DateTime.MinValue;                                               // everything up to here was seen
+    static readonly Dictionary<string, DateTime> seenOn = new Dictionary<string, DateTime>();   // and later ones, by page of JanOS Settings
     static readonly object gate = new object();
 
     public static void Watch()
@@ -2955,7 +2954,12 @@ static class NoticeBoard
         {
             Directory.CreateDirectory(Dir);
             long t;
-            if (File.Exists(SeenFile) && long.TryParse(File.ReadAllText(SeenFile).Trim(), out t)) { seen = new DateTime(t); }
+            foreach (string line in File.Exists(SeenFile) ? File.ReadAllLines(SeenFile) : new string[0])
+            {
+                var p = line.Split('\t');
+                if (!long.TryParse(p[p.Length - 1].Trim(), out t)) { continue; }
+                if (p.Length == 1) { seen = new DateTime(t); } else { seenOn[p[0]] = new DateTime(t); }
+            }
             Read();
             watcher = new FileSystemWatcher(Dir, "notices.txt") { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName };
             FileSystemEventHandler on = (s, e) => { Thread.Sleep(60); Read(); Fire(); };
@@ -2993,14 +2997,23 @@ static class NoticeBoard
 
     // newest first
     public static List<Item> All() { lock (gate) { return items.ToList(); } }
-    public static bool Unread { get { lock (gate) { return items.Count > 0 && items[0].When > seen; } } }
+    public static bool Unread { get { lock (gate) { return items.Any(IsNew); } } }
 
-    // the ones about this PC (they open a page of JanOS Settings): the red number on Settings in the Dock
-    public static int UnreadSettings { get { lock (gate) { return items.Count(i => i.When > seen && i.Open.StartsWith("settings:")); } } }
-    public static string UnreadPage
+    // the page of JanOS Settings a notice is about, or null
+    static string PageOf(Item i) { return i.Open.StartsWith("settings:", StringComparison.Ordinal) ? i.Open.Substring(9) : null; }
+    static bool IsNew(Item i)
     {
-        get { lock (gate) { var i = items.FirstOrDefault(x => x.When > seen && x.Open.StartsWith("settings:")); return i == null ? null : i.Open.Substring(9); } }
+        DateTime t;
+        string page = PageOf(i);
+        return i.When > seen && !(page != null && seenOn.TryGetValue(page, out t) && i.When <= t);
     }
+
+    // the ones about this PC: how many of them each page of JanOS Settings has, and the page of the newest
+    public static Dictionary<string, int> UnreadPages
+    {
+        get { lock (gate) { return items.Where(i => PageOf(i) != null && IsNew(i)).GroupBy(PageOf).ToDictionary(p => p.Key, p => p.Count()); } }
+    }
+    public static string UnreadPage { get { lock (gate) { return items.Where(IsNew).Select(PageOf).FirstOrDefault(p => p != null); } } }
 
     static string Clean(string s) { return (s ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim(); }
 
@@ -3048,12 +3061,91 @@ static class NoticeBoard
         catch (Exception ex) { Log.Write("notices not cleared: " + ex.Message); }
     }
 
-    public static void MarkSeen()
+    // page: only the notices about this page of JanOS Settings, which is open now
+    public static void MarkSeen(string page = null)
     {
-        seen = DateTime.Now;
-        if (Test) { Fire(); return; }
-        try { File.WriteAllText(SeenFile, seen.Ticks.ToString(CultureInfo.InvariantCulture)); } catch (Exception) { }
+        string text;
+        lock (gate)
+        {
+            if (page == null) { seen = DateTime.Now; seenOn.Clear(); }
+            else if (items.Any(i => PageOf(i) == page && IsNew(i))) { seenOn[page] = DateTime.Now; }
+            else { return; }
+            text = string.Join("\n", new[] { seen.Ticks.ToString(CultureInfo.InvariantCulture) }.Concat(seenOn.Select(p => p.Key + "\t" + p.Value.Ticks.ToString(CultureInfo.InvariantCulture))));
+        }
+        if (!Test) { try { File.WriteAllText(SeenFile, text); } catch (Exception) { } }
         Fire();
+    }
+}
+
+// ---------------------------------------------------------------- the red numbers in JanOS Settings and on its icon in the Dock
+// A number is something real: notices about a page that was not opened since, Windows updates that wait, a new JanOS.
+// Notices go when their page is opened; updates stay until they are installed.
+static class Badges
+{
+    public static event Action Changed;     // on any thread
+    static readonly string[] General = { "update", "winupdate", "storage", "about", "apps", "datetime", "language", "loginitems" };   // the pages inside General
+    static volatile int windows;
+    static volatile string janos;           // the newer JanOS release, or null
+    static DateTime looked;
+
+    // Windows updates that wait (a restart that finishes them counts as one)
+    public static int Windows { set { if (windows != value) { windows = value; Fire(); } } }
+    public static string JanOS { set { if (janos != value) { janos = value; Fire(); } } }
+
+    static void Fire() { var c = Changed; if (c != null) { try { c(); } catch (Exception) { } } }
+
+    static int One(Dictionary<string, int> notices, string page)
+    {
+        int n;
+        notices.TryGetValue(page, out n);
+        return Math.Max(n, page == "winupdate" ? windows : page == "update" && janos != null ? 1 : 0);   // a notice about the same updates is not counted twice
+    }
+
+    // the number on every page that has one; General has its pages' numbers together, as on a Mac
+    public static Dictionary<string, int> All()
+    {
+        var notices = NoticeBoard.UnreadPages;
+        var all = new[] { "update", "winupdate" }.Concat(notices.Keys).Distinct().ToDictionary(p => p, p => One(notices, p));
+        int inside = all.Where(p => p.Key == "general" || General.Contains(p.Key)).Sum(p => p.Value);
+        all["general"] = inside;
+        return all.Where(p => p.Value > 0).ToDictionary(p => p.Key, p => p.Value);
+    }
+
+    // everything once: General, and the pages outside it
+    public static int Total { get { return All().Where(p => !General.Contains(p.Key)).Sum(p => p.Value); } }
+
+    // the JanOS release that janos update check (the weekly task) has noted, when it is newer than this one
+    public static string NewerJanOS(string noted, string mine)
+    {
+        Version a, b;
+        return Version.TryParse(noted ?? "", out a) && Version.TryParse(mine ?? "", out b) && a > b ? noted : null;
+    }
+
+    public static void ReadJanOS() { JanOS = NewerJanOS(Program.StateValue("UpdateNotified"), Program.JanOSVersion()); }
+
+    // on a pool thread: what Windows Update knows already, without the internet (about 3 s), at most every 6 hours
+    public static void Look(bool now = false)
+    {
+        ReadJanOS();
+        if (!now && DateTime.Now - looked < TimeSpan.FromHours(6)) { return; }
+        looked = DateTime.Now;
+        try { Windows = Math.Max(WinUpdate.Find(false).Count, WinUpdate.RestartNeeded ? 1 : 0); } catch (Exception ex) { Log.Write("waiting updates: " + ex.Message); }
+    }
+
+    // a red pill with the number; at says where its top left corner goes, once its width is known. Returns that width
+    public static float Draw(Graphics g, int n, float h, Func<float, PointF> at)
+    {
+        if (n <= 0) { return 0; }
+        string t = n > 99 ? "99+" : n.ToString(CultureInfo.CurrentCulture);
+        using (var f = new Font("Segoe UI Semibold", h * 0.68f, GraphicsUnit.Pixel))
+        using (var fmt = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            float w = Math.Max(h, g.MeasureString(t, f, PointF.Empty, StringFormat.GenericTypographic).Width + h * 0.6f);
+            var box = new RectangleF(at(w), new SizeF(w, h));
+            using (var p = Theme.Round(box, h / 2)) using (var b = new SolidBrush(Color.FromArgb(255, 59, 48))) { g.FillPath(b, p); }
+            g.DrawString(t, f, Brushes.White, new RectangleF(box.X, box.Y - h * 0.02f, box.Width, box.Height), fmt);
+            return w;
+        }
     }
 }
 
@@ -3076,6 +3168,7 @@ static class Checks
 
     static void Run()
     {
+        Badges.Look();
         try
         {
             var d = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
@@ -3404,11 +3497,12 @@ static class WinUpdate
         return st;
     }
 
-    // what Windows Update offers now (can take a minute)
-    public static List<Entry> Find()
+    // what Windows Update offers now (can take a minute); not online: what it found the last time it looked by itself
+    public static List<Entry> Find(bool online = true)
     {
         var list = new List<Entry>();
         object searcher = Call(Session(), "CreateUpdateSearcher");
+        searcher.GetType().InvokeMember("Online", BindingFlags.SetProperty, null, searcher, new object[] { online });
         object result = Call(searcher, "Search", "IsInstalled=0 and IsHidden=0");
         object ups = Prop(result, "Updates");
         int n = Convert.ToInt32(Prop(ups, "Count"));
@@ -5110,7 +5204,10 @@ class MenuBar : Form
         NoticeBoard.Test = preview;
         NoticeBoard.Watch();
         if (!preview) { Checks.Start(); Banner.Start(this, scale, page => SettingsWindow.Show(page, scale)); }
-        NoticeBoard.Changed += () => { try { BeginInvoke(new Action(() => { Invalidate(); if (DockWindow != null) { DockWindow.Render(); } })); } catch (Exception) { } };
+        Badges.ReadJanOS();
+        Action numbers = () => { try { BeginInvoke(new Action(() => { Invalidate(); if (DockWindow != null) { DockWindow.Render(); } })); } catch (Exception) { } };
+        NoticeBoard.Changed += numbers;
+        Badges.Changed += numbers;
         second.Tick += (o, e) => TimerTick();
         NowPlaying.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Net.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
@@ -6506,7 +6603,7 @@ class DockBar : Form
                         using (var hb = new SolidBrush(Color.FromArgb(46, Theme.Dark ? Color.White : Color.Black))) { g.FillPath(hb, hl); }
                     }
                     if (!held) { g.DrawImage(Tiles.Get(it.Path, src), r); }
-                    if (!held && it.Path == DockList.SettingsApp) { Badge(g, r, NoticeBoard.UnreadSettings); }
+                    if (!held && it.Path == DockList.SettingsApp) { float h = Math.Max(S(14), r.Height * 0.36f); Badges.Draw(g, Badges.Total, h, w => new PointF(r.Right - w * 0.82f, r.Y - h * 0.14f)); }
                     if (it.Running && dots && !held)
                     {
                         var dot = R(pos + z / 2 - S(2), S(4) + pad + S(2), S(4), S(4));
@@ -6528,21 +6625,6 @@ class DockBar : Form
     int PictureSize() { return live.Count > 0 ? S(96) : (magnify > 0 ? Math.Max(icon, grown) : icon); }
 
     // a red number at the icon's corner: notices about this PC not seen yet
-    void Badge(Graphics g, Rectangle r, int n)
-    {
-        if (n <= 0) { return; }
-        string t = n > 99 ? "99+" : n.ToString(CultureInfo.CurrentCulture);
-        float h = Math.Max(S(14), r.Height * 0.36f);
-        using (var f = new Font("Segoe UI Semibold", h * 0.68f, GraphicsUnit.Pixel))
-        using (var fmt = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-        {
-            float w = Math.Max(h, g.MeasureString(t, f, PointF.Empty, StringFormat.GenericTypographic).Width + h * 0.6f);
-            var box = new RectangleF(r.Right - w * 0.82f, r.Y - h * 0.14f, w, h);
-            using (var p = Theme.Round(box, h / 2)) using (var b = new SolidBrush(Color.FromArgb(255, 59, 48))) { g.FillPath(b, p); }
-            g.DrawString(t, f, Brushes.White, new RectangleF(box.X, box.Y - h * 0.02f, box.Width, box.Height), fmt);
-        }
-    }
-
     // frosted glass: the wallpaper behind the Dock, blurred, under the Dock's tint (glass= sets how strong it is)
     void Frost(Graphics g, GraphicsPath shape, Point window)
     {
@@ -6727,9 +6809,7 @@ class DockBar : Form
         // number on it, it opens at what the newest notice is about
         if (it.Path == DockList.SettingsApp && WinSettings.On)
         {
-            string news = NoticeBoard.UnreadPage;
-            if (news != null) { NoticeBoard.MarkSeen(); Render(); }
-            SettingsWindow.Show(news ?? "general", scale);
+            SettingsWindow.Show(NoticeBoard.UnreadPage ?? "general", scale);
             return;
         }
         string kind = Tiles.Kind(it.Path);
@@ -12318,15 +12398,6 @@ static class WindowButtons
         }
     }
 
-    // a picture of the three buttons for JanOS Settings
-    public static void Sample(Graphics g, RectangleF r, float d, bool gray, bool dark)
-    {
-        bool was = graphite;
-        graphite = gray;
-        Draw(g, r.X, r.Y + r.Height / 2, d, d * 1.6f, true, true, false, -1, true, true, dark, false);
-        graphite = was;
-    }
-
     // one app window's title bar: nothing but the buttons and the patches under them is there for the pointer
     class Bar : Form
     {
@@ -13388,6 +13459,7 @@ class SettingsWindow : Form
     bool dragGlass;
     int glass;
     string busy = "";            // a janos command that is running
+    Dictionary<string, int> numbers;   // the red number on each page
     string updateText, updateSub, updateNewer;
     bool checking;
 
@@ -13427,7 +13499,12 @@ class SettingsWindow : Form
         Activated += (s, e) => { object v; lock (cache) { cache.TryGetValue("lockreaders", out v); } var had = v as bool[]; if (had != null && !had[1]) { LockWindow.Forget(); Forget("lockreaders"); } };
         glass = Prefs.GetInt("glass", 45, 0, 100);
         Prefs.Changed += OnPrefs;
-        FormClosed += (s, e) => { Prefs.Changed -= OnPrefs; refresh.Stop(); WinSettings.CloseHeld(); };
+        numbers = Badges.All();
+        Action count = () => Ui(CountNew);
+        NoticeBoard.Changed += count;
+        Badges.Changed += count;
+        Activated += (s, e) => CountNew();
+        FormClosed += (s, e) => { Prefs.Changed -= OnPrefs; NoticeBoard.Changed -= count; Badges.Changed -= count; refresh.Stop(); WinSettings.CloseHeld(); };
         // what changes by itself (networks, devices, battery, volume) is read again every 5 s while the window shows
         refresh.Tick += (s, e) =>
         {
@@ -13443,6 +13520,15 @@ class SettingsWindow : Form
         };
         VisibleChanged += (s, e) => { if (Visible) { refresh.Start(); } else { refresh.Stop(); } };
     }
+
+    // the red numbers. The page in front has none of its own: its notices are being looked at
+    void CountNew()
+    {
+        if (ActiveForm == this) { NoticeBoard.MarkSeen(page); }
+        numbers = Badges.All();
+        Invalidate();
+    }
+    int New(string page) { int n; numbers.TryGetValue(page, out n); return n; }
 
     void OnPrefs() { if (!dragGlass) { glass = Prefs.GetInt("glass", 45, 0, 100); } Invalidate(); }
 
@@ -13710,7 +13796,8 @@ class SettingsWindow : Form
             bool sel = !float.IsNaN(hy) && Math.Abs(row.Y - hy) < row.Height / 2f;
             if (!sel && Over(row)) { using (var path = Theme.Round(row, S(9))) using (var b = new SolidBrush(Theme.Dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0))) { g.FillPath(b, path); } }
             Glyphs.Tile(g, new Rectangle(row.X + S(8), row.Y + S(5), S(26), S(26)), it.Tile, it.Glyph);
-            DrawText(g, it.Title, side, sel ? Color.White : Ink, new Rectangle(row.X + S(44), row.Y, row.Width - S(50), row.Height));
+            int used = (int)Badges.Draw(g, it.Target.StartsWith("page:") ? New(it.Target.Substring(5)) : 0, S(20), w => new PointF(row.Right - S(10) - w, row.Y + S(8)));
+            DrawText(g, it.Title, side, sel ? Color.White : Ink, new Rectangle(row.X + S(44), row.Y, row.Width - S(50) - (used > 0 ? used + S(10) : 0), row.Height));
             var target = it;
             if (row.Bottom > clip.Top && row.Top < clip.Bottom) { Hot(Rectangle.Intersect(row, clip), () => Open(target)); }
         }
@@ -13834,9 +13921,9 @@ class SettingsWindow : Form
         y = Header(g, a, y, Gray, "\uE713", "General", "Manage this PC's setup: JanOS updates, storage, language, date and time, and more.");
         y = Group(g, a, y, new[] {
             Link(Gray, "\uE946", "About", null, () => Go("about")),
-            Link(Gray, "\uE895", "Software Update", null, () => Go("update")),
-            Link(Blue, "\uE895", "Windows Update", null, () => Go("winupdate")),
-            Link(Gray, "\uEDA2", "Storage", null, () => Go("storage")) });
+            Counted(Link(Gray, "\uE895", "Software Update", null, () => Go("update")), New("update")),
+            Counted(Link(Blue, "\uE895", "Windows Update", null, () => Go("winupdate")), New("winupdate")),
+            Counted(Link(Gray, "\uEDA2", "Storage", null, () => Go("storage")), New("storage")) });
         y = Group(g, a, y, new[] {
             Link(Blue, "\uE71D", "Apps", null, () => Go("apps")),
             Link(Blue, "\uEC92", "Date & Time", null, () => Go("datetime")),
@@ -13857,7 +13944,12 @@ class SettingsWindow : Form
     {
         y = Header(g, a, y, Blue, "\uE895", "Windows Update", "Security and quality updates for Windows itself, from Microsoft. JanOS asks Windows Update; it never skips or fakes them.");
         var st = Data("wu-state", () => WinUpdate.Read()) as WinUpdate.State;
-        var found = Data("wu-found", () => WinUpdate.Find()) as List<WinUpdate.Entry>;
+        var found = Data("wu-found", () =>
+        {
+            var now = WinUpdate.Find();
+            Badges.Windows = Math.Max(now.Count, WinUpdate.RestartNeeded ? 1 : 0);
+            return now;
+        }) as List<WinUpdate.Entry>;
         bool searching = !Loaded("wu-found");
         var card = new Rectangle(a.X, y, a.Width, S(84));
         Fill(g, card);
@@ -13894,6 +13986,7 @@ class SettingsWindow : Form
                     {
                         wuInstalling = false;
                         Forget("wu-state", "wu-found");
+                        ThreadPool.QueueUserWorkItem(_ => Badges.Look(true));
                         if (code != 0) { Say("Not every update was installed. Windows Update says why in its history below; JanOS's log has the details."); }
                     }), -1);
                 }
@@ -13979,8 +14072,8 @@ class SettingsWindow : Form
                 {
                     checking = false;
                     var m = Regex.Match(output, @"JanOS (\S+) is available");
-                    if (m.Success) { updateNewer = m.Groups[1].Value; updateText = "JanOS " + updateNewer + " is available"; updateSub = "You have JanOS " + version + ". It keeps your settings."; }
-                    else if (output.Contains("up to date")) { updateNewer = null; updateText = "JanOS is up to date."; updateSub = "JanOS " + version; }
+                    if (m.Success) { updateNewer = m.Groups[1].Value; updateText = "JanOS " + updateNewer + " is available"; updateSub = "You have JanOS " + version + ". It keeps your settings."; Badges.JanOS = updateNewer; }
+                    else if (output.Contains("up to date")) { updateNewer = null; updateText = "JanOS is up to date."; updateSub = "JanOS " + version; Badges.JanOS = null; }
                     else { updateNewer = null; updateText = "Could not check for updates"; updateSub = "No answer from GitHub. Check the internet connection and try again."; }
                     Invalidate();
                 })));
@@ -13990,7 +14083,7 @@ class SettingsWindow : Form
         bool notice = Program.StateHas("UpdateNotice", "true");
         y = Group(g, a, y, new[] {
             Toggle("Update notice", "A notice when a new JanOS release is out (it installs nothing by itself)", notice, on => RunJanOS("update notify " + (on ? "on" : "off"))),
-            Link(Gray, "\uE895", "Windows Update", null, () => Go("winupdate")) });
+            Counted(Link(Gray, "\uE895", "Windows Update", null, () => Go("winupdate")), New("winupdate")) });
         var note = new Rectangle(a.X, y, a.Width, S(84));
         Fill(g, note);
         TextRenderer.DrawText(g, "JanOS updates come from JanOS's own GitHub releases and keep your settings. The Mac desktop is updated only when you ask.", small,
@@ -14279,7 +14372,7 @@ class SettingsWindow : Form
         public Action Act;
         public Action<bool> Set;
         public string[] Options;
-        public int Selected, Num, Min, Max;
+        public int Selected, Num, Min, Max, Count;   // Count: a red number
         public Action<int> Pick, Live, Done;
     }
 
@@ -14298,6 +14391,7 @@ class SettingsWindow : Form
         return new Row { Kind = 6, Key = key, Title = t, Num = value, Min = min, Max = max, Live = live, Done = done, Low = low, High = high };
     }
     Row Entry(Color tile, string glyph, string t, string sub, string value, Action act) { return new Row { Kind = 7, Tile = tile, Glyph = glyph, Title = t, Sub = sub, Value = value, Act = act }; }
+    static Row Counted(Row r, int count) { r.Count = count; return r; }
     static Row Tiled(Row r, Color tile, string glyph) { r.Tile = tile; r.Glyph = glyph; return r; }
 
     // sliders: where each is this time, and the one being dragged
@@ -14359,6 +14453,8 @@ class SettingsWindow : Form
                     DrawText(g, row.Value, font, Dim, new Rectangle(right - vw, r.Y, vw, rh));
                     right -= vw + S(10);
                 }
+                int used = (int)Badges.Draw(g, row.Count, S(22), w => new PointF(right - w, r.Y + (rh - S(22)) / 2));
+                if (used > 0) { right -= used + S(10); }
                 Hot(r, row.Act);
             }
             else if (row.Kind == 1)
@@ -14489,7 +14585,7 @@ class SettingsWindow : Form
         pageDir = dir;
         Motions["page"].Set(0);
         if (Motions.To("page", 1, 210) < 1 && !Motions["page"].Moving) { Motions["page"].Set(1); }
-        Invalidate();
+        CountNew();
     }
 
     // settings found by Search that live inside a page: words people look for, and the page
@@ -16835,10 +16931,10 @@ class Banner : Form
         Put();
         if (m > S(6)) { return; }
         string o = item.Open ?? "";
-        NoticeBoard.MarkSeen();
         Go();
-        if (o.StartsWith("settings:", StringComparison.OrdinalIgnoreCase)) { if (settings != null) { settings(o.Substring(9)); } }
-        else if (o.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) { Apps.Open(o); }
+        if (o.StartsWith("settings:", StringComparison.OrdinalIgnoreCase)) { if (settings != null) { settings(o.Substring(9)); } return; }   // that page's notices are seen then, the others are not
+        NoticeBoard.MarkSeen();
+        if (o.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) { Apps.Open(o); }
     }
 
     protected override void WndProc(ref Message m)
