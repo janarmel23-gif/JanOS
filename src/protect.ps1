@@ -29,7 +29,8 @@ $RiskyExtensions = @('.exe', '.msi', '.msix', '.appx', '.dll', '.scr', '.com', '
     '.js', '.jse', '.wsf', '.hta', '.lnk', '.jar', '.reg', '.zip', '.7z', '.rar', '.iso', '.img', '.vhd', '.docm', '.xlsm', '.pptm')
 $ProtectMaxBytes = 300MB
 # The shield runs as a small native program built on this PC from src\JanOSProtect.cs (a few MB of memory instead of
-# a PowerShell window's ~80 MB). Without the C# compiler of .NET Framework 4 it falls back to Invoke-ProtectWatch.
+# a PowerShell window's ~80 MB). Without the C# compiler of .NET Framework 4, or where Windows does not let a new
+# unsigned program run (Defender's rule against ransomware), Invoke-ProtectWatch does the same as an open script.
 $ProtectExe = Join-Path $UserDir 'bin\JanOSProtect.exe'   # built by Build-JanOSProgram
 
 . (Join-Path $PSScriptRoot 'protect-scan.ps1')
@@ -92,6 +93,13 @@ function Get-ProtectRules {
     return $best
 }
 
+# documents and pictures: never a program, whatever their name says
+$PaperExtensions = @('.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.rtf', '.jpg', '.jpeg', '.png', '.gif', '.mp3', '.mp4', '.mov')
+function Test-PaperFile {
+    param([string]$Path)
+    return ($PaperExtensions -contains [IO.Path]::GetExtension($Path).ToLower())
+}
+
 function Test-RiskyFile {
     param([string]$Path)
     return ($RiskyExtensions -contains [IO.Path]::GetExtension($Path).ToLower())
@@ -104,11 +112,11 @@ function Get-ProtectAllowed {
 
 # ---------------------------------------------------------------- behavior: what looks wrong, before anyone knows it
 function Get-SuspiciousReason {
-    param([string]$Path, [string]$StartupDir = '')
+    param([string]$Path, [string[]]$StartupDir = @())
     $name = [IO.Path]::GetFileName($Path)
     if ($name.IndexOf([char]0x202E) -ge 0) { return 'its name hides a reversed character, to look like another file type' }
     if ($name -match '\.(pdf|docx?|xlsx?|pptx?|txt|rtf|jpe?g|png|gif|mp3|mp4|mov|zip)\s*\.(exe|scr|com|pif|bat|cmd|js|jse|vbs|vbe|hta|wsf|ps1|lnk)$') { return 'a program named like a document or picture' }
-    if ($StartupDir -and $Path.StartsWith($StartupDir, [StringComparison]::OrdinalIgnoreCase) -and (Test-RiskyFile $Path)) { return 'a new program set to start when you sign in' }
+    foreach ($d in $StartupDir) { if ($d -and $Path.StartsWith($d.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -and (Test-RiskyFile $Path)) { return 'a new program set to start when you sign in' } }
     return $null
 }
 
@@ -131,9 +139,9 @@ function Move-BadFile {
 # One file: known malware -> the quarantine and a notice; suspicious -> a notice and a line in suspicious.log.
 # -> blocked, found, suspicious, clean, unsigned (clean, from the internet, signed by nobody) or gone
 function Invoke-ProtectFile {
-    param([string]$Path, $Rules, [string]$StartupDir = '', [hashtable]$Warned = @{}, [string[]]$Allowed = $null)
+    param([string]$Path, $Rules, [string[]]$StartupDir = @(), [hashtable]$Warned = @{}, [string[]]$Allowed = $null, [switch]$Outside, [string]$Scanner = '')
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'gone' }
-    $v = Get-ProtectVerdict $Path $Rules $StartupDir $Allowed
+    $v = Get-ProtectVerdict $Path $Rules $StartupDir $Allowed -Outside:$Outside -Scanner $Scanner
     $file = [IO.Path]::GetFileName($Path)
     if ($v.Kind -eq 'malware') {
         if ($script:DryRunMode) { Write-ProtectItem 'bad' $file "$($v.Why) (dry run: not moved)"; Write-Host "  would move: $($v.Why) : $Path"; return 'found' }
@@ -176,89 +184,222 @@ function Get-ProtectFolders {
     return @($list | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
 }
 
-function Get-RunKeyValues {
-    $h = @{}
-    $p = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
-    if ($p) { foreach ($x in $p.PSObject.Properties) { if ($x.Name -notlike 'PS*') { $h[$x.Name] = [string]$x.Value } } }
-    return $h
+# ---------------------------------------------------------------- the shield: runs at sign-in, as long as you are signed in
+# The same protection as the native shield (src\JanOSProtect.cs), as an open script: used where the native one cannot be
+# built, or where Windows does not let it run. It sleeps until Windows says that something changed (files, sign-in
+# programs, drives). The parameters replace the usual places, for the tests.
+function Get-SignInPlaces {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $run = 'Software\Microsoft\Windows\CurrentVersion\Run'
+    @{ Who = 'you'; Hive = 'HKEY_USERS'; Key = "$sid\$run" }
+    @{ Who = 'all users'; Hive = 'HKEY_LOCAL_MACHINE'; Key = $run }
+    if ([Environment]::Is64BitOperatingSystem) { @{ Who = 'all users, 32-bit'; Hive = 'HKEY_LOCAL_MACHINE'; Key = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run' } }
 }
 
-# ---------------------------------------------------------------- the shield: runs at sign-in, as long as you are signed in
-function Invoke-ProtectWatch {
-    New-Item -ItemType Directory -Force $ProtectDir | Out-Null
-    Write-ProtectLog ('watch started; ' + (Update-ProtectRules))
-    $rules = Get-ProtectRules
-    $rulesTime = $null
-    if (Test-Path -LiteralPath $ProtectRulesFile) { $rulesTime = (Get-Item -LiteralPath $ProtectRulesFile).LastWriteTimeUtc }
-    $startup = [Environment]::GetFolderPath('Startup')
-    $watchers = @()
-    $i = 0
-    foreach ($dir in Get-ProtectFolders) {
-        $w = New-Object IO.FileSystemWatcher $dir
-        $w.IncludeSubdirectories = ($dir -ne [Environment]::GetFolderPath('Desktop'))
-        $w.NotifyFilter = [IO.NotifyFilters]'FileName, LastWrite, Size'
-        foreach ($ev in 'Created', 'Changed', 'Renamed') { Register-ObjectEvent -InputObject $w -EventName $ev -SourceIdentifier "JanOSProtect$i$ev" | Out-Null }
-        $w.EnableRaisingEvents = $true
-        $watchers += $w
-        $i++
+# The program of a command, without the numbers of its version: an update of a known app is not news. The same as
+# Program() in src\JanOSProtect.cs, because both read and write signin.txt.
+function Get-SignInProgram {
+    param([string]$Command)
+    $m = [regex]::Match($Command, '^\s*"([^"]+)"|^\s*(.+?\.(?:exe|cmd|bat|vbs|js|ps1|com|scr))(?=\s|$)', 'IgnoreCase')
+    $p = $(if (-not $m.Success) { $Command } elseif ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value })
+    # a program that runs other things: what it is told to run counts
+    if (($p -split '[\\/]')[-1] -match '^(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|explorer)(\.exe)?$') { $p = $Command }
+    return ($p.ToLowerInvariant() -replace '\d+', '#' -replace '[\r\n]', ' ')
+}
+
+# Says what is set to start at sign-in since last time, also when it came while the shield was not running.
+function Test-SignInPrograms {
+    param([object[]]$Places)
+    $file = Join-Path $ProtectDir 'signin.txt'
+    $had = Test-Path -LiteralPath $file
+    $known = New-Object Collections.Generic.HashSet[string]
+    if ($had) { foreach ($l in [IO.File]::ReadAllLines($file)) { [void]$known.Add($l) } }
+    $add = @()
+    foreach ($place in $Places) {
+        $k = Get-Item -LiteralPath "Registry::$($place.Hive)\$($place.Key)" -ErrorAction SilentlyContinue
+        if (-not $k) { continue }
+        foreach ($n in $k.GetValueNames()) {
+            $v = [string]$k.GetValue($n)
+            $id = Get-SignInProgram $v
+            if (-not $id -or -not $known.Add($id)) { continue }
+            $add += $id
+            if (-not $had) { continue }                 # the first time: what is there already
+            Write-ProtectLog "SUSPICIOUS new sign-in program '$n' ($($place.Who)) : $v"
+            Write-ProtectLog "- new sign-in program (Run key) '$n' : $v" $ProtectSuspectLog
+            Write-ProtectAudit 'warned' '' '' "new sign-in program '$n' : $v"
+            [void](Show-JanOSToast 'JanOS Protect: new sign-in program' "`"$n`" was set to start when you sign in. If you did not install something just now, check it in Task Manager > Startup apps.")
+        }
+        $k.Close()
     }
-    $pending = @{}
+    if (-not $had -or $add.Count) { [IO.File]::AppendAllText($file, (($add | ForEach-Object { "$_`r`n" }) -join ''), (New-Object Text.UTF8Encoding $false)) }
+}
+
+# The hosts file: "name > address" for every web address in it. Names inside a home or a developer's PC are nobody's trick.
+function Get-HostsLines {
+    param([string]$File)
+    foreach ($l in [IO.File]::ReadAllLines($File)) {
+        $q = @(($l -split '#')[0] -split '\s+' | Where-Object { $_ })
+        for ($i = 1; $i -lt $q.Count; $i++) { if ($q[$i].Contains('.') -and $q[$i] -notmatch '\.(local|localhost|internal|test|lan|home|arpa)$') { "$($q[$i]) > $($q[0])" } }
+    }
+}
+
+# A drive that was plugged in: its programs, to be checked, and whether it wants to start one by itself.
+function Get-DriveFiles {
+    param([string]$Root, [hashtable]$Warned)
+    $info = New-Object IO.DriveInfo $Root
+    for ($i = 0; $i -lt 20 -and -not $info.IsReady; $i++) { Start-Sleep -Milliseconds 500 }
+    if (-not $info.IsReady -or @('CDRom', 'Network') -contains [string]$info.DriveType) { return }
+    $n = 0
+    $files = @(Get-ChildItem -LiteralPath $Root -File -Recurse -Depth 3 -Force -ErrorAction SilentlyContinue | Where-Object { (Test-RiskyFile $_.FullName) -or (Test-PaperFile $_.FullName) } |
+            Where-Object { $n -lt 300 } | ForEach-Object { if (Test-RiskyFile $_.FullName) { $n++ }; $_.FullName })
+    Write-ProtectLog "drive $Root plugged in: $n programs to check$(if ($n -ge 300) { ' (the first ones)' })"
+    $auto = Join-Path $Root 'autorun.inf'
+    if ([string]$info.DriveType -eq 'Removable' -and (Test-Path -LiteralPath $auto) -and -not $Warned.ContainsKey($auto) -and
+        [regex]::IsMatch([IO.File]::ReadAllText($auto), '^\s*(open|shellexecute|shell\\[^=]*command)\s*=', 'IgnoreCase, Multiline')) {
+        $Warned[$auto] = $true
+        Write-ProtectLog "- a drive that wants to start a program by itself : $auto" $ProtectSuspectLog
+        Write-ProtectLog "SUSPICIOUS a drive that wants to start a program by itself : $auto"
+        Write-ProtectAudit 'warned' $auto '' 'a drive that wants to start a program by itself'
+        [void](Show-JanOSToast 'JanOS Protect: be careful' "The drive $Root wants to start a program by itself. Open only files you know on it.")
+    }
+    return $files
+}
+
+function Invoke-ProtectWatch {
+    param([string[]]$Folders = @(Get-ProtectFolders), [object[]]$Places = @(Get-SignInPlaces), [string]$HostsFile = (Join-Path ([Environment]::SystemDirectory) 'drivers\etc\hosts'),
+        [string]$Scanner = (Get-MpCmdRun), [string]$Name = 'JanOSProtect', [int]$Longest = 3600)
+    # one shield for each user, native or not; JanOS Settings sees by this name that it runs
+    $first = $false
+    $single = New-Object Threading.Mutex $true, "Local\$Name", ([ref]$first)
+    if (-not $first) { $single.Dispose(); return }
+    try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal' } catch { Write-Verbose 'priority not changed' }
+    New-Item -ItemType Directory -Force $ProtectDir | Out-Null
+    $rules = Get-ProtectRules
+    $allowed = @(Get-ProtectAllowed)
+    $startup = @([Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup') | Where-Object { $_ })
+    # a warning is given once for a file, also after a restart
     $warned = @{}
-    $run = Get-RunKeyValues
+    foreach ($l in @(Get-Content -LiteralPath $ProtectSuspectLog -Encoding UTF8 -ErrorAction SilentlyContinue)) { $i = $l.LastIndexOf(' : '); if ($i -gt 0) { $warned[$l.Substring($i + 3)] = $true } }
+    $watchers = @()
+    $listen = {
+        param([string]$Folder, [string]$Filter, [string]$What, [bool]$Deep)
+        $w = New-Object IO.FileSystemWatcher $Folder, $Filter
+        $w.IncludeSubdirectories = $Deep
+        $w.NotifyFilter = [IO.NotifyFilters]'FileName, LastWrite, Size'
+        $w.InternalBufferSize = 32768
+        foreach ($ev in 'Created', 'Changed', 'Renamed', 'Error') { Register-ObjectEvent -InputObject $w -EventName $ev -SourceIdentifier "$Name.$What.$([Guid]::NewGuid().ToString('N')).$ev" | Out-Null }
+        $w.EnableRaisingEvents = $true
+        $w
+    }
+    foreach ($dir in $Folders) { $watchers += & $listen $dir '*' 'file' ($dir -ne [Environment]::GetFolderPath('Desktop')) }
+    foreach ($f in 'rules.json', 'allowed.txt') { $watchers += & $listen $ProtectDir $f 'list' $false }
+    $hostsBefore = $null
+    if ($HostsFile -and (Test-Path -LiteralPath $HostsFile)) {
+        try { $hostsBefore = @(Get-HostsLines $HostsFile); $watchers += & $listen ([IO.Path]::GetDirectoryName($HostsFile)) ([IO.Path]::GetFileName($HostsFile)) 'hosts' $false }
+        catch { Write-ProtectLog "the hosts file is not watched: $($_.Exception.Message)" }
+    }
+    $heard = $true
+    foreach ($p in $Places) {
+        $q = "SELECT * FROM RegistryKeyChangeEvent WHERE Hive='$($p.Hive)' AND KeyPath='$($p.Key.Replace('\', '\\'))'"
+        try { Register-WmiEvent -Namespace 'root\default' -Query $q -SourceIdentifier "$Name.signin.$([Guid]::NewGuid().ToString('N'))" -ErrorAction Stop } catch { $heard = $false }
+    }
+    if (-not $heard) { Write-ProtectLog 'Windows does not tell about every sign-in program; JanOS Protect looks once an hour' }
+    try { Register-WmiEvent -Query 'SELECT * FROM Win32_VolumeChangeEvent' -SourceIdentifier "$Name.drive" -ErrorAction Stop } catch { Write-ProtectLog "drives are not watched: $($_.Exception.Message)" }
+    $pending = @{}
+    $drives = @{}
     $lastDay = (Get-Date).Date
-    while ($true) {
-        $e = Wait-Event -Timeout 2
-        while ($e) {
-            $path = [string]$e.SourceEventArgs.FullPath
-            if ($path -and ((Test-RiskyFile $path) -or (Get-SuspiciousReason $path $startup))) { $pending[$path] = Get-Date }
-            Remove-Event -EventIdentifier $e.EventIdentifier
-            $e = Get-Event | Select-Object -First 1
-        }
-        # a file is checked once nobody has written to it for 2 seconds (downloads arrive in pieces)
-        foreach ($p in @($pending.Keys)) {
-            if (((Get-Date) - $pending[$p]).TotalSeconds -lt 2) { continue }
-            $pending.Remove($p)
-            try { [void](Invoke-ProtectFile $p $rules $startup $warned) } catch { Write-ProtectLog "error on $p : $($_.Exception.Message)" }
-        }
-        # programs added to start at sign-in through the registry
-        $now = Get-RunKeyValues
-        foreach ($k in $now.Keys) {
-            if (-not $run.ContainsKey($k) -or $run[$k] -ne $now[$k]) {
-                Write-ProtectLog "SUSPICIOUS new sign-in program '$k' : $($now[$k])"
-                Write-ProtectLog ("- new sign-in program (Run key) '{0}' : {1}" -f $k, $now[$k]) $ProtectSuspectLog
-                [void](Show-JanOSToast 'JanOS Protect: new sign-in program' "`"$k`" was set to start when you sign in. If you did not install something just now, check it in Task Manager > Startup apps.")
+    Write-ProtectLog "watch started (script); signatures: $($rules.Signatures.Count) known files, $($rules.Yara.Count) rules"
+    $dirty = @{ signin = $true; list = $false; hosts = $false }
+    try {
+        while ($true) {
+            # nothing to do: sleep until Windows says something (an hour at most, for the daily update)
+            if (-not ($dirty.signin -or $dirty.list -or $dirty.hosts)) {
+                $got = Wait-Event -Timeout $(if ($pending.Count) { 1 } else { $Longest })
+                if (-not $got -and -not $pending.Count -and -not $heard) { $dirty.signin = $true }
             }
+            foreach ($e in @(Get-Event)) {
+                Remove-Event -EventIdentifier $e.EventIdentifier -ErrorAction SilentlyContinue
+                $kind = ($e.SourceIdentifier -split '\.')[1]
+                if ($e.SourceIdentifier -like '*.Error') { Write-ProtectLog "too many changes at once in $($e.Sender.Path); the daily scan looks at the rest"; continue }
+                if ($kind -eq 'file') {
+                    $path = [string]$e.SourceEventArgs.FullPath
+                    if ($path -and ((Test-RiskyFile $path) -or (Test-PaperFile $path) -or (Get-SuspiciousReason $path $startup))) { $pending[$path] = Get-Date }
+                }
+                elseif ($kind -eq 'drive') {
+                    $v = $e.SourceEventArgs.NewEvent
+                    $root = "$($v.DriveName)\"
+                    if ($root -notmatch '^[A-Za-z]:\\$') { continue }
+                    if ($v.EventType -eq 3) { $drives.Remove($root) }
+                    elseif ($v.EventType -eq 2 -and -not $drives.ContainsKey($root)) {
+                        $drives[$root] = $true
+                        try { foreach ($f in @(Get-DriveFiles $root $warned)) { $pending[$f] = Get-Date } } catch { Write-ProtectLog "drive ${root} : $($_.Exception.Message)" }
+                    }
+                }
+                elseif ($dirty.ContainsKey($kind)) { $dirty[$kind] = $true }
+            }
+            # a file is checked once nobody has written to it for 2 seconds (downloads arrive in pieces)
+            foreach ($p in @($pending.Keys)) {
+                if (((Get-Date) - $pending[$p]).TotalSeconds -lt 2) { continue }
+                $pending.Remove($p)
+                $out = [bool]$drives[[IO.Path]::GetPathRoot($p)]
+                try { [void](Invoke-ProtectFile $p $rules $startup $warned $allowed -Outside:$out -Scanner $Scanner) } catch { Write-ProtectLog "error on $p : $($_.Exception.Message)" }
+            }
+            if ($dirty.list -or $dirty.hosts -or $dirty.signin) { Start-Sleep -Milliseconds 300 }      # let the writer finish
+            if ($dirty.list) {
+                $dirty.list = $false
+                $rules = Get-ProtectRules
+                $allowed = @(Get-ProtectAllowed)
+                Write-ProtectLog "signatures loaded again: $($rules.Signatures.Count) known files, $($allowed.Count) allowed"
+            }
+            if ($dirty.signin) { $dirty.signin = $false; try { Test-SignInPrograms $Places } catch { Write-ProtectLog "sign-in programs: $($_.Exception.Message)" } }
+            if ($dirty.hosts) {
+                $now = $null
+                try { $now = @(Get-HostsLines $HostsFile) } catch { continue }          # being written: again in a moment
+                $dirty.hosts = $false
+                $new = @($now | Where-Object { $hostsBefore -notcontains $_ })
+                $hostsBefore = $now
+                if ($new.Count) {
+                    $some = (@($new | Select-Object -First 3) -join ', ') + $(if ($new.Count -gt 3) { " and $($new.Count - 3) more" })
+                    Write-ProtectLog "SUSPICIOUS the hosts file changed : $some"
+                    Write-ProtectLog "- the hosts file changed : $some" $ProtectSuspectLog
+                    Write-ProtectAudit 'warned' $HostsFile '' "the hosts file changed : $some"
+                    [void](Show-JanOSToast 'JanOS Protect: web addresses changed' "A program changed where these lead: $some. If it was not you or an ad blocker of yours, scan this PC.")
+                }
+            }
+            if ((Get-Date).Date -ne $lastDay) { $lastDay = (Get-Date).Date; Write-ProtectLog (Update-ProtectRules) }
         }
-        $run = $now
-        # a new signature list (the Remediator or another window downloaded it), and a daily update
-        if ((Get-Date).Date -ne $lastDay) { $lastDay = (Get-Date).Date; Write-ProtectLog (Update-ProtectRules) }
-        if (Test-Path -LiteralPath $ProtectRulesFile) {
-            $t = (Get-Item -LiteralPath $ProtectRulesFile).LastWriteTimeUtc
-            if ($t -ne $rulesTime) { $rulesTime = $t; $rules = Get-ProtectRules }
-        }
+    } finally {
+        Get-EventSubscriber | Where-Object { $_.SourceIdentifier -like "$Name.*" } | Unregister-Event -ErrorAction SilentlyContinue
+        foreach ($w in $watchers) { $w.Dispose() }
+        $single.ReleaseMutex(); $single.Dispose()
     }
 }
 
 # ---------------------------------------------------------------- the native shield
 # Builds JanOSProtect.exe when it is missing or its source changed. Returns $true when it is ready.
+# Not again once Windows refused to run this very version (see Start-ProtectShield).
 function Build-ProtectWatcher {
+    if (Test-ProtectRefused) { return $false }
     Build-JanOSProgram 'JanOSProtect' -References @('Microsoft.VisualBasic.dll', 'System.IO.Compression.dll') -BeforeReplace { Stop-ProtectWatch }
 }
 
-function Get-ProtectRuleFiles { @($ProtectRulesFile, (Join-Path $PackageDir 'rules\protect-rules.json'), (Join-Path $AppDir 'rules\protect-rules.json')) }
+# Windows can refuse a new program that nobody signed, for example Defender's rule "Use advanced protection against
+# ransomware". That is Windows' decision: JanOS does not ask it to look away. It notes which version was refused, does
+# not try that one again (each try would show a notice), and runs the shield as an open script instead.
+$ProtectRefusedFile = "$ProtectExe.refused"
+function Get-ProtectSourceHash { (Get-FileHash -LiteralPath (Join-Path $SrcDir 'JanOSProtect.cs') -Algorithm SHA256).Hash }
+function Test-ProtectRefused { return ((Test-Path -LiteralPath $ProtectRefusedFile) -and ([string](Get-Content -LiteralPath $ProtectRefusedFile -TotalCount 1)).Trim() -eq (Get-ProtectSourceHash)) }
+function Set-ProtectRefused {
+    Set-Content -LiteralPath $ProtectRefusedFile -Value (Get-ProtectSourceHash) -Encoding ASCII
+    Remove-Item -LiteralPath $ProtectExe, "$ProtectExe.source" -Force -ErrorAction SilentlyContinue
+}
 
-function Get-ProtectArguments { @($ProtectDir) + @(Get-ProtectRuleFiles) | ForEach-Object { '"{0}"' -f $_ } }
-
-# The native shield for one job; returns what it wrote. $null without it.
-function Invoke-ProtectProgram {
-    param([string]$Arguments)
-    if (-not (Test-Path -LiteralPath $ProtectExe) -and -not (Build-ProtectWatcher)) { return $null }
-    $i = New-Object Diagnostics.ProcessStartInfo $ProtectExe, ((@(Get-ProtectArguments) -join ' ') + ' ' + $Arguments)
-    $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardOutput = $true
-    try { $p = [Diagnostics.Process]::Start($i) } catch { return $null }
-    $text = $p.StandardOutput.ReadToEnd()
-    $p.WaitForExit()
-    return $text
+# the downloaded list counts only with a right signature, so the native shield gets the key as well
+function Get-ProtectArguments {
+    '"{0}"' -f $ProtectDir
+    $key = Get-ProtectKeyFile
+    if ($key) { '-key'; '"{0}"' -f $key; '-signed'; '"{0}"' -f $ProtectRulesFile }
+    foreach ($d in $PackageDir, $AppDir) { '"{0}"' -f (Join-Path $d 'rules\protect-rules.json') }
 }
 
 # janos protect start (the sign-in task): signatures updated, then the native shield started, or the PowerShell one.
@@ -267,12 +408,14 @@ function Start-ProtectShield {
     Write-ProtectLog (Update-ProtectRules)
     if (Build-ProtectWatcher) {
         $argList = @(Get-ProtectArguments) + @('-janos', ('"{0}"' -f (Get-JanOSScript)))
-        try {
-            Start-Process -FilePath $ProtectExe -ArgumentList $argList -WindowStyle Hidden -ErrorAction Stop
-            return 0
-        } catch {
-            # Windows decides (for example a Defender attack surface reduction rule): said openly, and the simple watch runs
-            Write-ProtectLog "Windows did not let the native shield start ($($_.Exception.Message)); the simple PowerShell watch runs instead"
+        $i = New-Object Diagnostics.ProcessStartInfo $ProtectExe, ($argList -join ' ')
+        $i.UseShellExecute = $true; $i.WindowStyle = 'Hidden'
+        try { [Diagnostics.Process]::Start($i).Dispose(); return 0 }
+        catch {
+            $why = $_.Exception.GetBaseException()
+            # access denied, called unwanted, or forbidden by a rule: that is an answer, not an accident
+            if ($why -is [ComponentModel.Win32Exception] -and @(5, 225, 226, 577, 1260, 4551) -contains $why.NativeErrorCode) { Set-ProtectRefused }
+            Write-ProtectLog "Windows did not let the native shield start ($($why.Message)); the same shield runs as a script instead"
         }
     }
     Invoke-ProtectWatch
@@ -297,6 +440,22 @@ function Get-MpCmdRun {
     $p = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
     if (Test-Path -LiteralPath $p) { return $p }
     return $null
+}
+
+# Microsoft Defender's scanner for one file. -> the name of what it found, or $null. It only looks (-DisableRemediation).
+function Invoke-DefenderFileScan {
+    param([string]$Path, [string]$Scanner = (Get-MpCmdRun))
+    if (-not $Scanner -or -not (Test-Path -LiteralPath $Scanner)) { return $null }
+    $i = New-Object Diagnostics.ProcessStartInfo $Scanner, ('-Scan -ScanType 3 -File "{0}" -DisableRemediation' -f $Path)
+    $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardOutput = $true
+    $p = [Diagnostics.Process]::Start($i)
+    try {
+        $text = $p.StandardOutput.ReadToEndAsync()
+        if (-not $p.WaitForExit(120000)) { $p.Kill(); return $null }
+        if ($p.ExitCode -eq 0) { return $null }
+        if ($text.Result -match '(?m)^\s*Threat\s*:\s*(\S.*?)\s*$') { return $Matches[1] }
+        throw "Microsoft Defender's scanner did not answer (code $($p.ExitCode)); another antivirus may be in charge"
+    } finally { $p.Dispose() }
 }
 
 # Microsoft Defender's quick scan. -> @{ Kind; Text }
@@ -340,17 +499,19 @@ function Invoke-ProtectScan {
     foreach ($dir in Get-ProtectFolders) {
         $deep = $dir -ne [Environment]::GetFolderPath('Desktop')
         Get-ChildItem -LiteralPath $dir -File -Recurse:$deep -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            if ((Test-RiskyFile $_.FullName) -or (Get-SuspiciousReason $_.FullName)) { $files.Add($_.FullName) }
+            if ((Test-RiskyFile $_.FullName) -or (Test-PaperFile $_.FullName) -or (Get-SuspiciousReason $_.FullName)) { $files.Add($_.FullName) }
         }
     }
     # a program already in the Startup folder is not news: only the shield warns about new ones there
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $done = 0
     foreach ($f in $files) {
-        switch (Invoke-ProtectFile $f $rules '' @{} $allowed) { 'blocked' { $n.blocked++ } 'found' { $n.blocked++ } 'suspicious' { $n.suspicious++ } 'unsigned' { $n.unsigned++ } }
-        $n.checked++
-        if ($clock.ElapsedMilliseconds -ge 80 -or $n.checked -eq $files.Count) {
+        switch (Invoke-ProtectFile $f $rules @() @{} $allowed) { 'blocked' { $n.blocked++ } 'found' { $n.blocked++ } 'suspicious' { $n.suspicious++ } 'unsigned' { $n.unsigned++ } }
+        $done++
+        if (-not (Test-PaperFile $f)) { $n.checked++ }
+        if ($clock.ElapsedMilliseconds -ge 80 -or $done -eq $files.Count) {
             $clock.Restart()
-            Write-ProtectProgress ([int](100 * $n.checked / $files.Count)) ([IO.Path]::GetFileName($f))
+            Write-ProtectProgress ([int](100 * $done / $files.Count)) ([IO.Path]::GetFileName($f))
             Write-ProtectLine 'n', "$($n.checked)", "$($n.blocked)", "$($n.suspicious)"
         }
     }
@@ -404,6 +565,13 @@ function Stop-ProtectWatch {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
+# After an update the shield that runs is the old one. Its task must have ended before it can start again.
+function Restart-ProtectShield {
+    Stop-ProtectWatch
+    for ($i = 0; $i -lt 25 -and [string](Get-ScheduledTask -TaskName $ProtectTasks.Watch -ErrorAction SilentlyContinue).State -eq 'Running'; $i++) { Start-Sleep -Milliseconds 200 }
+    Start-ScheduledTask -TaskName $ProtectTasks.Watch
+}
+
 function Set-Protect {
     param([bool]$On)
     $state = Read-State $UserStateFile
@@ -414,7 +582,7 @@ function Set-Protect {
             $state['Protect'] = $true
             Save-State $state $UserStateFile
             if (-not $state['ProtectMonthlyOff']) { [void](Set-ProtectMonthly $true) }
-            if (-not (Test-ProtectWatchRunning)) { Start-ScheduledTask -TaskName $ProtectTasks.Watch }
+            Restart-ProtectShield
         }
         if (-not $script:DryRunMode) {
             $def = Get-DefenderStatus
@@ -426,6 +594,7 @@ function Set-Protect {
         Invoke-Change 'turn off JanOS Protect' {
             foreach ($t in $ProtectTasks.Values) { Unregister-JanOSTask $t }
             Stop-ProtectWatch
+            Remove-Item -LiteralPath $ProtectRefusedFile -Force -ErrorAction SilentlyContinue      # turned on again: Windows is asked again
             $state.Remove('Protect') | Out-Null
             Save-State $state $UserStateFile
         }
@@ -474,6 +643,8 @@ function Invoke-ProtectTest {
         $r = $(if (Test-Path -LiteralPath $path) { 'missed' } else { 'blocked' })
     }
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    # the test's own harmless file does not stay in the quarantine
+    foreach ($q in @(Get-ProtectQuarantine | Where-Object { $_.name -eq $ProtectTestName -and $_.sha256 -eq (Get-TextSha256 $ProtectTestText) })) { try { Remove-ProtectQuarantine $q.id } catch { Write-ProtectLog "test: $($_.Exception.Message)" } }
     $ok = $r -eq 'blocked' -and $running
     if (-not $ok) { $bad++ }
     & $say $ok 'Shield' 'It caught the test file by itself' $(if (-not $running) { 'It is not running now; turn JanOS Protect on' } else { 'It did not see the test file. Run: janos doctor' })
@@ -486,7 +657,6 @@ function Invoke-ProtectCheck {
     param([string]$Path)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { Write-Host 'Use: janos protect check "C:\path\to\file"'; return 1 }
     $full = (Get-Item -LiteralPath $Path -Force).FullName
-    # JanOS's own judgement first; then the native shield's, which also asks Defender's scanner (where Windows lets it run)
     $v = Get-ProtectVerdict $full (Get-ProtectRules)
     $t = Get-ProtectTrust $full
     switch ($t.Level) {
@@ -498,9 +668,9 @@ function Invoke-ProtectCheck {
     if ($t.FromInternet) { Write-Host '  It came from the internet.' }
     if ($v.Kind -ne 'clean' -and $v.Kind -ne 'skipped') { $q = @($v.Kind, $v.Why) }
     else {
-        $out = Invoke-ProtectProgram ('-check "{0}"' -f $full)
-        $q = @(([string]$out).Trim() -split "`t")
-        if (-not $q[0] -and $v.Kind -eq 'clean') { $q = @('clean-janos') }
+        $def = Get-DefenderStatus
+        if (-not $def -or -not $def.On) { $q = @('clean-janos') }
+        else { try { $hit = Invoke-DefenderFileScan $full; $q = @('clean'); if ($hit) { $q = @('malware', "$hit, Microsoft Defender") } } catch { $q = @('clean-janos') } }
     }
     switch ($q[0]) {
         'clean' { Write-Host '  Nothing found. JanOS Protect and Microsoft Defender know nothing bad about this file.' -ForegroundColor Green; return 0 }
@@ -560,7 +730,7 @@ function Get-ProtectStatusRows {
     if ($state['Protect']) {
         $running = Test-ProtectWatchRunning
         $native = Get-Process JanOSProtect -ErrorAction SilentlyContinue | Select-Object -First 1
-        $how = 'PowerShell'
+        $how = $(if (Test-ProtectRefused) { 'as a script: Windows does not run the small program on this PC' } else { 'as a script' })
         if ($native) { $how = 'native, {0:0.0} MB of memory' -f ($native.WorkingSet64 / 1MB) }
         & $row 'Shield' $(if ($running) { "on ($how)" } else { 'on, but not running now (starts at sign-in)' }) $running
     } else { & $row 'Shield' 'off (turn on: janos protect on)' $null }

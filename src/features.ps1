@@ -1343,6 +1343,17 @@ function New-JanOSReport {
 }
 
 # ---------------------------------------------------------------- uninstall of the extras
+# What the lock screen knows about you (the PIN's hash, the numbers of your face) and the face files go with JanOS.
+function Remove-LockScreenData {
+    $own = @(Get-ChildItem -Path (Join-Path $UserDir 'lock.dat*') -File -Force -ErrorAction SilentlyContinue)
+    $models = Join-Path $UserDir 'models'
+    if (-not $own.Count -and -not (Test-Path -LiteralPath $models)) { return }
+    Invoke-Change 'remove the PIN and face of the JanOS lock screen' {
+        foreach ($f in $own) { Remove-Item -LiteralPath $f.FullName -Force }
+        if (Test-Path -LiteralPath $models) { Get-ChildItem -LiteralPath $models -Filter '*.onnx*' -File | Remove-Item -Force; if (-not (Get-ChildItem -LiteralPath $models -Force)) { Remove-Item -LiteralPath $models } }
+    }
+}
+
 function Remove-JanOSExtras {
     $state = Read-State $UserStateFile
     foreach ($n in $TaskNames.Values) {
@@ -1361,6 +1372,7 @@ function Remove-JanOSExtras {
             }
         }
     }
+    Remove-LockScreenData
     [void](Set-AppearanceMode 'off')
     if ($state['MacKeys']) {
         [void](Set-MacKeys $false)
@@ -1660,7 +1672,8 @@ function Enable-Optimize {
     $state['OptimizeBefore'] = [pscustomobject]$before
     $state['Optimize'] = $true
     Save-State $state $UserStateFile
-    if ($state['Protect']) { [void](Build-ProtectWatcher) }
+    # the small native shield, when this JanOS has a newer one; building it stops the one that runs
+    if ($state['Protect'] -and (Test-ProtectWatchRunning)) { [void](Build-ProtectWatcher); if (-not (Test-ProtectWatchRunning)) { Restart-ProtectShield } }
 }
 
 function Get-ProcessMemoryMB {

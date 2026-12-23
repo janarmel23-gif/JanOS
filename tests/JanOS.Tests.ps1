@@ -502,7 +502,7 @@ Describe 'native shield' {
         Set-Content $hosts '127.0.0.1 localhost'
         New-Item "HKCU:\$key" -Force | Out-Null
         Set-ItemProperty "HKCU:\$key" 'Known' '"C:\Apps\Known 1.2\known.exe" /quiet'
-        & (Get-CSharpCompiler) /nologo /target:winexe "/out:$exe" /reference:Microsoft.VisualBasic.dll /reference:System.IO.Compression.dll (Join-Path $Root 'src\JanOSProtect.cs') | Out-Null
+        & (Get-CSharpCompiler) /nologo /target:winexe /optimize+ "/out:$exe" /reference:Microsoft.VisualBasic.dll /reference:System.IO.Compression.dll (Join-Path $Root 'src\JanOSProtect.cs') | Out-Null
         $logFile = Join-Path $pd 'protect.log'
         $p = Start-Process $exe -ArgumentList ('"{0}"' -f $pd), ('"{0}"' -f (Join-Path $Root 'rules\protect-rules.json')), '-watch', ('"{0}"' -f $w), '-signin', $key, '-hosts', ('"{0}"' -f $hosts) -PassThru
         try {
@@ -519,6 +519,10 @@ Describe 'native shield' {
                 if ($log -match 'Stranger' -and $log -match 'hosts file changed') { break }
                 Start-Sleep -Milliseconds 200
             }
+            # its name is still taken after it gave memory back: no second shield, and JanOS Settings sees it
+            $m = $null
+            [Threading.Mutex]::TryOpenExisting('Local\JanOSProtectTest', [ref]$m) | Should -BeTrue
+            $m.Dispose()
             $log | Should -Match "new sign-in program 'Stranger'"
             $log | Should -Not -Match "new sign-in program 'Known'"
             $log | Should -Match 'hosts file changed : www.example.com > 10.0.0.9'
@@ -531,6 +535,144 @@ Describe 'native shield' {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             Remove-Item "HKCU:\$key" -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+Describe 'script shield' {
+    It 'does what the native one does: files, Defender, sign-in programs, the hosts file, and sleeps in between' {
+        $w = Join-Path $Temp 'watched4'
+        $hosts = Join-Path $Temp 'hosts-test4'
+        $key = 'Software\JanOSProtectScript' + $PID
+        $name = 'JanOSProtectScript' + $PID
+        New-Item -ItemType Directory -Force $w, (Join-Path $Temp 'local4'), (Join-Path $Temp 'roaming4') | Out-Null
+        Set-Content $hosts '127.0.0.1 localhost'
+        New-Item "HKCU:\$key" -Force | Out-Null
+        Set-ItemProperty "HKCU:\$key" 'Known' '"C:\Apps\Known 1.2\known.exe" /quiet'
+        # stands in for Microsoft Defender's scanner: it dislikes files with "bad" in their name
+        $def = Join-Path $Temp 'defender4.cmd'
+        Set-Content $def "@echo off`r`necho %* | %SystemRoot%\System32\find.exe `"bad`" >nul`r`nif errorlevel 1 exit /b 0`r`necho Threat                  : Test:Win32/Pretend`r`nexit /b 2" -Encoding ASCII
+        $run = Join-Path $Temp 'script-shield.ps1'
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        Set-Content $run -Encoding UTF8 -Value @"
+`$env:LOCALAPPDATA = '$(Join-Path $Temp 'local4')'; `$env:APPDATA = '$(Join-Path $Temp 'roaming4')'
+. '$Root\src\common.ps1'; . '$Root\src\features.ps1'; . '$Root\src\protect.ps1'
+function Show-JanOSToast { return `$true }
+Invoke-ProtectWatch -Folders '$w' -Places @(@{ Who = 'test'; Hive = 'HKEY_USERS'; Key = '$sid\$key' }) -HostsFile '$hosts' -Scanner '$def' -Name '$name' -Longest 4
+"@
+        $logFile = Join-Path $Temp 'local4\JanOS\protect\protect.log'
+        $read = { [string](Get-Content $logFile -Raw -ErrorAction SilentlyContinue) }
+        $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $run) -WindowStyle Hidden -PassThru
+        try {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path (Join-Path $Temp 'local4\JanOS\protect\signin.txt')) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 200 }
+            & $read | Should -Match 'watch started \(script\)'
+            $m = $null
+            [Threading.Mutex]::TryOpenExisting("Local\$name", [ref]$m) | Should -BeTrue       # how JanOS Settings sees it
+            $m.Dispose()
+            Start-Sleep 1
+            [IO.File]::WriteAllText((Join-Path $w $ProtectTestName), $ProtectTestText)
+            Set-Content (Join-Path $w 'invoice.pdf.exe') 'x'
+            Set-Content (Join-Path $w 'setup.exe') 'y'
+            Copy-Item (Join-Path $env:SystemRoot 'System32\find.exe') (Join-Path $w 'letter.pdf')
+            Set-Content (Join-Path $w 'bad.zip') 'z'
+            Set-Content (Join-Path $w 'bad.zip') "[ZoneTransfer]`r`nZoneId=3" -Stream Zone.Identifier
+            Set-ItemProperty "HKCU:\$key" 'Known' '"C:\Apps\Known 1.3\known.exe" /quiet'
+            Set-ItemProperty "HKCU:\$key" 'Stranger' 'C:\Apps\stranger.exe'
+            Set-Content $hosts "127.0.0.1 localhost`r`n10.0.0.9 www.example.com`r`n127.0.0.1 my.test"
+            $all = 'BLOCKED JanOS.Protect.TestFile', 'BLOCKED Test:Win32/Pretend, Microsoft Defender', 'SUSPICIOUS .*invoice.pdf.exe', 'SUSPICIOUS it is a program.*letter.pdf', "new sign-in program 'Stranger'", 'hosts file changed : www.example.com > 10.0.0.9'
+            $sw.Restart()
+            while ($sw.Elapsed.TotalSeconds -lt 60) { $log = & $read; if (-not @($all | Where-Object { $log -notmatch $_ }).Count) { break }; Start-Sleep -Milliseconds 300 }
+            foreach ($a in $all) { $log | Should -Match $a }
+            $log | Should -Not -Match "program 'Known'|my.test|setup.exe|error on"
+            Test-Path (Join-Path $w $ProtectTestName) | Should -BeFalse
+            Test-Path (Join-Path $w 'bad.zip') | Should -BeFalse
+            Test-Path (Join-Path $w 'setup.exe') | Should -BeTrue
+            # asleep between events
+            Start-Sleep 3
+            $p.Refresh(); $cpu = $p.TotalProcessorTime.TotalMilliseconds
+            Start-Sleep 3
+            $p.Refresh(); $p.TotalProcessorTime.TotalMilliseconds - $cpu | Should -BeLessThan 200
+        } finally {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Remove-Item "HKCU:\$key" -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'sees what a file really is, and tells a script from the internet from your own' {
+        $d = Join-Path $Temp 'look4'
+        New-Item -ItemType Directory -Force $d | Out-Null
+        $rules = Get-ProtectRules
+        $look = { param($Name) Get-ProtectVerdict (Join-Path $d $Name) $rules @() @() }
+        Copy-Item (Join-Path $env:SystemRoot 'System32\find.exe') (Join-Path $d 'letter.pdf')
+        Set-Content (Join-Path $d 'plain.pdf') 'MZ is not enough to be a program'
+        (& $look 'letter.pdf').Kind | Should -Be 'suspicious'
+        (& $look 'plain.pdf').Kind | Should -Be 'skipped'
+        $line = 'ie' + 'x (ir' + 'm https://example.invalid/a)'
+        foreach ($n in 'mine.ps1', 'got.ps1', 'got.txt.reg') { Set-Content (Join-Path $d $n) $line }
+        Set-Content (Join-Path $d 'wide.ps1') $line -Encoding Unicode
+        foreach ($n in 'got.ps1', 'got.txt.reg', 'wide.ps1') { Set-Content (Join-Path $d $n) "[ZoneTransfer]`r`nZoneId=3" -Stream Zone.Identifier }
+        (& $look 'mine.ps1').Kind | Should -Be 'clean'
+        (& $look 'got.txt.reg').Kind | Should -Be 'clean'
+        (& $look 'got.ps1').Why | Should -Match 'straight from the internet'
+        (& $look 'wide.ps1').Why | Should -Match 'straight from the internet'
+        # the same file, allowed by you
+        (Get-ProtectVerdict (Join-Path $d 'letter.pdf') $rules @() @((Get-FileHash (Join-Path $d 'letter.pdf')).Hash)).Kind | Should -Be 'allowed'
+    }
+
+    It 'checks one file, and says so when nothing is wrong' {
+        $f = Join-Path $Temp 'notes to check.txt'
+        Set-Content $f 'hello'
+        function Get-DefenderStatus { return [pscustomobject]@{ On = $true } }
+        function Invoke-DefenderFileScan { return $null }
+        Invoke-ProtectCheck $f | Should -Be 0
+        function Invoke-DefenderFileScan { return 'Test:Win32/Pretend' }
+        Invoke-ProtectCheck $f | Should -Be 3
+        function Invoke-DefenderFileScan { throw 'no answer' }
+        Invoke-ProtectCheck $f | Should -Be 0
+        Invoke-ProtectCheck (Join-Path $Temp 'not there.txt') | Should -Be 1
+    }
+
+    It 'takes no for an answer when Windows refuses the native shield, until JanOS has a new one' {
+        New-Item -ItemType Directory -Force (Split-Path $ProtectExe) | Out-Null
+        try {
+            Test-ProtectRefused | Should -BeFalse
+            Set-Content $ProtectExe 'x'
+            Set-ProtectRefused
+            Test-ProtectRefused | Should -BeTrue
+            Test-Path $ProtectExe | Should -BeFalse
+            Build-ProtectWatcher | Should -BeFalse
+            Test-Path $ProtectExe | Should -BeFalse
+            Set-Content $ProtectRefusedFile 'the hash of another version'
+            Test-ProtectRefused | Should -BeFalse
+        } finally { Remove-Item $ProtectRefusedFile, $ProtectExe -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'the native shield uses a downloaded list only with a right signature' {
+        if (-not (Get-CSharpCompiler)) { Set-ItResult -Skipped -Because 'no C# compiler of .NET Framework 4'; return }
+        $exe = Join-Path $Temp 'JanOSProtect5.exe'
+        $pd = Join-Path $Temp 'protect5'
+        New-Item -ItemType Directory -Force $pd | Out-Null
+        & (Get-CSharpCompiler) /nologo /target:winexe "/out:$exe" /reference:Microsoft.VisualBasic.dll /reference:System.IO.Compression.dll (Join-Path $Root 'src\JanOSProtect.cs') | Out-Null
+        $file = Join-Path $pd 'hello.txt'
+        Set-Content $file 'hello'
+        $json = '{"version":"2099.1","signatures":[{"name":"Test.Signed","sha256":"' + (Get-FileHash $file).Hash + '"}]}'
+        $list = Join-Path $pd 'rules.json'
+        [IO.File]::WriteAllText($list, $json)
+        $signer = New-Object Security.Cryptography.ECDsaCng 256
+        $signer.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+        $keyFile = Join-Path $pd 'key.txt'
+        Set-Content $keyFile "# a key for this test`r`n$([Convert]::ToBase64String($signer.Key.Export([Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)))" -Encoding ASCII
+        $look = {
+            $i = New-Object Diagnostics.ProcessStartInfo $exe, ('"{0}" -key "{1}" -signed "{2}" "{3}" -defender none -check "{4}"' -f $pd, $keyFile, $list, (Join-Path $Root 'rules\protect-rules.json'), $file)
+            $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardOutput = $true
+            $p = [Diagnostics.Process]::Start($i); $o = $p.StandardOutput.ReadToEnd(); $p.WaitForExit(); $o.Trim()
+        }
+        & $look | Should -Match '^clean'                      # no signature at all
+        $sig = [Convert]::ToBase64String($signer.SignData((Get-ProtectSignedBytes $json)))
+        [IO.File]::WriteAllText("$list.sig", "janos-protect-signature-v1`n$sig`n")
+        & $look | Should -Match '^malware\tTest.Signed'
+        [IO.File]::WriteAllText($list, $json.Replace('Test.Signed', 'Test.Changed'))
+        & $look | Should -Match '^clean'
     }
 }
 
@@ -564,6 +706,23 @@ Describe 'speed settings' {
             $t.Path | Should -Match '^HKCU:\\'
             "$($t.Path)$($t.Name)" | Should -Not -Match 'Defender|WindowsUpdate|Services|Policies'
         }
+    }
+}
+
+Describe 'uninstall' {
+    It 'takes the PIN and the face of the lock screen with it, and nothing else' {
+        $m = Join-Path $UserDir 'models'
+        New-Item -ItemType Directory -Force $m | Out-Null
+        Set-Content (Join-Path $UserDir 'lock.dat') 'x'
+        Set-Content (Join-Path $m 'face.onnx') 'x'
+        Set-Content (Join-Path $UserDir 'desktop-mine.txt') 'x'
+        $script:DryRunMode = $true
+        try { Remove-LockScreenData } finally { $script:DryRunMode = $false }
+        Test-Path (Join-Path $UserDir 'lock.dat') | Should -BeTrue
+        Remove-LockScreenData
+        Test-Path (Join-Path $UserDir 'lock.dat') | Should -BeFalse
+        Test-Path $m | Should -BeFalse
+        Test-Path (Join-Path $UserDir 'desktop-mine.txt') | Should -BeTrue
     }
 }
 

@@ -1,5 +1,5 @@
 {
-    "version": "2026.12.2",
+    "version": "2026.12.3",
     "published": "2026-12-23",
     "about": "JanOS Protect's list: SHA-256 of known bad files, and YARA rules (severity malware: the file goes to the quarantine; anything else: a warning). Add entries with a source you trust (for example MalwareBazaar), raise version, sign it with tools/protect-sign.ps1, push both files to main: every PC with JanOS Protect picks it up within a day.",
     "signatures": [
@@ -38,6 +38,19 @@
         "  strings:",
         "    $a = /vssadmin(\\.exe)?\\s+delete\\s+shadows/ nocase",
         "    $b = /wmic\\s+shadowcopy\\s+delete/ nocase",
+        "  condition:",
+        "    filesize < 1MB and uint16(0) != 0x5A4D and any of them",
+        "}",
+        "rule Script_Runs_From_Internet {",
+        "  meta:",
+        "    description = \"it runs something straight from the internet\"",
+        "    severity = \"warning\"",
+        "    only = \"outside\"",
+        "  strings:",
+        "    $a = /\\b(iex|invoke-expression)\\b[^\\r\\n]{0,160}(downloadstring|invoke-webrequest|invoke-restmethod|\\birm\\b|\\biwr\\b)/ nocase",
+        "    $b = /(downloadstring|invoke-webrequest|invoke-restmethod|\\birm\\b|\\biwr\\b)[^\\r\\n]{0,200}\\|\\s*(iex|invoke-expression)\\b/ nocase",
+        "    $c = /mshta(\\.exe)?[\\s\\x22\\x27]+https?:/ nocase",
+        "    $d = /powershell[^\\r\\n]{0,200}\\s[-\\/]e(nc|ncodedcommand)?\\s+[a-z0-9+\\/=]{80,}/ nocase",
         "  condition:",
         "    filesize < 1MB and uint16(0) != 0x5A4D and any of them",
         "}"

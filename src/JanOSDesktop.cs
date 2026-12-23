@@ -3240,7 +3240,6 @@ static class WinSettings
                     t.Tick += (s, e) => { t.Stop(); t.Dispose(); if (Native.GetForegroundWindow() == h) { Front(h, ui, scale, again + 1); } };
                     t.Start();
                 }
-                else if (again == 30) { Log.Write("an app frame came to the front that is not Windows Settings"); }
                 return;
             }
             if (DateTime.Now < AllowUntil && h != held) { allowed.Add(h); return; }
@@ -3670,7 +3669,7 @@ class NotificationCenter : Form
                     object rt;
                     defender = df != null && df.TryGetValue("RealTimeProtectionEnabled", out rt) && rt is bool ? (bool?)(bool)rt : null;
                     firewall = Privacy.FirewallOn();
-                    protect = Process.GetProcessesByName("JanOSProtect").Length > 0;
+                    protect = Shield.On();
                     securityAt = DateTime.Now;
                 }
             }
@@ -8808,6 +8807,15 @@ static class Shield
     static DateTime read, seen;
 
     public static void Forget() { seen = DateTime.MinValue; }
+    // the shield runs as a small program or, where Windows does not let that run, as a script; both hold this name
+    public static bool On()
+    {
+        try { Mutex m; if (Mutex.TryOpenExisting("Local\\JanOSProtect", out m)) { m.Dispose(); return true; } }
+        catch (UnauthorizedAccessException) { return true; }
+        var p = Process.GetProcessesByName("JanOSProtect");
+        foreach (var x in p) { x.Dispose(); }
+        return p.Length > 0;
+    }
     // an older JanOS Protect beside this desktop has no "protect check"
     static bool? can;
     public static bool CanCheck
@@ -8825,9 +8833,7 @@ static class Shield
     {
         if ((DateTime.UtcNow - seen).TotalSeconds < 3) { return; }
         seen = DateTime.UtcNow;
-        var p = Process.GetProcessesByName("JanOSProtect");
-        Running = p.Length > 0;
-        foreach (var x in p) { x.Dispose(); }
+        Running = On();
         try
         {
             var t = File.GetLastWriteTimeUtc(LogFile);
@@ -17242,7 +17248,7 @@ static class Program
 
     // a janos command with no window; done gets its exit code and what it wrote (on a pool thread). It is stopped after
     // two minutes, unless wait is -1 (no limit, for a command that waits for Windows, like windows-update).
-    public static void RunHidden(string args, Action<int, string> done, int wait = 120000)
+    public static void RunHidden(string args, Action<int, string> done, int wait = 600000)
     {
         ThreadPool.QueueUserWorkItem(_ =>
         {
@@ -17252,11 +17258,14 @@ static class Program
             {
                 using (var pr = Process.Start(JanOSCommand(args)))
                 {
+                    var said = pr.StandardOutput.ReadToEndAsync();
                     var err = pr.StandardError.ReadToEndAsync();
-                    output = pr.StandardOutput.ReadToEnd();
-                    if (!pr.WaitForExit(wait)) { try { pr.Kill(); } catch (Exception) { } }
-                    output += err.Result;
-                    code = pr.HasExited ? pr.ExitCode : -1;
+                    bool ended = pr.WaitForExit(wait);
+                    if (!ended) { try { pr.Kill(); } catch (Exception) { } Log.Write("janos " + args + ": stopped, it took too long"); }
+                    // a program it started can hold the two texts open: they are not waited for longer than a moment
+                    System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { said, err }, 3000);
+                    output = (said.IsCompleted ? said.Result : "") + (err.IsCompleted ? err.Result : "");
+                    code = ended ? pr.ExitCode : -1;
                 }
             }
             catch (Exception ex) { output = ex.Message; }

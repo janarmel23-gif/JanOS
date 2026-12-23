@@ -13,6 +13,7 @@ $ProtectAudit = Join-Path $ProtectDir 'audit.log'
 $ProtectRuleBytes = 16MB          # how much of a file the rules look at
 $ProtectArchiveLimits = @{ Entries = 5000; EntryBytes = 32MB; TotalBytes = 256MB; Ratio = 200; Depth = 2 }
 $ProtectZipTypes = @('.zip', '.jar', '.docm', '.xlsm', '.pptm', '.appx', '.msix')
+$ProtectScriptTypes = @('.bat', '.cmd', '.ps1', '.vbs', '.js', '.wsf', '.hta', '.lnk')
 $ProtectSignedTypes = @('.exe', '.msi', '.msix', '.appx', '.dll', '.scr', '.com')
 $ProtectLatin = [Text.Encoding]::GetEncoding(28591)     # one character per byte, so a regex can look at bytes
 
@@ -239,9 +240,11 @@ function Test-YaraTree {
 
 # The first rule that matches; rules that mean malware come before those that only warn.
 function Find-YaraMatch {
-    param([string]$Data, [long]$Size, $Yara)
+    param([string]$Data, [long]$Size, $Yara, [bool]$Outside = $false)
     $warn = $null
     foreach ($r in $Yara) {
+        # meta only = "outside": a rule for what came from the internet or a plugged-in drive, not for your own scripts
+        if ($r.Meta['only'] -eq 'outside' -and -not $Outside) { continue }
         if ($warn -and $r.Meta['severity'] -ne 'malware') { continue }
         try { $hit = Test-YaraTree $r.Condition $r.Strings $Data $Size } catch [Text.RegularExpressions.RegexMatchTimeoutException] { continue }
         if (-not $hit) { continue }
@@ -262,12 +265,17 @@ function Get-BytesSha256 {
 
 # What the lists and rules say about some bytes. Kind: malware, suspicious or clean.
 function Get-BytesVerdict {
-    param([byte[]]$Bytes, [string]$Name, $Rules, [string]$Hash = '', [long]$Size = -1)
+    param([byte[]]$Bytes, [string]$Name, $Rules, [string]$Hash = '', [long]$Size = -1, [bool]$Outside = $false)
     if (-not $Hash) { $Hash = Get-BytesSha256 $Bytes }
     if ($Size -lt 0) { $Size = $Bytes.Length }
     if ($Rules.Signatures[$Hash]) { return New-ProtectVerdict 'malware' $Rules.Signatures[$Hash] $Hash }
     if ($Rules.Yara -and $Rules.Yara.Count) {
-        $r = Find-YaraMatch $ProtectLatin.GetString($Bytes) $Size $Rules.Yara
+        $data = $ProtectLatin.GetString($Bytes)
+        # a script can be saved with 8 or 16 bits for a letter; a shortcut tells what it runs, wherever it came from
+        $ext = [IO.Path]::GetExtension($Name).ToLower()
+        $script = $ProtectScriptTypes -contains $ext
+        if ($script) { $data = $data.Replace("`0", ''); if ($data.StartsWith("$([char]255)$([char]254)", [StringComparison]::Ordinal)) { $data = $data.Substring(2) } }
+        $r = Find-YaraMatch $data $Size $Rules.Yara ($script -and ($Outside -or $ext -eq '.lnk'))
         if ($r) {
             if ($r.Meta['severity'] -eq 'malware') { return New-ProtectVerdict 'malware' $r.Name $Hash }
             return New-ProtectVerdict 'suspicious' $(if ($r.Meta['description']) { $r.Meta['description'] } else { "it matches the rule $($r.Name)" }) $Hash
@@ -306,7 +314,7 @@ function Get-ArchiveVerdict {
                     }
                 } finally { $in.Dispose() }
                 if (-not $mem.Length) { continue }
-                $v = Get-BytesVerdict $mem.ToArray() $e.Name $Rules
+                $v = Get-BytesVerdict $mem.ToArray() $e.Name $Rules -Outside ([bool]$Used.Outside)
                 if ($v.Kind -eq 'malware') { return $v }
                 if ($v.Kind -eq 'suspicious' -and $worst.Kind -eq 'clean') { $worst = $v }
                 if ($Depth -lt $lim.Depth -and $ProtectZipTypes -contains [IO.Path]::GetExtension($e.Name).ToLower()) {
@@ -323,11 +331,34 @@ function Get-ArchiveVerdict {
     return $worst
 }
 
+# Is this really a program, whatever its name says?
+function Test-ProgramFile {
+    param([string]$Path)
+    $s = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $b = New-Object byte[] 64
+        if ($s.Read($b, 0, 64) -lt 64 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return $false }
+        $at = [BitConverter]::ToInt32($b, 0x3C)
+        if ($at -lt 0 -or $at -gt $s.Length - 4) { return $false }
+        $s.Position = $at
+        return ($s.Read($b, 0, 4) -eq 4 -and $b[0] -eq 0x50 -and $b[1] -eq 0x45 -and $b[2] -eq 0 -and $b[3] -eq 0)
+    } finally { $s.Dispose() }
+}
+
 # The whole judgement of a file on the disk. Kind: malware, suspicious, clean, allowed, skipped.
+# -Outside: it is on a drive that was plugged in. -Scanner: Microsoft Defender's, asked about files from outside.
 function Get-ProtectVerdict {
-    param([string]$Path, $Rules, [string]$StartupDir = '', [string[]]$Allowed = $null)
+    param([string]$Path, $Rules, [string[]]$StartupDir = @(), [string[]]$Allowed = $null, [switch]$Outside, [string]$Scanner = '')
     $nameWhy = Get-SuspiciousReason $Path $StartupDir
-    if (-not (Test-RiskyFile $Path)) { if ($nameWhy) { return New-ProtectVerdict 'suspicious' $nameWhy }; return New-ProtectVerdict 'skipped' }
+    if (-not (Test-RiskyFile $Path)) {
+        if (-not $nameWhy -and (Test-PaperFile $Path)) { try { if (Test-ProgramFile $Path) { $nameWhy = 'it is a program, not the document or picture its name says' } } catch { return New-ProtectVerdict 'skipped' } }
+        if (-not $nameWhy) { return New-ProtectVerdict 'skipped' }
+        try { $hash = Get-FileSha256 $Path } catch { $hash = '' }
+        if ($null -eq $Allowed) { $Allowed = Get-ProtectAllowed }
+        if ($hash -and $Allowed -contains $hash) { return New-ProtectVerdict 'allowed' '' $hash }
+        if ($hash -and $Rules.Signatures[$hash]) { return New-ProtectVerdict 'malware' $Rules.Signatures[$hash] $hash }
+        return New-ProtectVerdict 'suspicious' $nameWhy $hash
+    }
     $f = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if (-not $f -or $f.PSIsContainer -or $f.Length -gt $ProtectMaxBytes) { return New-ProtectVerdict 'skipped' }
     if ($null -eq $Allowed) { $Allowed = Get-ProtectAllowed }
@@ -341,12 +372,19 @@ function Get-ProtectVerdict {
         }
     } catch { return New-ProtectVerdict 'skipped' }         # still being written, or locked
     if ($Allowed -contains $hash) { return New-ProtectVerdict 'allowed' '' $hash }
-    $v = Get-BytesVerdict $bytes $f.Name $Rules $hash $f.Length
+    $internet = Test-FromInternet $f.FullName
+    $away = $Outside -or $internet
+    $v = Get-BytesVerdict $bytes $f.Name $Rules $hash $f.Length $away
     if ($v.Kind -eq 'malware') { return $v }
+    if ($Scanner -and $away) {
+        # Defender's real-time protection sees every file already; the ones from outside are shown to its full scanner
+        try { $hit = Invoke-DefenderFileScan $f.FullName $Scanner } catch { $hit = $null; Write-ProtectLog $_.Exception.Message }
+        if ($hit) { return New-ProtectVerdict 'malware' "$hit, Microsoft Defender" $hash }
+    }
     if ($ProtectZipTypes -contains $f.Extension.ToLower()) {
         try {
             $s = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite, Delete')
-            try { $z = Get-ArchiveVerdict $s $Rules } finally { $s.Dispose() }
+            try { $z = Get-ArchiveVerdict $s $Rules 1 @{ Total = [long]0; Outside = $away } } finally { $s.Dispose() }
             if ($z.Kind -eq 'malware') { return New-ProtectVerdict 'malware' $z.Why $hash }
             if ($z.Kind -eq 'suspicious' -and $v.Kind -eq 'clean') { $v = New-ProtectVerdict 'suspicious' $z.Why $hash }
         } catch { Write-Verbose "not looked into: $Path" }
@@ -354,7 +392,7 @@ function Get-ProtectVerdict {
     if ($v.Kind -eq 'suspicious') { return $v }
     if ($nameWhy) { return New-ProtectVerdict 'suspicious' $nameWhy $hash }
     # who signed it: only asked for programs from the internet (Windows' SmartScreen asks again when one is opened)
-    if ($ProtectSignedTypes -contains $f.Extension.ToLower() -and (Test-FromInternet $f.FullName)) {
+    if ($ProtectSignedTypes -contains $f.Extension.ToLower() -and $internet) {
         $t = Get-ProtectTrust $f.FullName
         if ($t.Level -eq 'broken') { return New-ProtectVerdict 'suspicious' 'it was changed after its maker signed it' $hash $t.Level }
         return New-ProtectVerdict 'clean' '' $hash $t.Level

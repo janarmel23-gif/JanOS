@@ -388,9 +388,11 @@ running and a notice says how it ended; Stop ends it.
 **Light on the PC.** The shield is a small native program, `JanOSProtect.exe`, that JanOS builds on your PC from
 [`src/JanOSProtect.cs`](src/JanOSProtect.cs) with the C# compiler that comes with Windows (nothing prebuilt is
 downloaded). It sleeps until Windows says that something changed: about 4 MB of memory and no CPU while nothing happens, against about 80 MB for a PowerShell
-window. If the compiler is missing, or Windows does not let the program start, JanOS uses the simpler PowerShell version instead.
-Microsoft Defender's rule *Use advanced protection against ransomware*, where it is turned on, can block the native
-shield (it is built on your PC and unsigned); `protect.log` says so.
+window. If the compiler is missing, or Windows does not let the program start, the same shield runs as an open script
+instead, with the same protection; it also sleeps between events, but takes about 150 MB of memory. Microsoft Defender's rule *Use advanced protection against
+ransomware*, where it is turned on, can refuse the native shield, because it is new and nobody signed it. JanOS leaves
+that rule alone: it notes the answer in `protect.log`, does not try the same version again (so Defender does not keep
+showing notices), and uses the script. Turning JanOS Protect off and on asks Windows once more.
 
 **Private folders.** `janos protect folders on` turns on Defender's Controlled folder access: apps you have not allowed
 cannot change Documents, Pictures, Videos, Music, Desktop and Favorites, which also keeps ransomware and AI agents out

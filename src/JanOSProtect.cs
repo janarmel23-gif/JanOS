@@ -12,6 +12,7 @@
 // It waits for Windows to say that something changed (files, registry, drives); it never asks over and over.
 // Notices are shown by "janos protect notify", so this program has no user interface of its own.
 // Usage: JanOSProtect.exe <protect folder> <rules file> [<rules file> ...] -janos <path to janos.ps1>
+//   -key <file> -signed <rules file>   a downloaded list, used only while its .sig is right for the key
 //   -check <file>      looks at one file and writes what it found; nothing is moved
 //   -scan [-dry]       looks once at all programs in the watched folders, writes the numbers; -dry moves and notes nothing
 //   -watch <folder>, -signin <key under HKCU>, -hosts <file>, -defender <program>   replace the usual ones, for the tests
@@ -41,10 +42,12 @@ static class JanOSProtect
     static readonly Regex Backups = new Regex(@"vssadmin(\.exe)?\s+delete\s+shadows|wmic\s+shadowcopy\s+delete|bcdedit[^\r\n]{0,80}recoveryenabled\s+no", RegexOptions.IgnoreCase);
     static readonly Regex Fetches = new Regex(@"\b(iex|invoke-expression)\b[^\r\n]{0,160}(downloadstring|invoke-webrequest|invoke-restmethod|\birm\b|\biwr\b)|(downloadstring|invoke-webrequest|invoke-restmethod|\birm\b|\biwr\b)[^\r\n]{0,200}\|\s*(iex|invoke-expression)\b|mshta(\.exe)?[\s""']+https?:|powershell[^\r\n]{0,200}\s[-/]e(nc|ncodedcommand)?\s+[a-z0-9+/=]{80,}", RegexOptions.IgnoreCase);
 
+    static string keyFile, signedFile;          // the downloaded list counts only with a right signature
     static string dir, log, suspectLog, janos, startup, allStartup, allowFile, signinFile, defender, hosts, testKey;
     static bool dry, testing, rulesDirty, hostsDirty, defenderSilent;
     static HashSet<string> allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase), hostLines;
     static readonly HashSet<string> drives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);     // plugged in while this runs
+    static Mutex single;                        // kept here: a local one is cleaned up while the program runs, and a second shield could start
     static readonly AutoResetEvent wake = new AutoResetEvent(false);
     static string[] ruleFiles;
     static Dictionary<string, string> sigs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -72,6 +75,8 @@ static class JanOSProtect
             else if (args[i] == "-signin" && more) { testKey = args[++i]; }
             else if (args[i] == "-hosts" && more) { hosts = args[++i]; }
             else if (args[i] == "-defender" && more) { defender = args[++i]; }
+            else if (args[i] == "-key" && more) { keyFile = args[++i]; }
+            else if (args[i] == "-signed" && more) { signedFile = args[++i]; rules.Add(signedFile); }
             else if (args[i] == "-scan") { scan = true; }
             else if (args[i] == "-dry") { dry = true; }
             else if (dir == null) { dir = args[i]; }
@@ -107,7 +112,7 @@ static class JanOSProtect
         if (scan) { return Scan(folders, desktop); }
 
         bool created;
-        var single = new Mutex(true, testing ? "Local\\JanOSProtectTest" : "Local\\JanOSProtect", out created);
+        single = new Mutex(true, testing ? "Local\\JanOSProtectTest" : "Local\\JanOSProtect", out created);
         if (!created) { return 0; }   // already running for this user
         var watchers = new List<FileSystemWatcher>();
         foreach (var f in folders)
@@ -406,6 +411,24 @@ static class JanOSProtect
         catch { return null; }   // still being written, or locked
     }
 
+    // like Test-ProtectSignature in protect-update.ps1: ECDSA P-256 with SHA-256; anything unexpected means no
+    static bool Signed(string json, string sigFile)
+    {
+        try
+        {
+            var key = new StringBuilder();
+            foreach (var l in File.ReadAllLines(keyFile)) { if (!l.TrimStart().StartsWith("#")) { key.Append(l.Trim()); } }
+            var sig = File.ReadAllText(sigFile).Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            if (key.Length == 0 || sig.Length != 2 || sig[0] != "janos-protect-signature-v1") { return false; }
+            using (var k = CngKey.Import(Convert.FromBase64String(key.ToString()), CngKeyBlobFormat.EccPublicBlob))
+            {
+                if (k.Algorithm != CngAlgorithm.ECDsaP256) { return false; }
+                using (var e = new ECDsaCng(k)) { e.HashAlgorithm = CngAlgorithm.Sha256; return e.VerifyData(Encoding.UTF8.GetBytes("janos-protect-rules-v1\n" + json.Replace("\r\n", "\n")), Convert.FromBase64String(sig[1])); }
+            }
+        }
+        catch { return false; }
+    }
+
     // The newest valid list wins, like Get-ProtectRules. Only well-formed entries are read.
     static void LoadRules()
     {
@@ -418,6 +441,7 @@ static class JanOSProtect
             {
                 if (!File.Exists(f)) { continue; }
                 string json = File.ReadAllText(f);
+                if (f == signedFile && !Signed(json, f + ".sig")) { continue; }
                 var vm = Regex.Match(json, "\"version\"\\s*:\\s*\"([0-9.]+)\"");
                 Version v;
                 if (!vm.Success || !Version.TryParse(vm.Groups[1].Value, out v) || v <= bestVersion) { continue; }
