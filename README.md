@@ -29,6 +29,7 @@ installing, from the official releases, and checks each download's SHA-256 befor
 | Watch a web page and get a notice when it changes or shows a text (like Safari's *Notify Me*) | yes | yes |
 | Speed settings, on by default: snappier menus and sign-in, less running in the background, undone with one command (`janos optimize off`) | yes | yes |
 | **App Nap**: apps you minimized use less processor and memory until you open them again | with JanOS Desktop | with JanOS Desktop |
+| **Low Power Mode**, on by itself on battery: looks the same, less runs in the background ([below](#faster-and-lighter)) | with JanOS Desktop | with JanOS Desktop |
 | Light and dark mode by time of day, like the macOS *Auto* appearance | yes | yes |
 | Mac keyboard shortcuts: Alt+C, Alt+V, Alt+Q... (with PowerToys) | yes | yes |
 | Your own startup sound | yes | yes |
@@ -188,6 +189,7 @@ folder (status, doctor, uninstall). `janos help` lists them all.
 | `janos privacy` | Which apps used the camera, microphone, location or screen capture, and when (in use now is shown in yellow) |
 | `janos watch add <url> ["text"]` | A notice when the page changes, or when the text shows up or goes away (checked at sign-in, 9:00 and 18:00); `janos watch list`, `janos watch remove <n>` |
 | `janos optimize on` / `off` / `status` | Sign-in apps start without Windows' 10-second wait, menus open faster, no transparency (the Mac desktop's glass follows it) or window animations, Game Bar recording, Windows tips and web results in search stop running in the background. The installer turns it on by itself on a low-end PC (4 cores or fewer, or under 8 GB). `off` puts back each old value. `status` shows the memory JanOS and the Mac desktop use |
+| `janos battery never` / `always` / `battery` / `adapter` / `low` | When JanOS Desktop's Low Power Mode is on: `battery` (the default) only on battery, `adapter` only on the power adapter, `low` at 20% battery or less |
 | `janos desktop janos` / `janos desktop mac` | Which desktop runs: **JanOS Desktop**, JanOS's own menu bar and Dock ([below](#janos-desktop)), or the Mac desktop. The other one stays installed, so switching back is one command. `janos desktop` alone shows which one runs |
 | `janos restart` | Close the desktop (JanOS Desktop or the Mac desktop) and open it again as your account: a stuck menu, a slow desktop. Also in the Start menu as **Restart JanOS** |
 | `janos screenshot windows` / `mac` | `windows`: screenshots with the Windows Snipping Tool only, the lightest (the desktop's Mac screenshot tool stops running in the background). `mac`: its Mac tool again |
@@ -292,6 +294,8 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   finds settings inside pages (type `bright`, `night`, `firewall`...): click one and its page opens with it highlighted.
   A red number says where something is new: Windows updates that wait, a new JanOS, or notices about a page you have not
   opened since. General and the Settings icon in the Dock show them together.
+- **Resizing**: drag any edge or corner of JanOS Settings, Files or Quick Look. Settings and Files open with the size you
+  left them; the green button makes them as big as the screen.
 - **Control Center** (the switches icon in the menu bar): Wi-Fi, Bluetooth, Focus, Night Shift, brightness, volume,
   Now Playing and buttons for Lock Screen, Screenshot, Dark Mode, Low Power, Cast, Zoom, Keyboard and Timer. Click
   Wi-Fi, Bluetooth, Focus, Display, Sound or Battery for more: networks to join, devices, outputs, and the apps using
@@ -341,6 +345,9 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   | `menubar_wifi=0`, `menubar_battery=0`, `menubar_search=0`, `menubar_sound=1` | Menu bar icons to hide, and the Sound icon. Also `=1` for `menubar_bluetooth`, `_focus`, `_night`, `_display`, `_dark`, `_cast`, `_lock`, `_screenshot` |
   | `menubar_order=search,sound,...` | The icons' order, from right to left |
   | `menubar_hide=always`, `desktop`, `fullscreen` or `never` | When the menu bar hides |
+  | `settings_size=980x700`, `files_size=950x620` | The size JanOS Settings and Files open with, in pixels at 100%. Dragging their edges or corners sets it |
+  | `quit_apps=chrome.exe\|...` | The apps that quit on battery after 20 minutes minimized (Settings > Battery > Quit unused apps on battery) |
+  | `low_power=battery`, `never`, `always`, `adapter` or `low` | When Low Power Mode is on (`janos battery` sets it). JanOS notes the power mode from before in `low_power_was_battery` and `low_power_was_adapter` |
   | `menubar_calls=0`, `menubar_transfers=0`, `menubar_privacy=0` | No calls, file transfers or privacy icon |
   | `buttons=0`, `buttons_side=left` or `right`, `buttons_size=small` or `large`, `buttons_color=graphite`, `buttons_order=mac` | Window buttons: off, their side, size, color, and red first on the right side too |
   | `buttons_apps=` | The apps whose buttons you swiped, as `program.exe:left,...` |
@@ -433,6 +440,24 @@ faster, and how much you notice depends on the PC.
 sound, runs on the processor's low-power settings, and Windows takes memory from it first when memory runs short. It
 wakes at once when you open it. Terminals, code editors, virtual machines, recorders, meeting apps and AI assistants
 never nap. Turn it off in Settings > Battery or with `app_nap=0`.
+
+**Low Power Mode** (JanOS Desktop) saves battery without changing how JanOS looks: the glass, the Dock, the icons and the
+animations stay. While it is on, the battery in the menu bar is yellow and
+
+- Windows' power mode is its most efficient one, so the processor uses less power (heavy work can take longer). The mode
+  you had comes back afterwards; battery and power adapter each keep their own.
+- minimized apps nap after 15 seconds instead of a minute.
+- the Dock looks for closed apps every 15 seconds instead of every 4.
+
+**Quit unused apps on battery** (Settings > Battery) is off until you choose apps. In Low Power Mode on battery, an app
+you chose is asked to quit once all its windows were minimized and it was silent for 20 minutes (time asleep does not
+count). JanOS never forces it, so an app with unsaved work can ask what to do; a notice says what happened. Downloads in
+that app stop, and an app that keeps running in the notification area after its window closes goes on running.
+
+Low Power Mode is on by itself on battery. Settings > Battery > Low Power Mode has the choices of a Mac (Never, Always, Only on
+Battery, Only on Power Adapter) and At 20% Battery. **Low Power** in Control Center turns it on or off until you plug the
+charger in or out. Windows uses the power mode only with its Balanced power plan. The screen uses a lot of the battery and
+JanOS does not dim it: Energy Saver, on the same page, is Windows' own and does.
 
  The **Fast** look is the lightest for the Mac desktop, and `janos look auto` uses it on battery.
 On a low-end PC, JanOS picks Fast by itself, and its own sign-in work (update check, page

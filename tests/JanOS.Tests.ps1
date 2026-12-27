@@ -884,6 +884,57 @@ Describe 'JanOS Desktop' {
         foreach ($no in 'chrome', 'obs64', 'ZoomIt', 'Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe') { & $call $no | Should -BeFalse -Because $no }
     }
 
+    It 'knows when Low Power Mode is on' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $low = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('LowPower')
+        $wanted = { param($Choice, $OnBattery, $Percent, $Active) $low.GetMethod('Wanted').Invoke($null, [object[]]@([string]$Choice, [bool]$OnBattery, [int]$Percent, [bool]$Active)) }
+        & $wanted 'battery' $true 90 $false | Should -BeTrue
+        & $wanted 'battery' $false 5 $true | Should -BeFalse -Because 'it is plugged in'
+        & $wanted 'adapter' $false 90 $false | Should -BeTrue
+        & $wanted 'adapter' $true 5 $false | Should -BeFalse
+        & $wanted 'always' $false 100 $false | Should -BeTrue
+        & $wanted 'never' $true 1 $true | Should -BeFalse
+        & $wanted 'low' $true 21 $false | Should -BeFalse
+        & $wanted 'low' $true 20 $false | Should -BeTrue
+        & $wanted 'low' $true 22 $true | Should -BeTrue -Because 'a reading that wavers does not turn it off'
+        & $wanted 'low' $true 24 $true | Should -BeFalse
+        & $wanted 'low' $false 10 $true | Should -BeFalse -Because 'it is plugged in'
+        $low.GetField('Choices').GetValue($null).Count | Should -Be $low.GetField('Names').GetValue($null).Count
+    }
+
+    It 'asks an unused app to quit once, after 20 silent minutes' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $quit = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('IdleQuit')
+        $minute = { param([string[]]$Unused, [string[]]$Loud) @($quit.GetMethod('Count').Invoke($null, [object[]]@($Unused, $Loud))) -join ',' }
+        foreach ($i in 1..19) { & $minute @('a.exe', 'b.exe') @() | Should -Be '' }
+        & $minute @('a.exe', 'b.exe') @('B.EXE') | Should -Be 'a.exe' -Because 'b plays sound'
+        & $minute @('a.exe', 'b.exe') @() | Should -Be '' -Because 'a was asked already'
+        & $minute @('b.exe') @() | Should -Be ''
+        foreach ($i in 1..17) { & $minute @('a.exe', 'b.exe') @() | Should -Be '' }
+        & $minute @('a.exe', 'b.exe') @() | Should -Be 'b.exe' -Because 'its 20 minutes began after the sound'
+        & $minute @('a.exe', 'b.exe') @() | Should -Be ''
+        & $minute @('a.exe', 'b.exe') @() | Should -Be 'a.exe' -Because 'a was used in between'
+    }
+
+    It 'changes the size of its windows at their edges and corners' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $edges = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('Edges')
+        $at = { param($X, $Y) $edges.GetMethod('At').Invoke($null, [object[]]@([Drawing.Point]::new($X, $Y), [Drawing.Size]::new(800, 600), 5)) }
+        & $at 400 300 | Should -Be 0
+        & $at 0 300 | Should -Be 10
+        & $at 799 300 | Should -Be 11
+        & $at 400 0 | Should -Be 12
+        & $at 0 0 | Should -Be 13
+        & $at 799 0 | Should -Be 14
+        & $at 400 599 | Should -Be 15
+        & $at 0 599 | Should -Be 16
+        & $at 799 599 | Should -Be 17
+        & $at 5 5 | Should -Be 0
+    }
+
     It 'reads how a job of JanOS Protect is getting on' {
         $exe = Join-Path $Temp 'JanOSDesktop.exe'
         if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
@@ -1000,6 +1051,17 @@ Describe 'JanOS Desktop' {
         & $turn 0 2.6 | Should -BeLessThan 0.51
         [Math]::Abs((& $turn 25 2.6) - 0.5) | Should -BeGreaterThan 0.16
         foreach ($d in -60, -40, -20, 20, 40, 60) { [Math]::Abs((& $turn $d 0) - 0.5) | Should -BeLessThan 0.08 -Because "a photo turned $d degrees" }
+    }
+
+    It 'sets Low Power Mode with janos battery' {
+        Mock Get-DesktopChoice { 'janos' }
+        Set-LowPower 'sometimes' | Should -Be 1
+        Set-LowPower 'Low' | Should -Be 0
+        Get-JanOSDesktopSetting 'low_power' | Should -Be 'low'
+        Mock Get-DesktopChoice { 'mac' }
+        Set-LowPower 'always' | Should -Be 1
+        Get-JanOSDesktopSetting 'low_power' | Should -Be 'low' -Because 'the Mac desktop has its own way (janos look auto)'
+        Remove-Item -LiteralPath $JanOSDesktopSettingsFile
     }
 
     It 'keeps its settings in desktop.txt' {

@@ -1769,6 +1769,9 @@ static class Tiles
 //   menubar_order=search,sound,...   their order, from right to left
 //   menubar_hide=always|desktop|fullscreen|never   when the menu bar hides (fullscreen)
 //   menubar_calls=0, menubar_transfers=0, menubar_privacy=0   no calls, file copies or privacy icon in the menu bar
+//   settings_size=980x700, files_size=950x620   the size JanOS Settings and Files open with, in pixels at 100%
+//   quit_apps=chrome.exe|...   the apps that quit on battery after 20 minutes minimized (in Low Power Mode)
+//   low_power=never|always|battery|adapter|low   when Low Power Mode is on (battery; low: at 20% or less)
 static class Prefs
 {
     public static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\desktop.txt");
@@ -2183,7 +2186,7 @@ class SearchBox : Form
         "Wi-Fi|settings:wifi", "Bluetooth & devices|settings:bluetooth", "Network & internet|settings:network",
         "VPN|ms-settings:network-vpn", "Display and brightness|settings:displays", "Night Shift (warmer colors at night)|settings:displays",
         "Sound and volume|settings:sound", "Notifications|settings:notifications", "Focus (do not disturb)|settings:focus",
-        "Battery & power|settings:battery", "Energy saver|settings:battery", "Storage|settings:storage",
+        "Battery & power|settings:battery", "Low Power Mode|settings:battery", "Battery saver|settings:battery", "Energy saver|settings:battery", "Storage|settings:storage",
         "Apps (installed apps)|settings:apps", "Default apps|ms-settings:defaultapps", "Login items (startup apps)|settings:loginitems",
         "Personalization|settings:appearance", "Wallpaper (background)|settings:wallpaper",
         "Colors, accent color and dark mode|settings:appearance", "Themes|ms-settings:themes",
@@ -4414,7 +4417,7 @@ class ControlCenter : Form
         if (v == "wifi") { scanning = true; reading = false; Read(); }
         if (v == "bluetooth") { Later(() => Bluetooth.Paired(), r => devices = r); }
         if (v == "sound") { Later(() => Sound.Devices(true), r => outputs = r); }
-        if (v == "battery") { energy = null; Later(() => Energy(), r => energy = r); }
+        if (v == "battery") { energy = null; Later(() => Energy(3), r => energy = r); }
     }
 
     void Later<T>(Func<T> read, Action<T> done)
@@ -4428,7 +4431,7 @@ class ControlCenter : Form
     }
 
     // apps using the most processor time over two seconds (the energy they use follows it)
-    static List<KeyValuePair<string, double>> Energy()
+    public static List<KeyValuePair<string, double>> Energy(double least)
     {
         var first = new Dictionary<int, TimeSpan>();
         foreach (var p in Process.GetProcesses()) { try { first[p.Id] = p.TotalProcessorTime; } catch (Exception) { } finally { p.Dispose(); } }
@@ -4444,7 +4447,7 @@ class ControlCenter : Form
                 if (p.Id == 0 || !first.TryGetValue(p.Id, out was)) { continue; }
                 double share = (p.TotalProcessorTime - was).TotalMilliseconds / span * 100;
                 string name = p.ProcessName;
-                try { string d = p.MainModule.FileVersionInfo.FileDescription; if (!string.IsNullOrEmpty(d)) { name = d.Trim(); } } catch (Exception) { }
+                try { string d = p.MainModule.FileVersionInfo.FileDescription; if (!string.IsNullOrWhiteSpace(d)) { name = d.Trim(); } } catch (Exception) { }
                 double v;
                 use.TryGetValue(name, out v);
                 use[name] = v + share;
@@ -4452,7 +4455,7 @@ class ControlCenter : Form
             catch (Exception) { }
             finally { p.Dispose(); }
         }
-        return use.Where(x => x.Value >= 3).OrderByDescending(x => x.Value).Take(5).ToList();
+        return use.Where(x => x.Value >= least).OrderByDescending(x => x.Value).Take(5).ToList();
     }
 
     // runs a switch in the background, then reads everything again
@@ -4694,7 +4697,7 @@ class ControlCenter : Form
         }
 
         // the small buttons, four in a row
-        bool dark = Theme.Dark, low = Power.Mode() == Power.Efficiency;
+        bool dark = Theme.Dark, low = LowPower.Active;
         string[] names = { "Lock Screen", "Screenshot", "Dark Mode", "Low Power", "Cast", "Zoom", "Keyboard", "Timer" };
         string[] glyphs = { "\uE72E", "\uE722", "\uE793", "\uE83F", "\uEC15", "\uE71E", "\uE765", "\uE916" };
         bool[] lit = { false, false, dark, low, false, Access.Running("Magnify"), Access.Running("osk"), false };
@@ -4702,7 +4705,7 @@ class ControlCenter : Form
             () => { Close(false); Locker.Now(); },
             () => { Close(false); Soon(250, () => Apps.Keys(0x5B, 0x10, 0x53)); },
             () => { SetDark(!Theme.Dark); },
-            () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); },
+            () => { LowPower.Toggle(); Refresh(); },
             () => { Close(false); Soon(200, () => Apps.Keys(0x5B, 0x4B)); },
             () => { if (Access.Running("Magnify")) { Apps.Keys(0x5B, 0x1B); } else { Apps.Open("magnify.exe"); } Soon(700, Refresh); },
             () => { if (Access.Running("osk")) { foreach (var p in Process.GetProcessesByName("osk")) { try { p.CloseMainWindow(); } catch (Exception) { } } } else { Apps.Open("osk.exe"); } Soon(700, Refresh); },
@@ -4997,8 +5000,7 @@ class ControlCenter : Form
         string left = Power.TimeLeft();
         Label(g, "Power Source: " + (plugged ? "Power Adapter" : "Battery") + (!plugged && left != null ? ", " + left + " left" : ""), small, Dim, new Rectangle(x + S(4), y, inner, S(20)), false);
         y += S(26);
-        bool low = Power.Mode() == Power.Efficiency;
-        y = Row(g, x, y, inner, "bat-low", "\uE83F", low, Color.FromArgb(255, 204, 0), "Low Power", null, null, () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); });
+        y = Row(g, x, y, inner, "bat-low", "\uE83F", LowPower.Active, Color.FromArgb(255, 204, 0), "Low Power Mode", null, null, () => { LowPower.Toggle(); Refresh(); });
         y = Line(g, x, y + S(2), inner);
         y = Section(g, x, y, inner, "Using Significant Energy");
         if (energy == null) { y = Row(g, x, y, inner, "e-wait", "\uE9D9", false, Theme.Accent, "Measuring\u2026", null, null, null); }
@@ -5525,6 +5527,7 @@ class MenuBar : Form
         NowPlaying.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Net.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Prefs.Changed += OnPrefs;
+        LowPower.Changed += Redraw;
     }
 
     MenuBar(MenuBar first, Rectangle screen)
@@ -5661,6 +5664,8 @@ class MenuBar : Form
 
     void OnPrefs()
     {
+        LowPower.Follow();
+        if (!preview) { IdleQuit.Follow(); }
         Theme.Load();
         LoadBack();
         HideOrNot();
@@ -5713,6 +5718,7 @@ class MenuBar : Form
         if (first != null) { if (back != null) { back.Dispose(); back = null; } logoMenu.Dispose(); base.OnFormClosed(e); return; }
         if (hotkey) { Native.UnregisterHotKey(Handle, 1); }
         Prefs.Changed -= OnPrefs;
+        LowPower.Changed -= Redraw;
         if (foregroundHook != IntPtr.Zero) { Native.UnhookWinEvent(foregroundHook); }
         SystemEvents.UserPreferenceChanged -= OnPreferences;
         SystemEvents.DisplaySettingsChanged -= OnDisplay;
@@ -5782,7 +5788,7 @@ class MenuBar : Form
         Invalidate();
     }
 
-    void OnPower(object s, PowerModeChangedEventArgs e) { if (e.Mode == PowerModes.Resume) { NextMinute(); if (!preview) { Screens.Follow(true); Notify.Follow(); } } Invalidate(); }
+    void OnPower(object s, PowerModeChangedEventArgs e) { if (e.Mode == PowerModes.Resume) { NextMinute(); if (!preview) { Screens.Follow(true); Notify.Follow(); } } LowPower.Follow(); if (!preview) { IdleQuit.Follow(); } Invalidate(); }
 
     void OnForeground(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time)
     {
@@ -6639,7 +6645,7 @@ class MenuBar : Form
         {
             g.FillRectangle(b, r.Right + S(1), r.Top + r.Height / 3, S(2), r.Height / 3);
         }
-        Color fill = charging ? Color.FromArgb(52, 199, 89) : (pct <= 20 ? Color.FromArgb(255, 69, 58) : ink);
+        Color fill = LowPower.Active ? Color.FromArgb(255, 204, 0) : charging ? Color.FromArgb(52, 199, 89) : (pct <= 20 ? Color.FromArgb(255, 69, 58) : ink);
         float w = (r.Width - S(4)) * Math.Max(0.08f, pct / 100f);
         using (var b = new SolidBrush(fill))
         using (var inner = Theme.Round(new RectangleF(r.X + S(2), r.Y + S(2), w, r.Height - S(4)), S(1.5f))) { g.FillPath(b, inner); }
@@ -6888,10 +6894,10 @@ class DockBar : Form
         LoadPinned();
         LoadEnds();
         LoadRecent();
-        check.Interval = 4000;
+        check.Interval = CheckEvery;
         check.Tick += (s, e) =>
         {
-            check.Interval = 4000;
+            check.Interval = CheckEvery;
             if (!preview) { Program.KeepTaskbarHidden(); }
             CheckApps(false);
         };
@@ -7047,6 +7053,9 @@ class DockBar : Form
             else { appBar.Resize(Reserved()); }
         }
     }
+
+    // apps that open or come to the front are seen at once anyway (OnForeground); this finds those that closed
+    static int CheckEvery { get { return LowPower.Active ? 15000 : 4000; } }
 
     // a check soon after the front window changed: an app may have opened or closed
     public void SoonRefresh() { check.Stop(); check.Interval = 700; check.Start(); }
@@ -9703,7 +9712,50 @@ static class Touchpad
 // JanOS's own file window: a sidebar of places, icons or a list, search, and the usual work with files (open, rename,
 // copy, move, drag, Trash, Put Back). Space shows a quick look at a file. It replaces File Explorer in the Dock, on
 // Windows+E and for Downloads and the Trash (files=0 gives those back to File Explorer).
-class FilesWindow : Form
+// JanOS's own windows have no Windows frame: their edges and corners change their size here, and the size is kept.
+static class Edges
+{
+    // what is under the pointer, for WM_NCHITTEST: an edge or a corner, or 0
+    public static int At(Point p, Size window, int grip)
+    {
+        bool l = p.X < grip, r = p.X >= window.Width - grip, t = p.Y < grip, b = p.Y >= window.Height - grip;
+        return t ? (l ? 13 : r ? 14 : 12) : b ? (l ? 16 : r ? 17 : 15) : l ? 10 : r ? 11 : 0;
+    }
+
+    // the size a window opens with: the one kept, never smaller than its smallest or bigger than the screen
+    public static Size Opening(string key, Size usual, Size least, Size screen, float scale)
+    {
+        int w = usual.Width, h = usual.Height, kw, kh;
+        var kept = Prefs.Get(key, "").Split('x');
+        if (kept.Length == 2 && int.TryParse(kept[0], out kw) && int.TryParse(kept[1], out kh)) { w = Math.Max(least.Width, Math.Min(10000, kw)); h = Math.Max(least.Height, Math.Min(10000, kh)); }
+        return new Size(Math.Min((int)Math.Round(w * scale), screen.Width), Math.Min((int)Math.Round(h * scale), screen.Height));
+    }
+
+    // after the edges were let go (WM_EXITSIZEMOVE, which also ends a move)
+    public static void Keep(Form f, string key, ref Size last, float scale)
+    {
+        if (Program.Hidden || f.WindowState != FormWindowState.Normal || f.Size == last) { return; }
+        last = f.Size;
+        string size = (int)Math.Round(f.Width / scale) + "x" + (int)Math.Round(f.Height / scale);
+        if (Prefs.Get(key, "") != size) { Prefs.Set(key, size); }
+    }
+}
+
+class SizedWindow : Form
+{
+    // made large, the window is as big as the free part of the screen it is on
+    protected override void OnMove(EventArgs e)
+    {
+        base.OnMove(e);
+        if (WindowState != FormWindowState.Normal || Program.Hidden) { return; }
+        var on = Displays.At(new Point(Left + Width / 2, Top + Height / 2));
+        var free = Displays.Free(on);
+        var full = new Rectangle(free.X - on.X, free.Y - on.Y, free.Width, free.Height);
+        if (MaximizedBounds != full) { MaximizedBounds = full; }
+    }
+}
+
+class FilesWindow : SizedWindow
 {
     public const int IconSize = 64;
     class Entry { public string Name, Path, Kind, From; public bool Folder, Cloud, App; public long Size = -1; public DateTime When; }
@@ -9784,6 +9836,7 @@ class FilesWindow : Form
     Entry editing;
 
     int S(float v) { return (int)Math.Round(v * scale); }
+    Size lastSize;
     int SideW { get { return S(222); } }
     Rectangle View { get { return new Rectangle(SideW + S(10), S(64), ClientSize.Width - SideW - S(18), ClientSize.Height - S(64) - S(30)); } }
     int HeadH { get { return list ? S(28) : 0; } }
@@ -9816,16 +9869,7 @@ class FilesWindow : Form
         title = new Font("Segoe UI Semibold", S(16.5f), GraphicsUnit.Pixel);
         var area = Displays.Free(Displays.Here);
         MinimumSize = new Size(S(560), S(360));
-        // as big as the screen it is on when it is made large
-        Move += (s, e) =>
-        {
-            if (WindowState != FormWindowState.Normal || Program.Hidden) { return; }
-            var on = Displays.At(new Point(Left + Width / 2, Top + Height / 2));
-            var free = Displays.Free(on);
-            var full = new Rectangle(free.X - on.X, free.Y - on.Y, free.Width, free.Height);
-            if (MaximizedBounds != full) { MaximizedBounds = full; }
-        };
-        Size = new Size(Math.Min(S(950), area.Width - S(40)), Math.Min(S(620), area.Height - S(40)));
+        Size = lastSize = Edges.Opening("files_size", new Size(950, 620), new Size(560, 360), new Size(area.Width - S(40), area.Height - S(40)), scale);
         int step = all.Count % 6 * S(26);
         Location = Program.Hidden ? new Point(-32000, -32000) : new Point(area.Left + (area.Width - Width) / 2 + step, area.Top + (area.Height - Height) / 2 + step);
         ShowInTaskbar = !Program.Hidden;
@@ -9873,15 +9917,11 @@ class FilesWindow : Form
     {
         if (m.Msg == 0x219) { again.Stop(); again.Start(); ReadPlaces(); }      // a drive came or went
         base.WndProc(ref m);
+        if (m.Msg == 0x232) { Edges.Keep(this, "files_size", ref lastSize, scale); }
         if (m.Msg != 0x84 || m.Result.ToInt32() != 1) { return; }
         var p = PointToClient(new Point((short)(m.LParam.ToInt64() & 0xFFFF), (short)((m.LParam.ToInt64() >> 16) & 0xFFFF)));
-        int e = S(5);
-        if (WindowState == FormWindowState.Normal)
-        {
-            bool l = p.X < e, r = p.X >= ClientSize.Width - e, t = p.Y < e, b = p.Y >= ClientSize.Height - e;
-            int at = t ? (l ? 13 : r ? 14 : 12) : b ? (l ? 16 : r ? 17 : 15) : l ? 10 : r ? 11 : 0;
-            if (at != 0) { m.Result = new IntPtr(at); return; }
-        }
+        int at = WindowState == FormWindowState.Normal ? Edges.At(p, ClientSize, S(5)) : 0;
+        if (at != 0) { m.Result = new IntPtr(at); return; }
         if (p.Y < S(60) && !clicks.Any(c => c.Key.Contains(p))) { m.Result = new IntPtr(2); }
     }
 
@@ -10918,6 +10958,7 @@ class QuickLook : Form
     string path = "", text, sub = "";
     Bitmap picture;
     int seq, top;
+    bool bySize, grows;       // its size was changed by hand: the next files keep it; a picture grows with it, an icon does not
 
     int S(float v) { return (int)Math.Round(v * scale); }
 
@@ -10950,6 +10991,8 @@ class QuickLook : Form
         body = new Font("Consolas", S(13), GraphicsUnit.Pixel);
         small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
         FormClosed += (s, e) => { if (picture != null) { picture.Dispose(); picture = null; } };
+        MinimumSize = new Size(S(320), S(220));
+        ResizeRedraw = true;
         Place(S(620), S(440));
     }
 
@@ -11015,6 +11058,8 @@ class QuickLook : Form
                     picture = b;
                     text = t;
                     sub = s;
+                    grows = big;
+                    if (bySize) { Invalidate(); return; }
                     if (big) { Place(Math.Max(S(360), b.Width + S(24)), b.Height + S(84)); } else { Place(t != null ? S(760) : S(480), t != null ? S(600) : S(320)); }
                     Invalidate();
                 };
@@ -11058,7 +11103,13 @@ class QuickLook : Form
             TextRenderer.DrawText(g, text, body, new Rectangle(room.X + S(12), room.Y + S(10) - top, room.Width - S(24), 200000), ink, TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.PreserveGraphicsClipping);
             g.Clip = old;
         }
-        else if (picture != null) { g.DrawImage(picture, room.X + (room.Width - picture.Width) / 2, room.Y + (room.Height - picture.Height) / 2, picture.Width, picture.Height); }
+        else if (picture != null)
+        {
+            double k = Math.Min(room.Width / (double)picture.Width, room.Height / (double)picture.Height);
+            if (!grows) { k = Math.Min(1, k); }
+            int w = Math.Max(1, (int)Math.Round(picture.Width * k)), h = Math.Max(1, (int)Math.Round(picture.Height * k));
+            g.DrawImage(picture, room.X + (room.Width - w) / 2, room.Y + (room.Height - h) / 2, w, h);
+        }
         using (var p = new Pen(Theme.Line)) { g.DrawRectangle(p, 0, 0, Width - 1, Height - 1); }
     }
 
@@ -11067,10 +11118,13 @@ class QuickLook : Form
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == 0x214) { bySize = true; }      // WM_SIZING
         base.WndProc(ref m);
         if (m.Msg == 0x84 && m.Result.ToInt32() == 1)
         {
             var p = PointToClient(new Point((short)(m.LParam.ToInt64() & 0xFFFF), (short)((m.LParam.ToInt64() >> 16) & 0xFFFF)));
+            int at = Edges.At(p, ClientSize, S(5));
+            if (at != 0) { m.Result = new IntPtr(at); return; }
             if (p.Y < S(36) && p.X > S(40)) { m.Result = new IntPtr(2); }
         }
     }
@@ -11887,6 +11941,31 @@ static class Power
         try { return PowerSetActiveOverlayScheme(ref mode) == 0; } catch (Exception) { return false; }
     }
 
+    // the mode chosen for battery or for the power adapter. Windows keeps one for each; the mode in use can be another
+    // one while its Energy Saver is on. Windows 10 only knows the mode of the power source in use.
+    [DllImport("powrprof.dll")] static extern uint PowerGetUserConfiguredACPowerMode(out Guid mode);
+    [DllImport("powrprof.dll")] static extern uint PowerGetUserConfiguredDCPowerMode(out Guid mode);
+    [DllImport("powrprof.dll")] static extern uint PowerSetUserConfiguredACPowerMode(ref Guid mode);
+    [DllImport("powrprof.dll")] static extern uint PowerSetUserConfiguredDCPowerMode(ref Guid mode);
+
+    public static Guid? Chosen(bool battery)
+    {
+        try
+        {
+            Guid m;
+            return (battery ? PowerGetUserConfiguredDCPowerMode(out m) : PowerGetUserConfiguredACPowerMode(out m)) == 0 ? m : (Guid?)null;
+        }
+        catch (EntryPointNotFoundException) { return battery == OnBattery ? Mode() : (Guid?)null; }
+    }
+
+    public static bool Choose(bool battery, Guid mode)
+    {
+        try { return (battery ? PowerSetUserConfiguredDCPowerMode(ref mode) : PowerSetUserConfiguredACPowerMode(ref mode)) == 0; }
+        catch (EntryPointNotFoundException) { return battery == OnBattery && SetMode(mode); }
+    }
+
+    public static bool OnBattery { get { return HasBattery && SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline; } }
+    public static int Percent { get { return (int)Math.Round(SystemInformation.PowerStatus.BatteryLifePercent * 100); } }
     public static bool HasBattery { get { return (SystemInformation.PowerStatus.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0; } }
 
     public static string TimeLeft()
@@ -11895,6 +11974,199 @@ static class Power
         if (s <= 0) { return null; }
         var t = TimeSpan.FromSeconds(s);
         return (int)t.TotalHours + ":" + t.Minutes.ToString("00", CultureInfo.InvariantCulture);
+    }
+}
+
+// Low Power Mode, as on a Mac: JanOS looks the same and less runs behind it. Windows' power mode goes to its most
+// efficient one, minimized apps nap sooner, and the Dock looks for closed apps less often. Windows says when the power
+// changes, so nothing is checked on a timer. The power mode from before is noted in desktop.txt (low_power_was_battery
+// and low_power_was_adapter), so it comes back even when JanOS Desktop was stopped in between.
+static class LowPower
+{
+    public const string Usual = "battery";
+    public static readonly string[] Choices = { "never", "always", "battery", "adapter", "low" };
+    public static readonly string[] Names = { "Never", "Always", "Only on Battery", "Only on Power Adapter", "At 20% Battery" };
+    public static bool Active;
+    public static event Action Changed;
+    static bool changesWindows;
+    static bool? byHand;                 // turned on or off in Control Center: until the power source or the choice changes
+    static bool byHandOnBattery;
+    static string byHandChoice;
+
+    public static string Choice
+    {
+        get
+        {
+            string c = Prefs.Get("low_power", Usual).ToLowerInvariant();
+            return Array.IndexOf(Choices, c) >= 0 ? c : Usual;
+        }
+    }
+
+    // at 20% it stays on up to 23%, so a reading that wavers does not turn it on and off
+    public static bool Wanted(string choice, bool onBattery, int percent, bool active)
+    {
+        switch (choice)
+        {
+            case "always": return true;
+            case "battery": return onBattery;
+            case "adapter": return !onBattery;
+            case "low": return onBattery && percent <= (active ? 23 : 20);
+            default: return false;
+        }
+    }
+
+    public static void Start(bool preview) { changesWindows = !preview; Follow(); }
+
+    public static void Follow()
+    {
+        bool onBattery = Power.OnBattery;
+        if (byHand.HasValue && (byHandOnBattery != onBattery || byHandChoice != Choice)) { byHand = null; }
+        // a PC without a battery is always on its adapter: only the button in Control Center turns it on there
+        bool on = byHand ?? (Power.HasBattery && Wanted(Choice, onBattery, Power.Percent, Active));
+        bool flips = on != Active;
+        Active = on;
+        if (changesWindows) { SetMode(true, on && onBattery); SetMode(false, on && !onBattery); }
+        if (!flips) { return; }
+        if (changesWindows) { Log.Write("low power mode: " + (on ? "on" : "off")); }
+        if (Changed != null) { Changed(); }
+    }
+
+    public static void Toggle()
+    {
+        byHand = !Active;
+        byHandOnBattery = Power.OnBattery;
+        byHandChoice = Choice;
+        Follow();
+    }
+
+    public static void Stop()
+    {
+        if (!changesWindows) { return; }
+        SetMode(true, false);
+        SetMode(false, false);
+    }
+
+    static void SetMode(bool battery, bool low)
+    {
+        string key = battery ? "low_power_was_battery" : "low_power_was_adapter", was = Prefs.Get(key, "");
+        if (low == (was.Length > 0)) { return; }
+        Guid? now = Power.Chosen(battery);
+        if (now == null) { return; }
+        if (low)
+        {
+            if (now == Power.Efficiency) { return; }
+            Prefs.Set(key, now.Value.ToString());
+            if (!Power.Choose(battery, Power.Efficiency)) { Prefs.Set(key, ""); Log.Write("low power mode: Windows did not change the power mode"); }
+            return;
+        }
+        // another mode was chosen in Windows meanwhile: that one stays
+        Guid old;
+        if (now == Power.Efficiency && Guid.TryParse(was, out old) && !Power.Choose(battery, old)) { return; }
+        Prefs.Set(key, "");
+    }
+}
+
+// Quit unused apps on battery (Settings > Battery): in Low Power Mode on battery, an app you chose is asked to close
+// once all its windows were minimized for 20 minutes and it played or recorded no sound. It is asked the way its close
+// button does it, never forced, so an app with unsaved work can ask what to do with it. Only minutes the PC is awake
+// count. Off until an app is chosen, and then one look a minute.
+static class IdleQuit
+{
+    public const int Limit = 20;
+    public class Open { public string Exe, Name; public bool InUse; public List<IntPtr> Windows = new List<IntPtr>(); }
+    static readonly Dictionary<string, int> minutes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);        // minimized and silent for so long
+    static readonly Dictionary<string, string> asked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);    // asked to close, and its name until a notice said how it went
+    static System.Windows.Forms.Timer clock;
+
+    public static List<string> Chosen { get { return Prefs.Get("quit_apps", "").Split('|').Select(x => x.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList(); } }
+
+    public static void Choose(string file, bool on)
+    {
+        var all = Chosen.Where(x => !x.Equals(file, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (on) { all.Add(file); }
+        Prefs.Set("quit_apps", string.Join("|", all));
+        Follow();
+    }
+
+    public static int Minutes(string file) { int n; return minutes.TryGetValue(file, out n) ? n : 0; }
+
+    // on JanOS Desktop's thread; again when the power or the settings changed
+    public static void Follow()
+    {
+        bool on = LowPower.Active && Power.OnBattery && Chosen.Count > 0;
+        if (on == (clock != null)) { return; }
+        if (!on) { clock.Dispose(); clock = null; minutes.Clear(); asked.Clear(); return; }
+        clock = new System.Windows.Forms.Timer { Interval = 60000 };
+        clock.Tick += (s, e) => { try { Look(); } catch (Exception ex) { Log.Write("quit unused apps: " + ex.Message); } };
+        clock.Start();
+    }
+
+    // the apps with windows, by file name. One on another desktop counts as in use.
+    public static Dictionary<string, Open> OpenApps()
+    {
+        var all = new Dictionary<string, Open>(StringComparer.OrdinalIgnoreCase);
+        Native.EnumWindows((h, l) =>
+        {
+            if (!Native.IsWindowVisible(h) || Native.GetWindow(h, 4) != IntPtr.Zero || Native.GetWindowTextLength(h) == 0) { return true; }
+            int ex = Native.GetWindowLong(h, -20);
+            if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) { return true; }
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            string exe = pid == Apps.Self ? null : Apps.ExeOfPid(pid);
+            if (exe == null || Apps.IsNotApp(exe)) { return true; }
+            string file = Path.GetFileName(exe);
+            if (file.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)) { return true; }
+            Open o;
+            if (!all.TryGetValue(file, out o)) { o = new Open { Exe = exe, Name = Apps.NameOfExe(exe) }; all[file] = o; }
+            int cloaked;
+            if (!Native.IsIconic(h) || (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0)) { o.InUse = true; }
+            o.Windows.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return all;
+    }
+
+    // one more minute for the unused apps; those that reached the limit, each only once until it is used again
+    public static List<string> Count(IEnumerable<string> unused, IEnumerable<string> loud)
+    {
+        var now = new HashSet<string>(unused, StringComparer.OrdinalIgnoreCase);
+        var playing = new HashSet<string>(loud, StringComparer.OrdinalIgnoreCase);
+        foreach (string gone in minutes.Keys.Where(k => !now.Contains(k)).ToList()) { minutes.Remove(gone); }
+        var due = new List<string>();
+        foreach (string file in now)
+        {
+            minutes[file] = playing.Contains(file) ? 0 : Minutes(file) + 1;
+            if (minutes[file] == Limit) { due.Add(file); }
+        }
+        return due;
+    }
+
+    public static void Ask(Open o) { foreach (var h in o.Windows) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); } }
+
+    static void Look()
+    {
+        var chosen = Chosen;
+        var open = OpenApps();
+        foreach (var a in asked.ToList())
+        {
+            asked.Remove(a.Key);
+            if (open.ContainsKey(a.Key)) { NoticeBoard.Add("Battery", a.Value + " is still open", "JanOS asked it to quit to save battery. It may be waiting for you to save something.", "settings:battery"); }
+            else { NoticeBoard.Add("Battery", a.Value + " quit to save battery", "It was minimized for " + Limit + " minutes. Choose which apps do this in Settings > Battery.", "settings:battery"); }
+        }
+        var unused = chosen.Where(f => open.ContainsKey(f) && !open[f].InUse).ToList();
+        IEnumerable<string> loud = new string[0];
+        if (unused.Count > 0)
+        {
+            var users = Sound.Users();
+            if (users == null) { return; }               // Windows does not say who plays: nobody is asked now
+            loud = users.Select(p => Apps.ExeOfPid(p)).Where(x => x != null).Select(x => Path.GetFileName(x)).ToList();
+        }
+        foreach (string file in Count(unused, loud))
+        {
+            Log.Write("quit unused apps: asked " + file);
+            asked[file] = open[file].Name;
+            Ask(open[file]);
+        }
     }
 }
 
@@ -14071,7 +14343,7 @@ class Smoke : Form
     }
 }
 
-class SettingsWindow : Form
+class SettingsWindow : SizedWindow
 {
     static SettingsWindow current;
     public static void ClickAt(Point p)
@@ -14168,7 +14440,7 @@ class SettingsWindow : Form
     static readonly string[][] SubPages = {
         new[] { "about", "About" }, new[] { "storage", "Storage" }, new[] { "datetime", "Date & Time" },
         new[] { "language", "Language & Region" }, new[] { "loginitems", "Login Items" }, new[] { "winupdate", "Windows Update" },
-        new[] { "apps", "Apps" }, new[] { "elsewhere", "Windows Settings" } };
+        new[] { "apps", "Apps" }, new[] { "quitapps", "Quit Unused Apps" }, new[] { "elsewhere", "Windows Settings" } };
 
     static readonly string[][] AskPlaces = {
         new[] { "Bing", SearchBox.AskDefault }, new[] { "Google", "https://www.google.com/search?q={q}" },
@@ -14200,6 +14472,7 @@ class SettingsWindow : Form
     bool checking;
 
     int S(float v) { return (int)Math.Round(v * scale); }
+    Size lastSize;
     int SideW { get { return S(292); } }
     Rectangle Content { get { return new Rectangle(SideW + S(24), S(66), ClientSize.Width - SideW - S(48), ClientSize.Height - S(80)); } }
 
@@ -14226,7 +14499,9 @@ class SettingsWindow : Form
         small = new Font("Segoe UI", S(13), GraphicsUnit.Pixel);
         big = new Font("Segoe UI", S(15), GraphicsUnit.Pixel);
         var area = Displays.Free(Displays.Here);
-        Size = new Size(Math.Min(S(980), area.Width - S(40)), Math.Min(S(700), area.Height - S(40)));
+        MinimumSize = new Size(Math.Min(S(880), area.Width - S(40)), Math.Min(S(480), area.Height - S(40)));
+        Size = lastSize = Edges.Opening("settings_size", new Size(980, 700), new Size(880, 480), new Size(area.Width - S(40), area.Height - S(40)), scale);
+        Resize += (s, e) => { if (WindowState != FormWindowState.Minimized) { Invalidate(); Ui(() => { pageScroll = Math.Min(pageScroll, Math.Max(0, pageHeight - Content.Height)); pageGoal = pageScroll; Invalidate(); }); } };
         Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
         if (Program.Hidden) { Location = new Point(-32000, -32000); ShowInTaskbar = false; }
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
@@ -14282,13 +14557,16 @@ class SettingsWindow : Form
         Native.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
     }
 
-    // the top strip moves the window
+    // the top strip moves the window, its edges change its size
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
+        if (m.Msg == 0x232) { Edges.Keep(this, "settings_size", ref lastSize, scale); }
         if (m.Msg == 0x84 && m.Result.ToInt32() == 1)
         {
             var p = PointToClient(new Point((short)(m.LParam.ToInt32() & 0xFFFF), (short)((m.LParam.ToInt32() >> 16) & 0xFFFF)));
+            int at = WindowState == FormWindowState.Normal ? Edges.At(p, ClientSize, S(5)) : 0;
+            if (at != 0) { m.Result = new IntPtr(at); return; }
             if (p.Y < S(58) && !clicks.Any(c => c.Key.Contains(p))) { m.Result = new IntPtr(2); }
         }
     }
@@ -14516,7 +14794,7 @@ class SettingsWindow : Form
             group = it.Group;
             var row = new Rectangle(S(20), y, SideW - S(30), S(36));
             rows.Add(new KeyValuePair<Item, Rectangle>(it, row));
-            if ((it.Target == "page:" + page || (it.Target == "page:general" && SubPages.Any(p => p[0] == page))) && find.Text.Length == 0) { selY = row.Y + sideScroll; }
+            if ((it.Target == "page:" + page || (it.Target == (page == "quitapps" ? "page:battery" : "page:general") && SubPages.Any(p => p[0] == page))) && find.Text.Length == 0) { selY = row.Y + sideScroll; }
             y += S(38);
         }
         float hy = float.NaN;
@@ -14642,6 +14920,7 @@ class SettingsWindow : Form
             case "datetime": y = DateTimePage(g, area, y); break;
             case "language": y = LanguagePage(g, area, y); break;
             case "loginitems": y = LoginItemsPage(g, area, y); break;
+            case "quitapps": y = QuitAppsPage(g, area, y); break;
             case "winupdate": y = WindowsUpdatePage(g, area, y); break;
             case "apps": y = AppsPage(g, area, y); break;
             case "elsewhere": y = ElsewherePage(g, area, y); break;
@@ -14857,7 +15136,8 @@ class SettingsWindow : Form
         Fill(g, gc);
         DrawText(g, "Glass", big, Ink, new Rectangle(gc.X + S(18), gc.Y + S(16), S(200), S(24)));
         DrawText(g, "The Dock and the menu bar", small, Dim, new Rectangle(gc.X + S(18), gc.Y + S(42), S(220), S(40)));
-        var pv = new Rectangle(gc.Right - S(18) - S(420), gc.Y + S(18), S(420), S(214));
+        int pw = Math.Min(S(420), gc.Width - S(230));
+        var pv = new Rectangle(gc.Right - S(18) - pw, gc.Y + S(18), pw, S(214));
         DrawGlassPreview(g, pv, glass);
         glassTrack = new Rectangle(pv.X + S(34), pv.Bottom + S(24), pv.Width - S(68), S(22));
         DrawSlider(g, glassTrack, glass);
@@ -15334,7 +15614,7 @@ class SettingsWindow : Form
         new[] { "Brightness", "displays" }, new[] { "Night Shift", "displays" }, new[] { "Color temperature", "displays" }, new[] { "Resolution", "displays" },
         new[] { "Refresh rate", "displays" }, new[] { "Scale", "displays" }, new[] { "Output volume", "sound" }, new[] { "Input volume", "sound" },
         new[] { "Mute microphone", "sound" }, new[] { "Play sound for notifications", "sound" }, new[] { "Known Networks", "wifi" }, new[] { "Forget This Network", "wifi" },
-        new[] { "Power Mode", "battery" }, new[] { "Energy Saver", "battery" }, new[] { "Sleep", "battery" }, new[] { "Turn display off", "battery" },
+        new[] { "Low Power Mode", "battery" }, new[] { "Quit unused apps", "battery" }, new[] { "Battery saver", "battery" }, new[] { "Power Mode", "battery" }, new[] { "Energy Saver", "battery" }, new[] { "Sleep", "battery" }, new[] { "Turn display off", "battery" },
         new[] { "Zoom", "accessibility" }, new[] { "Screen reader (Narrator)", "accessibility" }, new[] { "Increase contrast", "accessibility" },
         new[] { "Reduce motion", "accessibility" }, new[] { "Sticky Keys", "accessibility" }, new[] { "On-screen keyboard", "accessibility" },
         new[] { "Show pointer location with Ctrl", "accessibility" }, new[] { "Key repeat rate", "keyboard" }, new[] { "Delay until repeat", "keyboard" },
@@ -15693,7 +15973,7 @@ class SettingsWindow : Form
             using (var p = new Pen(Dim, S(2.5f))) using (var path = Theme.Round(body, S(10))) { g.DrawPath(p, path); }
             using (var b = new SolidBrush(Dim)) { g.FillRectangle(b, body.Right + S(3), body.Y + S(14), S(5), S(16)); }
             var fillR = new Rectangle(body.X + S(5), body.Y + S(5), Math.Max(S(4), (body.Width - S(10)) * pct / 100), body.Height - S(10));
-            using (var b = new SolidBrush(pct <= 20 && !plugged ? Red : Green)) using (var path = Theme.Round(fillR, S(6))) { g.FillPath(b, path); }
+            using (var b = new SolidBrush(LowPower.Active ? Color.FromArgb(255, 204, 0) : pct <= 20 && !plugged ? Red : Green)) using (var path = Theme.Round(fillR, S(6))) { g.FillPath(b, path); }
             DrawText(g, pct + "%", head, Ink, new Rectangle(body.Right + S(26), card.Y + S(20), S(200), S(40)));
             string left = Power.TimeLeft();
             string state = plugged ? (pct >= 99 ? "Fully charged" : "Charging, on power adapter") : (left != null ? left + " left on battery" : "On battery");
@@ -15705,10 +15985,20 @@ class SettingsWindow : Form
         Guid[] ids = { Power.Efficiency, Power.Balanced, Power.Performance };
         Guid mode = Power.Mode();
         int sel = Array.IndexOf(ids, mode);
-        var rows = new List<Row> { Choice("Power Mode", Power.OnBalancedPlan ? "Low Power saves battery; High Power is fastest" : "Windows uses this only with its Balanced power plan", modes, sel < 0 ? 1 : sel, i =>
+        var rows = new List<Row>();
+        if (Power.HasBattery)
+        {
+            rows.Add(Choice("Low Power Mode", LowPower.Active ? "On now: less runs in the background" : "Looks the same, and less runs in the background", LowPower.Names, Array.IndexOf(LowPower.Choices, LowPower.Choice), i =>
+            {
+                Prefs.Set("low_power", LowPower.Choices[i]);
+                LowPower.Follow();
+            }));
+        }
+        if (LowPower.Active) { rows.Add(Info("Power Mode", "Low Power, while Low Power Mode is on")); }
+        else { rows.Add(Choice("Power Mode", Power.OnBalancedPlan ? "Low Power saves battery; High Power is fastest" : "Windows uses this only with its Balanced power plan", modes, sel < 0 ? 1 : sel, i =>
         {
             if (!Power.SetMode(ids[i])) { Say("Windows did not change the power mode."); }
-        }) };
+        })); }
         if (Power.HasBattery)
         {
             int at = Power.Read(Power.SaverGroup, Power.SaverAt, true);
@@ -15719,6 +16009,11 @@ class SettingsWindow : Form
             {
                 if (!Power.Write(Power.SaverGroup, Power.SaverAt, true, levels[i])) { Say("Windows did not change Energy Saver."); }
             }));
+        }
+        if (Power.HasBattery)
+        {
+            int n = IdleQuit.Chosen.Count;
+            rows.Add(Link(Green, "\uE83F", "Quit unused apps on battery", n == 0 ? "Off" : n + (n == 1 ? " app" : " apps"), () => Go("quitapps")));
         }
         y = Group(g, a, y, rows.ToArray());
         y = Section(g, a, y, "Speed and Memory");
@@ -15738,6 +16033,34 @@ class SettingsWindow : Form
         t.Add(Timer(Power.HasBattery ? "Turn display off on power adapter after" : "Turn display off after", Power.Video, Power.VideoIdle, false));
         t.Add(Timer(Power.HasBattery ? "Sleep on power adapter after" : "Sleep after", Power.SleepGroup, Power.SleepIdle, false));
         return Group(g, a, y, t.ToArray());
+    }
+
+    int QuitAppsPage(Graphics g, Rectangle a, int y)
+    {
+        y = Note(g, a, y, "On battery in Low Power Mode, JanOS asks the apps you turn on here to quit once they have been minimized and silent for " + IdleQuit.Limit + " minutes. It never forces them, so an app can still ask you to save. Downloads and other work in an app stop when it quits.");
+        var open = Data("quit-open", () => IdleQuit.OpenApps()) as Dictionary<string, IdleQuit.Open>;
+        y = Section(g, a, y, "Quit When Unused");
+        if (open == null) { y = Wait(g, a, y, "Reading\u2026"); }
+        else
+        {
+            var apps = open.ToDictionary(o => o.Key, o => o.Value.Name, StringComparer.OrdinalIgnoreCase);
+            var chosen = new HashSet<string>(IdleQuit.Chosen, StringComparer.OrdinalIgnoreCase);
+            foreach (string file in chosen) { if (!apps.ContainsKey(file)) { apps[file] = Path.GetFileNameWithoutExtension(file); } }
+            if (apps.Count == 0) { y = Wait(g, a, y, "Open an app and it shows here"); }
+            else
+            {
+                y = Group(g, a, y, apps.OrderBy(p => p.Value, StringComparer.CurrentCultureIgnoreCase).Select(p =>
+                {
+                    int m = IdleQuit.Minutes(p.Key);
+                    return Toggle(p.Value, m > 0 ? "Unused for " + m + (m == 1 ? " minute" : " minutes") : (open.ContainsKey(p.Key) ? "Open now" : "Not open"), chosen.Contains(p.Key), on => IdleQuit.Choose(p.Key, on));
+                }).ToArray());
+            }
+        }
+        y = Section(g, a, y, "Using the Most Processor Now");
+        var busy = Data("quit-busy", () => ControlCenter.Energy(0.5)) as List<KeyValuePair<string, double>>;
+        if (busy == null) { return Wait(g, a, y, "Measuring\u2026"); }
+        if (busy.Count == 0) { return Wait(g, a, y, "No app uses much now"); }
+        return Group(g, a, y, busy.Select(b => Fact(b.Key, b.Value.ToString("0.0", CultureInfo.CurrentCulture) + "%")).ToArray());
     }
 
     // ---- Sound
@@ -16856,7 +17179,7 @@ class AskBox : Form
 }
 
 // ---------------------------------------------------------------- App Nap
-// An app whose windows have all been minimized for a minute, and that plays or records no sound, naps: Windows runs it
+// An app whose windows have all been minimized for a minute (15 seconds in Low Power Mode), and that plays or records no sound, naps: Windows runs it
 // on the processor's low-power settings and takes memory from it first when memory runs short. It wakes at once when one
 // of its windows comes back. Nothing is closed and no priority is lowered, so downloads and messages go on.
 // Left alone: terminals, code and build tools, virtual machines, AI assistants, File Explorer, recorders - work goes on
@@ -16881,7 +17204,7 @@ static class AppNap
     static readonly Native.WinEventProc proc = OnEvent;
     static readonly List<IntPtr> hooks = new List<IntPtr>();
     static System.Windows.Forms.Timer clock;
-    static int wait = 60;
+    static int Wait { get { return only != null ? 2 : LowPower.Active ? 15 : 60; } }     // seconds
     static string only;                                  // a test touches just this program
 
     public static bool On { get { return Prefs.Get("app_nap", "1") != "0"; } }
@@ -16928,7 +17251,7 @@ static class AppNap
         var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in down)
         {
-            if ((DateTime.UtcNow - d.Value).TotalSeconds < wait) { continue; }
+            if ((DateTime.UtcNow - d.Value).TotalSeconds < Wait) { continue; }
             uint pid;
             Native.GetWindowThreadProcessId(d.Key, out pid);
             string exe = pid == 0 || pid == Apps.Self ? null : Apps.ExeOfPid(pid);
@@ -17007,7 +17330,7 @@ static class AppNap
     }
 
     // a preview with -nap <program>, for tests
-    public static void Test(string program) { only = program; wait = 2; Follow(); if (clock != null) { clock.Interval = 1000; } }
+    public static void Test(string program) { only = program; Follow(); if (clock != null) { clock.Interval = 1000; } }
 }
 
 // ---------------------------------------------------------------- JanOS Protect at work
@@ -17815,6 +18138,9 @@ static class Program
             float scale;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) { scale = g.DpiY / 96f; }
             FilesWindow.UiScale = scale;
+            LowPower.Start(preview > 0);
+            if (preview == 0) { LowPower.Changed += IdleQuit.Follow; IdleQuit.Follow(); }
+            Application.ApplicationExit += (s, e) => LowPower.Stop();
             bar = new MenuBar(preview > 0, scale);
             var dock = new DockBar(preview > 0, scale);
             bar.DockWindow = dock;
