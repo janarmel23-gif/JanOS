@@ -636,6 +636,26 @@ function Set-DockGlass {
     return 0
 }
 
+# ---------------------------------------------------------------- Low Power Mode
+# janos battery never | always | battery | adapter | low (JanOS Desktop reads it at once)
+function Set-LowPower {
+    param([string]$Value)
+    $names = [ordered]@{ never = 'never'; always = 'always'; battery = 'only on battery'; adapter = 'only on the power adapter'; low = 'at 20% battery' }
+    $v = $Value.ToLower()
+    if (-not $names.Contains($v)) {
+        $now = Get-JanOSDesktopSetting 'low_power'
+        if (-not $now -or -not $names.Contains($now)) { $now = 'battery' }
+        Write-Host "Use: janos battery never | always | battery | adapter | low   (now: $($names[$now]))"
+        return $(if ($v) { 1 } else { 0 })
+    }
+    if ((Get-DesktopChoice) -ne 'janos') { Write-Host 'Low Power Mode is part of JanOS Desktop (janos desktop janos). With the Mac desktop, use: janos look auto' -ForegroundColor Yellow; return 1 }
+    Invoke-Change "set Low Power Mode to: $($names[$v])" {
+        Set-JanOSDesktopSetting 'low_power' $v
+        Write-Log "Low Power Mode: $($names[$v])." 'Green'
+    }
+    return 0
+}
+
 # ---------------------------------------------------------------- desktop icon size
 # janos icons small | smaller | default
 function Set-DesktopIconSize {

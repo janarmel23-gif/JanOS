@@ -162,6 +162,7 @@ function Show-Help {
     Write-Host '  janos protect folders on|off|allow <app.exe>      private folders (apps you allow only)'
     Write-Host '  janos privacy                      which apps used the camera, microphone, location, screen'
     Write-Host '  janos watch add <url> ["text"]     a notice when a web page changes; also list, remove <n>'
+    Write-Host '  janos battery never|always|battery|adapter|low   Low Power Mode: when it is on (low = at 20%)'
     Write-Host '  janos optimize on|off|status       snappier menus and sign-in, less in the background'
     Write-Host '  janos desktop janos|mac            the desktop: JanOS Desktop (JanOS''s own menu bar and Dock) or the Mac desktop'
     Write-Host '  janos restart                      close the desktop and open it again (a stuck menu, a slow desktop)'
@@ -193,6 +194,7 @@ switch ($Command.ToLower()) {
     'protect' { $code = Invoke-Protect $Value $Value2 $Value3 -Quiet:$Quiet -Progress:$Progress }
     'glass' { $code = Set-Glass $Value }
     'icons' { $code = Set-DesktopIconSize $Value }
+    'battery' { $code = Set-LowPower $Value }
     'privacy' { $code = Show-PrivacyReport }
     'watch' { $code = Invoke-PageWatch $Value $Value2 $Value3 -Notify:$Notify }
     'optimize' { $code = Set-Optimize $Value }

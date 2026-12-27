@@ -1769,6 +1769,7 @@ static class Tiles
 //   menubar_order=search,sound,...   their order, from right to left
 //   menubar_hide=always|desktop|fullscreen|never   when the menu bar hides (fullscreen)
 //   menubar_calls=0, menubar_transfers=0, menubar_privacy=0   no calls, file copies or privacy icon in the menu bar
+//   low_power=never|always|battery|adapter|low   when Low Power Mode is on (battery; low: at 20% or less)
 static class Prefs
 {
     public static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"JanOS\desktop.txt");
@@ -2183,7 +2184,7 @@ class SearchBox : Form
         "Wi-Fi|settings:wifi", "Bluetooth & devices|settings:bluetooth", "Network & internet|settings:network",
         "VPN|ms-settings:network-vpn", "Display and brightness|settings:displays", "Night Shift (warmer colors at night)|settings:displays",
         "Sound and volume|settings:sound", "Notifications|settings:notifications", "Focus (do not disturb)|settings:focus",
-        "Battery & power|settings:battery", "Energy saver|settings:battery", "Storage|settings:storage",
+        "Battery & power|settings:battery", "Low Power Mode|settings:battery", "Battery saver|settings:battery", "Energy saver|settings:battery", "Storage|settings:storage",
         "Apps (installed apps)|settings:apps", "Default apps|ms-settings:defaultapps", "Login items (startup apps)|settings:loginitems",
         "Personalization|settings:appearance", "Wallpaper (background)|settings:wallpaper",
         "Colors, accent color and dark mode|settings:appearance", "Themes|ms-settings:themes",
@@ -4694,7 +4695,7 @@ class ControlCenter : Form
         }
 
         // the small buttons, four in a row
-        bool dark = Theme.Dark, low = Power.Mode() == Power.Efficiency;
+        bool dark = Theme.Dark, low = LowPower.Active;
         string[] names = { "Lock Screen", "Screenshot", "Dark Mode", "Low Power", "Cast", "Zoom", "Keyboard", "Timer" };
         string[] glyphs = { "\uE72E", "\uE722", "\uE793", "\uE83F", "\uEC15", "\uE71E", "\uE765", "\uE916" };
         bool[] lit = { false, false, dark, low, false, Access.Running("Magnify"), Access.Running("osk"), false };
@@ -4702,7 +4703,7 @@ class ControlCenter : Form
             () => { Close(false); Locker.Now(); },
             () => { Close(false); Soon(250, () => Apps.Keys(0x5B, 0x10, 0x53)); },
             () => { SetDark(!Theme.Dark); },
-            () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); },
+            () => { LowPower.Toggle(); Refresh(); },
             () => { Close(false); Soon(200, () => Apps.Keys(0x5B, 0x4B)); },
             () => { if (Access.Running("Magnify")) { Apps.Keys(0x5B, 0x1B); } else { Apps.Open("magnify.exe"); } Soon(700, Refresh); },
             () => { if (Access.Running("osk")) { foreach (var p in Process.GetProcessesByName("osk")) { try { p.CloseMainWindow(); } catch (Exception) { } } } else { Apps.Open("osk.exe"); } Soon(700, Refresh); },
@@ -4997,8 +4998,7 @@ class ControlCenter : Form
         string left = Power.TimeLeft();
         Label(g, "Power Source: " + (plugged ? "Power Adapter" : "Battery") + (!plugged && left != null ? ", " + left + " left" : ""), small, Dim, new Rectangle(x + S(4), y, inner, S(20)), false);
         y += S(26);
-        bool low = Power.Mode() == Power.Efficiency;
-        y = Row(g, x, y, inner, "bat-low", "\uE83F", low, Color.FromArgb(255, 204, 0), "Low Power", null, null, () => { Power.SetMode(low ? Power.Balanced : Power.Efficiency); Refresh(); });
+        y = Row(g, x, y, inner, "bat-low", "\uE83F", LowPower.Active, Color.FromArgb(255, 204, 0), "Low Power Mode", null, null, () => { LowPower.Toggle(); Refresh(); });
         y = Line(g, x, y + S(2), inner);
         y = Section(g, x, y, inner, "Using Significant Energy");
         if (energy == null) { y = Row(g, x, y, inner, "e-wait", "\uE9D9", false, Theme.Accent, "Measuring\u2026", null, null, null); }
@@ -5525,6 +5525,7 @@ class MenuBar : Form
         NowPlaying.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Net.Changed += () => { try { BeginInvoke(new Action(Invalidate)); } catch (Exception) { } };
         Prefs.Changed += OnPrefs;
+        LowPower.Changed += Redraw;
     }
 
     MenuBar(MenuBar first, Rectangle screen)
@@ -5661,6 +5662,7 @@ class MenuBar : Form
 
     void OnPrefs()
     {
+        LowPower.Follow();
         Theme.Load();
         LoadBack();
         HideOrNot();
@@ -5713,6 +5715,7 @@ class MenuBar : Form
         if (first != null) { if (back != null) { back.Dispose(); back = null; } logoMenu.Dispose(); base.OnFormClosed(e); return; }
         if (hotkey) { Native.UnregisterHotKey(Handle, 1); }
         Prefs.Changed -= OnPrefs;
+        LowPower.Changed -= Redraw;
         if (foregroundHook != IntPtr.Zero) { Native.UnhookWinEvent(foregroundHook); }
         SystemEvents.UserPreferenceChanged -= OnPreferences;
         SystemEvents.DisplaySettingsChanged -= OnDisplay;
@@ -5782,7 +5785,7 @@ class MenuBar : Form
         Invalidate();
     }
 
-    void OnPower(object s, PowerModeChangedEventArgs e) { if (e.Mode == PowerModes.Resume) { NextMinute(); if (!preview) { Screens.Follow(true); Notify.Follow(); } } Invalidate(); }
+    void OnPower(object s, PowerModeChangedEventArgs e) { if (e.Mode == PowerModes.Resume) { NextMinute(); if (!preview) { Screens.Follow(true); Notify.Follow(); } } LowPower.Follow(); Invalidate(); }
 
     void OnForeground(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time)
     {
@@ -6639,7 +6642,7 @@ class MenuBar : Form
         {
             g.FillRectangle(b, r.Right + S(1), r.Top + r.Height / 3, S(2), r.Height / 3);
         }
-        Color fill = charging ? Color.FromArgb(52, 199, 89) : (pct <= 20 ? Color.FromArgb(255, 69, 58) : ink);
+        Color fill = LowPower.Active ? Color.FromArgb(255, 204, 0) : charging ? Color.FromArgb(52, 199, 89) : (pct <= 20 ? Color.FromArgb(255, 69, 58) : ink);
         float w = (r.Width - S(4)) * Math.Max(0.08f, pct / 100f);
         using (var b = new SolidBrush(fill))
         using (var inner = Theme.Round(new RectangleF(r.X + S(2), r.Y + S(2), w, r.Height - S(4)), S(1.5f))) { g.FillPath(b, inner); }
@@ -6888,10 +6891,10 @@ class DockBar : Form
         LoadPinned();
         LoadEnds();
         LoadRecent();
-        check.Interval = 4000;
+        check.Interval = CheckEvery;
         check.Tick += (s, e) =>
         {
-            check.Interval = 4000;
+            check.Interval = CheckEvery;
             if (!preview) { Program.KeepTaskbarHidden(); }
             CheckApps(false);
         };
@@ -7047,6 +7050,9 @@ class DockBar : Form
             else { appBar.Resize(Reserved()); }
         }
     }
+
+    // apps that open or come to the front are seen at once anyway (OnForeground); this finds those that closed
+    static int CheckEvery { get { return LowPower.Active ? 15000 : 4000; } }
 
     // a check soon after the front window changed: an app may have opened or closed
     public void SoonRefresh() { check.Stop(); check.Interval = 700; check.Start(); }
@@ -11887,6 +11893,31 @@ static class Power
         try { return PowerSetActiveOverlayScheme(ref mode) == 0; } catch (Exception) { return false; }
     }
 
+    // the mode chosen for battery or for the power adapter. Windows keeps one for each; the mode in use can be another
+    // one while its Energy Saver is on. Windows 10 only knows the mode of the power source in use.
+    [DllImport("powrprof.dll")] static extern uint PowerGetUserConfiguredACPowerMode(out Guid mode);
+    [DllImport("powrprof.dll")] static extern uint PowerGetUserConfiguredDCPowerMode(out Guid mode);
+    [DllImport("powrprof.dll")] static extern uint PowerSetUserConfiguredACPowerMode(ref Guid mode);
+    [DllImport("powrprof.dll")] static extern uint PowerSetUserConfiguredDCPowerMode(ref Guid mode);
+
+    public static Guid? Chosen(bool battery)
+    {
+        try
+        {
+            Guid m;
+            return (battery ? PowerGetUserConfiguredDCPowerMode(out m) : PowerGetUserConfiguredACPowerMode(out m)) == 0 ? m : (Guid?)null;
+        }
+        catch (EntryPointNotFoundException) { return battery == OnBattery ? Mode() : (Guid?)null; }
+    }
+
+    public static bool Choose(bool battery, Guid mode)
+    {
+        try { return (battery ? PowerSetUserConfiguredDCPowerMode(ref mode) : PowerSetUserConfiguredACPowerMode(ref mode)) == 0; }
+        catch (EntryPointNotFoundException) { return battery == OnBattery && SetMode(mode); }
+    }
+
+    public static bool OnBattery { get { return HasBattery && SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline; } }
+    public static int Percent { get { return (int)Math.Round(SystemInformation.PowerStatus.BatteryLifePercent * 100); } }
     public static bool HasBattery { get { return (SystemInformation.PowerStatus.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0; } }
 
     public static string TimeLeft()
@@ -11895,6 +11926,95 @@ static class Power
         if (s <= 0) { return null; }
         var t = TimeSpan.FromSeconds(s);
         return (int)t.TotalHours + ":" + t.Minutes.ToString("00", CultureInfo.InvariantCulture);
+    }
+}
+
+// Low Power Mode, as on a Mac: JanOS looks the same and less runs behind it. Windows' power mode goes to its most
+// efficient one, minimized apps nap sooner, and the Dock looks for closed apps less often. Windows says when the power
+// changes, so nothing is checked on a timer. The power mode from before is noted in desktop.txt (low_power_was_battery
+// and low_power_was_adapter), so it comes back even when JanOS Desktop was stopped in between.
+static class LowPower
+{
+    public const string Usual = "battery";
+    public static readonly string[] Choices = { "never", "always", "battery", "adapter", "low" };
+    public static readonly string[] Names = { "Never", "Always", "Only on Battery", "Only on Power Adapter", "At 20% Battery" };
+    public static bool Active;
+    public static event Action Changed;
+    static bool changesWindows;
+    static bool? byHand;                 // turned on or off in Control Center: until the power source or the choice changes
+    static bool byHandOnBattery;
+    static string byHandChoice;
+
+    public static string Choice
+    {
+        get
+        {
+            string c = Prefs.Get("low_power", Usual).ToLowerInvariant();
+            return Array.IndexOf(Choices, c) >= 0 ? c : Usual;
+        }
+    }
+
+    // at 20% it stays on up to 23%, so a reading that wavers does not turn it on and off
+    public static bool Wanted(string choice, bool onBattery, int percent, bool active)
+    {
+        switch (choice)
+        {
+            case "always": return true;
+            case "battery": return onBattery;
+            case "adapter": return !onBattery;
+            case "low": return onBattery && percent <= (active ? 23 : 20);
+            default: return false;
+        }
+    }
+
+    public static void Start(bool preview) { changesWindows = !preview; Follow(); }
+
+    public static void Follow()
+    {
+        bool onBattery = Power.OnBattery;
+        if (byHand.HasValue && (byHandOnBattery != onBattery || byHandChoice != Choice)) { byHand = null; }
+        // a PC without a battery is always on its adapter: only the button in Control Center turns it on there
+        bool on = byHand ?? (Power.HasBattery && Wanted(Choice, onBattery, Power.Percent, Active));
+        bool flips = on != Active;
+        Active = on;
+        if (changesWindows) { SetMode(true, on && onBattery); SetMode(false, on && !onBattery); }
+        if (!flips) { return; }
+        if (changesWindows) { Log.Write("low power mode: " + (on ? "on" : "off")); }
+        if (Changed != null) { Changed(); }
+    }
+
+    public static void Toggle()
+    {
+        byHand = !Active;
+        byHandOnBattery = Power.OnBattery;
+        byHandChoice = Choice;
+        Follow();
+    }
+
+    public static void Stop()
+    {
+        if (!changesWindows) { return; }
+        SetMode(true, false);
+        SetMode(false, false);
+    }
+
+    static void SetMode(bool battery, bool low)
+    {
+        string key = battery ? "low_power_was_battery" : "low_power_was_adapter", was = Prefs.Get(key, "");
+        if (low == (was.Length > 0)) { return; }
+        Guid? now = Power.Chosen(battery);
+        if (now == null) { return; }
+        if (low)
+        {
+            if (now == Power.Efficiency) { return; }
+            Prefs.Set(key, now.Value.ToString());
+            if (!Power.Choose(battery, Power.Efficiency)) { Prefs.Set(key, ""); Log.Write("low power mode: Windows did not change the power mode"); }
+            return;
+        }
+        // another mode was chosen in Windows meanwhile: that one stays
+        Guid old;
+        if (now == Power.Efficiency && Guid.TryParse(was, out old) && !Power.Choose(battery, old)) { return; }
+        Prefs.Set(key, "");
     }
 }
 
@@ -15334,7 +15454,7 @@ class SettingsWindow : Form
         new[] { "Brightness", "displays" }, new[] { "Night Shift", "displays" }, new[] { "Color temperature", "displays" }, new[] { "Resolution", "displays" },
         new[] { "Refresh rate", "displays" }, new[] { "Scale", "displays" }, new[] { "Output volume", "sound" }, new[] { "Input volume", "sound" },
         new[] { "Mute microphone", "sound" }, new[] { "Play sound for notifications", "sound" }, new[] { "Known Networks", "wifi" }, new[] { "Forget This Network", "wifi" },
-        new[] { "Power Mode", "battery" }, new[] { "Energy Saver", "battery" }, new[] { "Sleep", "battery" }, new[] { "Turn display off", "battery" },
+        new[] { "Low Power Mode", "battery" }, new[] { "Battery saver", "battery" }, new[] { "Power Mode", "battery" }, new[] { "Energy Saver", "battery" }, new[] { "Sleep", "battery" }, new[] { "Turn display off", "battery" },
         new[] { "Zoom", "accessibility" }, new[] { "Screen reader (Narrator)", "accessibility" }, new[] { "Increase contrast", "accessibility" },
         new[] { "Reduce motion", "accessibility" }, new[] { "Sticky Keys", "accessibility" }, new[] { "On-screen keyboard", "accessibility" },
         new[] { "Show pointer location with Ctrl", "accessibility" }, new[] { "Key repeat rate", "keyboard" }, new[] { "Delay until repeat", "keyboard" },
@@ -15693,7 +15813,7 @@ class SettingsWindow : Form
             using (var p = new Pen(Dim, S(2.5f))) using (var path = Theme.Round(body, S(10))) { g.DrawPath(p, path); }
             using (var b = new SolidBrush(Dim)) { g.FillRectangle(b, body.Right + S(3), body.Y + S(14), S(5), S(16)); }
             var fillR = new Rectangle(body.X + S(5), body.Y + S(5), Math.Max(S(4), (body.Width - S(10)) * pct / 100), body.Height - S(10));
-            using (var b = new SolidBrush(pct <= 20 && !plugged ? Red : Green)) using (var path = Theme.Round(fillR, S(6))) { g.FillPath(b, path); }
+            using (var b = new SolidBrush(LowPower.Active ? Color.FromArgb(255, 204, 0) : pct <= 20 && !plugged ? Red : Green)) using (var path = Theme.Round(fillR, S(6))) { g.FillPath(b, path); }
             DrawText(g, pct + "%", head, Ink, new Rectangle(body.Right + S(26), card.Y + S(20), S(200), S(40)));
             string left = Power.TimeLeft();
             string state = plugged ? (pct >= 99 ? "Fully charged" : "Charging, on power adapter") : (left != null ? left + " left on battery" : "On battery");
@@ -15705,10 +15825,20 @@ class SettingsWindow : Form
         Guid[] ids = { Power.Efficiency, Power.Balanced, Power.Performance };
         Guid mode = Power.Mode();
         int sel = Array.IndexOf(ids, mode);
-        var rows = new List<Row> { Choice("Power Mode", Power.OnBalancedPlan ? "Low Power saves battery; High Power is fastest" : "Windows uses this only with its Balanced power plan", modes, sel < 0 ? 1 : sel, i =>
+        var rows = new List<Row>();
+        if (Power.HasBattery)
+        {
+            rows.Add(Choice("Low Power Mode", LowPower.Active ? "On now: less runs in the background" : "Looks the same, and less runs in the background", LowPower.Names, Array.IndexOf(LowPower.Choices, LowPower.Choice), i =>
+            {
+                Prefs.Set("low_power", LowPower.Choices[i]);
+                LowPower.Follow();
+            }));
+        }
+        if (LowPower.Active) { rows.Add(Info("Power Mode", "Low Power, while Low Power Mode is on")); }
+        else { rows.Add(Choice("Power Mode", Power.OnBalancedPlan ? "Low Power saves battery; High Power is fastest" : "Windows uses this only with its Balanced power plan", modes, sel < 0 ? 1 : sel, i =>
         {
             if (!Power.SetMode(ids[i])) { Say("Windows did not change the power mode."); }
-        }) };
+        })); }
         if (Power.HasBattery)
         {
             int at = Power.Read(Power.SaverGroup, Power.SaverAt, true);
@@ -16856,7 +16986,7 @@ class AskBox : Form
 }
 
 // ---------------------------------------------------------------- App Nap
-// An app whose windows have all been minimized for a minute, and that plays or records no sound, naps: Windows runs it
+// An app whose windows have all been minimized for a minute (15 seconds in Low Power Mode), and that plays or records no sound, naps: Windows runs it
 // on the processor's low-power settings and takes memory from it first when memory runs short. It wakes at once when one
 // of its windows comes back. Nothing is closed and no priority is lowered, so downloads and messages go on.
 // Left alone: terminals, code and build tools, virtual machines, AI assistants, File Explorer, recorders - work goes on
@@ -16881,7 +17011,7 @@ static class AppNap
     static readonly Native.WinEventProc proc = OnEvent;
     static readonly List<IntPtr> hooks = new List<IntPtr>();
     static System.Windows.Forms.Timer clock;
-    static int wait = 60;
+    static int Wait { get { return only != null ? 2 : LowPower.Active ? 15 : 60; } }     // seconds
     static string only;                                  // a test touches just this program
 
     public static bool On { get { return Prefs.Get("app_nap", "1") != "0"; } }
@@ -16928,7 +17058,7 @@ static class AppNap
         var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in down)
         {
-            if ((DateTime.UtcNow - d.Value).TotalSeconds < wait) { continue; }
+            if ((DateTime.UtcNow - d.Value).TotalSeconds < Wait) { continue; }
             uint pid;
             Native.GetWindowThreadProcessId(d.Key, out pid);
             string exe = pid == 0 || pid == Apps.Self ? null : Apps.ExeOfPid(pid);
@@ -17007,7 +17137,7 @@ static class AppNap
     }
 
     // a preview with -nap <program>, for tests
-    public static void Test(string program) { only = program; wait = 2; Follow(); if (clock != null) { clock.Interval = 1000; } }
+    public static void Test(string program) { only = program; Follow(); if (clock != null) { clock.Interval = 1000; } }
 }
 
 // ---------------------------------------------------------------- JanOS Protect at work
@@ -17815,6 +17945,8 @@ static class Program
             float scale;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) { scale = g.DpiY / 96f; }
             FilesWindow.UiScale = scale;
+            LowPower.Start(preview > 0);
+            Application.ApplicationExit += (s, e) => LowPower.Stop();
             bar = new MenuBar(preview > 0, scale);
             var dock = new DockBar(preview > 0, scale);
             bar.DockWindow = dock;

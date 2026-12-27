@@ -884,6 +884,25 @@ Describe 'JanOS Desktop' {
         foreach ($no in 'chrome', 'obs64', 'ZoomIt', 'Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe') { & $call $no | Should -BeFalse -Because $no }
     }
 
+    It 'knows when Low Power Mode is on' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $low = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('LowPower')
+        $wanted = { param($Choice, $OnBattery, $Percent, $Active) $low.GetMethod('Wanted').Invoke($null, [object[]]@([string]$Choice, [bool]$OnBattery, [int]$Percent, [bool]$Active)) }
+        & $wanted 'battery' $true 90 $false | Should -BeTrue
+        & $wanted 'battery' $false 5 $true | Should -BeFalse -Because 'it is plugged in'
+        & $wanted 'adapter' $false 90 $false | Should -BeTrue
+        & $wanted 'adapter' $true 5 $false | Should -BeFalse
+        & $wanted 'always' $false 100 $false | Should -BeTrue
+        & $wanted 'never' $true 1 $true | Should -BeFalse
+        & $wanted 'low' $true 21 $false | Should -BeFalse
+        & $wanted 'low' $true 20 $false | Should -BeTrue
+        & $wanted 'low' $true 22 $true | Should -BeTrue -Because 'a reading that wavers does not turn it off'
+        & $wanted 'low' $true 24 $true | Should -BeFalse
+        & $wanted 'low' $false 10 $true | Should -BeFalse -Because 'it is plugged in'
+        $low.GetField('Choices').GetValue($null).Count | Should -Be $low.GetField('Names').GetValue($null).Count
+    }
+
     It 'reads how a job of JanOS Protect is getting on' {
         $exe = Join-Path $Temp 'JanOSDesktop.exe'
         if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
@@ -1000,6 +1019,17 @@ Describe 'JanOS Desktop' {
         & $turn 0 2.6 | Should -BeLessThan 0.51
         [Math]::Abs((& $turn 25 2.6) - 0.5) | Should -BeGreaterThan 0.16
         foreach ($d in -60, -40, -20, 20, 40, 60) { [Math]::Abs((& $turn $d 0) - 0.5) | Should -BeLessThan 0.08 -Because "a photo turned $d degrees" }
+    }
+
+    It 'sets Low Power Mode with janos battery' {
+        Mock Get-DesktopChoice { 'janos' }
+        Set-LowPower 'sometimes' | Should -Be 1
+        Set-LowPower 'Low' | Should -Be 0
+        Get-JanOSDesktopSetting 'low_power' | Should -Be 'low'
+        Mock Get-DesktopChoice { 'mac' }
+        Set-LowPower 'always' | Should -Be 1
+        Get-JanOSDesktopSetting 'low_power' | Should -Be 'low' -Because 'the Mac desktop has its own way (janos look auto)'
+        Remove-Item -LiteralPath $JanOSDesktopSettingsFile
     }
 
     It 'keeps its settings in desktop.txt' {
