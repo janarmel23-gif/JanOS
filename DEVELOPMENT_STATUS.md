@@ -95,7 +95,9 @@ Legend: **Done**, **Building** (in this change), **Next**, **Limit** (what Windo
 |---|---|
 | Speed settings on every PC at install, with before and now | Done. Limit: it cuts background work, the hardware stays as fast as it is |
 | App Nap for minimized apps | Done |
+| JanOS Settings, Files and Quick Look change size at their edges and corners; Settings and Files keep it | Done |
 | Low Power Mode: on battery by default, same look, most efficient power mode, sooner App Nap, fewer Dock checks | Done. How much longer the battery lasts is **not measured yet** |
+| Quit unused apps on battery: chosen apps only, asked and never forced, with a notice | Done |
 | Windows 10: JanOS Desktop at install | Installer path tested as a dry run (build 19045). **Not run on a real Windows 10 PC yet** |
 
 ### Updates and install

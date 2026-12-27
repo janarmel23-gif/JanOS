@@ -294,6 +294,8 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   finds settings inside pages (type `bright`, `night`, `firewall`...): click one and its page opens with it highlighted.
   A red number says where something is new: Windows updates that wait, a new JanOS, or notices about a page you have not
   opened since. General and the Settings icon in the Dock show them together.
+- **Resizing**: drag any edge or corner of JanOS Settings, Files or Quick Look. Settings and Files open with the size you
+  left them; the green button makes them as big as the screen.
 - **Control Center** (the switches icon in the menu bar): Wi-Fi, Bluetooth, Focus, Night Shift, brightness, volume,
   Now Playing and buttons for Lock Screen, Screenshot, Dark Mode, Low Power, Cast, Zoom, Keyboard and Timer. Click
   Wi-Fi, Bluetooth, Focus, Display, Sound or Battery for more: networks to join, devices, outputs, and the apps using
@@ -343,6 +345,8 @@ it on your PC with the C# compiler that comes with Windows, so it needs no downl
   | `menubar_wifi=0`, `menubar_battery=0`, `menubar_search=0`, `menubar_sound=1` | Menu bar icons to hide, and the Sound icon. Also `=1` for `menubar_bluetooth`, `_focus`, `_night`, `_display`, `_dark`, `_cast`, `_lock`, `_screenshot` |
   | `menubar_order=search,sound,...` | The icons' order, from right to left |
   | `menubar_hide=always`, `desktop`, `fullscreen` or `never` | When the menu bar hides |
+  | `settings_size=980x700`, `files_size=950x620` | The size JanOS Settings and Files open with, in pixels at 100%. Dragging their edges or corners sets it |
+  | `quit_apps=chrome.exe\|...` | The apps that quit on battery after 20 minutes minimized (Settings > Battery > Quit unused apps on battery) |
   | `low_power=battery`, `never`, `always`, `adapter` or `low` | When Low Power Mode is on (`janos battery` sets it). JanOS notes the power mode from before in `low_power_was_battery` and `low_power_was_adapter` |
   | `menubar_calls=0`, `menubar_transfers=0`, `menubar_privacy=0` | No calls, file transfers or privacy icon |
   | `buttons=0`, `buttons_side=left` or `right`, `buttons_size=small` or `large`, `buttons_color=graphite`, `buttons_order=mac` | Window buttons: off, their side, size, color, and red first on the right side too |
@@ -445,7 +449,12 @@ animations stay. While it is on, the battery in the menu bar is yellow and
 - minimized apps nap after 15 seconds instead of a minute.
 - the Dock looks for closed apps every 15 seconds instead of every 4.
 
-It is on by itself on battery. Settings > Battery > Low Power Mode has the choices of a Mac (Never, Always, Only on
+**Quit unused apps on battery** (Settings > Battery) is off until you choose apps. In Low Power Mode on battery, an app
+you chose is asked to quit once all its windows were minimized and it was silent for 20 minutes (time asleep does not
+count). JanOS never forces it, so an app with unsaved work can ask what to do; a notice says what happened. Downloads in
+that app stop, and an app that keeps running in the notification area after its window closes goes on running.
+
+Low Power Mode is on by itself on battery. Settings > Battery > Low Power Mode has the choices of a Mac (Never, Always, Only on
 Battery, Only on Power Adapter) and At 20% Battery. **Low Power** in Control Center turns it on or off until you plug the
 charger in or out. Windows uses the power mode only with its Balanced power plan. The screen uses a lot of the battery and
 JanOS does not dim it: Energy Saver, on the same page, is Windows' own and does.

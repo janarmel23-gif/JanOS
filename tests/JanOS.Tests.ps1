@@ -903,6 +903,38 @@ Describe 'JanOS Desktop' {
         $low.GetField('Choices').GetValue($null).Count | Should -Be $low.GetField('Names').GetValue($null).Count
     }
 
+    It 'asks an unused app to quit once, after 20 silent minutes' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $quit = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('IdleQuit')
+        $minute = { param([string[]]$Unused, [string[]]$Loud) @($quit.GetMethod('Count').Invoke($null, [object[]]@($Unused, $Loud))) -join ',' }
+        foreach ($i in 1..19) { & $minute @('a.exe', 'b.exe') @() | Should -Be '' }
+        & $minute @('a.exe', 'b.exe') @('B.EXE') | Should -Be 'a.exe' -Because 'b plays sound'
+        & $minute @('a.exe', 'b.exe') @() | Should -Be '' -Because 'a was asked already'
+        & $minute @('b.exe') @() | Should -Be ''
+        foreach ($i in 1..17) { & $minute @('a.exe', 'b.exe') @() | Should -Be '' }
+        & $minute @('a.exe', 'b.exe') @() | Should -Be 'b.exe' -Because 'its 20 minutes began after the sound'
+        & $minute @('a.exe', 'b.exe') @() | Should -Be ''
+        & $minute @('a.exe', 'b.exe') @() | Should -Be 'a.exe' -Because 'a was used in between'
+    }
+
+    It 'changes the size of its windows at their edges and corners' {
+        $exe = Join-Path $Temp 'JanOSDesktop.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
+        $edges = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)).GetType('Edges')
+        $at = { param($X, $Y) $edges.GetMethod('At').Invoke($null, [object[]]@([Drawing.Point]::new($X, $Y), [Drawing.Size]::new(800, 600), 5)) }
+        & $at 400 300 | Should -Be 0
+        & $at 0 300 | Should -Be 10
+        & $at 799 300 | Should -Be 11
+        & $at 400 0 | Should -Be 12
+        & $at 0 0 | Should -Be 13
+        & $at 799 0 | Should -Be 14
+        & $at 400 599 | Should -Be 15
+        & $at 0 599 | Should -Be 16
+        & $at 799 599 | Should -Be 17
+        & $at 5 5 | Should -Be 0
+    }
+
     It 'reads how a job of JanOS Protect is getting on' {
         $exe = Join-Path $Temp 'JanOSDesktop.exe'
         if (-not (Test-Path -LiteralPath $exe)) { Set-ItResult -Skipped -Because 'JanOS Desktop was not built'; return }
